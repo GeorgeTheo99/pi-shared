@@ -87,15 +87,18 @@ Pi's Claude Pro/Max OAuth usage is billed as **extra usage per token**, not
 against plan limits. Subagents therefore run Claude models through
 [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) (Claude
 Code on the plan) whenever a profile loads it, running the requested model
-only when none does, and `/panel` prefers it. On setup/update, pi-shared adds missing
-ChatGPT subscription context overrides for verified long-context models (up to
-872K, the ceiling the Sign in with ChatGPT model list reports) to `openai` and
-legacy `openai-codex`; `openai` inherits an existing `openai-codex` choice, and
-existing overrides are untouched. These overrides apply to the whole `openai`
-provider, so an OpenAI API key used on the same profile shares them.
-`pi openai --set-context=standard|max` explicitly saves 272K or 872K for all six
-reviewed models in the selected profile, for future sessions only; it replaces
-those existing context values but leaves other models alone.
+only when none does, and `/panel` prefers it. On setup/update and on each `pi` launch
+(into the profile's existing `models.json`), pi-shared adds missing ChatGPT subscription context overrides to `openai` and legacy
+`openai-codex` for every subscription model in Pi's catalog, including models Pi adds
+later: each gets its max context (the `max_context_window` the Sign in with ChatGPT
+model list reports, read from the Codex CLI's cache when present, else 872K).
+`openai` inherits an existing `openai-codex` choice, and existing overrides are
+untouched. These overrides apply to the whole `openai` provider, so an OpenAI API
+key used on the same profile shares them.
+`pi openai --set-context=standard|max` explicitly saves each subscription model's
+default or max context in the selected profile, for future sessions only; it replaces
+those existing context values but leaves other models alone, and models added later
+follow a saved standard choice.
 The preset label is shown before authentication, but Claude appears in `/model`
 only after Anthropic credentials are available. The [Anthropic tool-schema
 compatibility hook](extensions/anthropic-schema/index.ts) removes unsupported

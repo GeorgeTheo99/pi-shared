@@ -19,25 +19,34 @@ components, **not model-gateway or oMLX**. Pi owns provider authentication and m
 selection. Use `/login` and `/model` inside Pi, or its native `--provider` and
 `--model` options. Provider/API credentials are not collected by this setup.
 pi-shared fills missing native context overrides for `openai` (Sign in with
-ChatGPT, used by `pi openai`) and legacy `openai-codex` with the 872K opt-in
-ceiling that Codex's catalog and the Sign in with ChatGPT model list report for
-GPT-5.6 Luna/Sol/Terra and GPT-6 Astra/Luna/Sol. `openai` inherits a 272K or 872K
-choice already saved for `openai-codex`. It preserves existing overrides; unknown
-models keep Pi's defaults. Overrides apply to the whole `openai` provider, so an
+ChatGPT, used by `pi openai`) and legacy `openai-codex` with each subscription
+model's max context, on setup/update and on each `pi` launch (which updates only an
+existing `models.json`). The models are the
+ones in Pi's own subscription catalog (`openai-codex` in the profile's
+`models-store.json`, which Pi refreshes), so newly released models are covered
+without a pi-shared update. The ceiling is the `max_context_window` that Codex's
+catalog and the Sign in with ChatGPT model list report, taken from the Codex CLI's
+cache (`$CODEX_HOME/models_cache.json`, default `~/.codex`) when it lists the model,
+else 872K, the value reported for every long-context subscription model so far.
+Models whose default is under 272K (such as Spark) get a ceiling only from that
+cache. `openai` inherits a default or max choice already saved for `openai-codex`.
+It preserves existing overrides; models outside the subscription catalog keep Pi's
+defaults. Overrides apply to the whole `openai` provider, so an
 OpenAI API key used on the same profile shares them. This changes compaction
 planning, not provider entitlements.
 To persist a deliberate choice across future sessions, run one of:
 
 ```sh
-pi openai --set-context=standard  # 272K
-pi openai --set-context=max       # 872K
+pi openai --set-context=standard  # each model's default (272K or 500K)
+pi openai --set-context=max       # each model's max (872K)
 ```
 
 This offline command saves and exits without starting Pi. It replaces the
-`contextWindow` values for all six reviewed models under `openai` and
+`contextWindow` values for every subscription model under `openai` and
 `openai-codex` in the selected profile's `models.json`, including any earlier
 per-model context choices, while preserving other override fields and models. A later
-setup/update fills only missing overrides, so it does not undo a saved choice.
+setup/update or launch fills only missing overrides, so it does not undo a saved
+choice, and models added after a standard choice get their default too.
 Gateway-generated and symlinked model files are refused. Existing Pi sessions
 must restart to read the change; a larger configured window does not itself
 consume tokens or guarantee provider entitlement.
@@ -80,8 +89,8 @@ or editing the installed Homebrew runtime does not update Pi.
 
 - The launcher records `--direct-only` generation policy. It reads no gateway
   alias catalog, probes no gateway, and creates no gateway profile or generated
-  gateway `models.json`. The installer may add only missing Codex context
-  overrides to the native profile's `models.json`, preserving user-defined model
+  gateway `models.json`. The installer and launcher may add only missing Codex
+  context overrides to the native profile's `models.json`, preserving user-defined model
   entries and override values. Symlinked or gateway-generated native catalogs
   are never modified; auth remains Pi-owned.
   The packaged launcher uses the native profile saved by setup, including a custom

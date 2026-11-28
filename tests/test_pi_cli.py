@@ -51,7 +51,8 @@ def machine(tmp_path):
     )
     upstream.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PI_")}
-    env.update(HOME=str(home), PI_LAUNCHER_CONFIG=str(config), PI_UPSTREAM_BIN=str(upstream))
+    env.update(HOME=str(home), PI_LAUNCHER_CONFIG=str(config), PI_UPSTREAM_BIN=str(upstream),
+               CODEX_HOME=str(home / ".codex"))
     return {"home": home, "aliases": aliases, "config": config, "upstream": str(upstream), "env": env}
 
 
@@ -337,6 +338,39 @@ def test_openai_context_choice_persists_all_subscription_models_without_launchin
         assert {value["contextWindow"] for key, value in overrides.items() if key != "other"} == {872000}
     assert invocation(launch(machine, "openai"))["argv"] == [
         "--provider", "openai", "--model", "gpt-6-sol"]
+
+
+def test_launch_fills_ceilings_for_models_pi_adds_later(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    profile = machine["home"] / ".pi/agent"
+    profile.mkdir()
+    model_file = profile / "models.json"
+    model_file.write_text(json.dumps({"providers": {"openai": {"modelOverrides": {
+        "gpt-6-sol": {"contextWindow": 300000}}}}}))
+    store = profile / "models-store.json"
+    store.write_text(json.dumps({"openai-codex": {"models": [
+        {"id": "gpt-6.1-sol", "contextWindow": 500000, "type": "chat"}]}}))
+    store.chmod(0o600)
+    result = launch(machine, "openai")
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    data = json.loads(model_file.read_text())["providers"]
+    for provider in ("openai", "openai-codex"):
+        assert data[provider]["modelOverrides"]["gpt-6.1-sol"] == {"contextWindow": 872000}
+    assert data["openai"]["modelOverrides"]["gpt-6-sol"] == {"contextWindow": 300000}
+    before = model_file.read_bytes()
+    assert launch(machine, "openai").returncode == 0
+    assert model_file.read_bytes() == before
+    # A profile without models.json is not given one by a launch.
+    other = machine["home"] / "other-profile"
+    other.mkdir()
+    assert launch(machine, "openai", env_extra={"PI_CODING_AGENT_DIR": str(other)}).returncode == 0
+    assert not (other / "models.json").exists()
+    # A gateway-generated profile is never changed by a launch.
+    generated = machine["home"] / ".pi-omlx/agent/models.json"
+    before = generated.read_bytes()
+    result = launch(machine, env_extra={"PI_CODING_AGENT_DIR": str(generated.parent)})
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    assert generated.read_bytes() == before
 
 
 def test_openai_context_choice_uses_explicit_native_profile(machine):

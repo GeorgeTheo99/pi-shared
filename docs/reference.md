@@ -206,8 +206,8 @@ Contract:
   profile with only the legacy `openai-codex` login keeps it, and a stored OpenAI
   API key is refused rather than billed (`pi-openai` and `pi-vanilla` apply the
   same rule; `pi-vanilla` falls back to `openai-codex` instead of refusing).
-  `pi openai --set-context=standard|max` saves 272K or 872K for all six reviewed
-  subscription models (`openai` and legacy `openai-codex`) in that native profile
+  `pi openai --set-context=standard|max` saves each model's default or max context
+  for every subscription model (`openai` and legacy `openai-codex`) in that native profile
   and exits without launching Pi; it changes existing override values only when
   explicitly invoked and refuses the configured gateway-generated model output.
   `pi anthropic` selects native Anthropic and its saved model default (otherwise

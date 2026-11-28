@@ -512,6 +512,25 @@ def subscription_provider(profile, *, require_login=False):
     return "openai"
 
 
+def native_model_file(config, profile):
+    """Return the profile's native models.json, refusing a gateway-generated catalog."""
+    model_file = Path(profile) / "models.json"
+    values = generation_values(config["generation"]["args"])
+    outputs = [Path(values["--models-out"])] if "--models-out" in values else []
+    for legacy in (Path.home() / ".pi/generated/pi-launchers.zsh",
+                   Path.home() / ".pi/model-gateway/pi-launchers.zsh"):
+        if legacy.exists() or legacy.is_symlink():
+            try:
+                legacy_values = generation_values(legacy_arguments(legacy))
+            except (OSError, ValueError, KeyError) as exc:
+                raise ValueError(f"Cannot verify legacy model output ownership: {legacy}") from exc
+            if "--models-out" in legacy_values:
+                outputs.append(Path(legacy_values["--models-out"]))
+    if any(model_file.resolve() == output.resolve() for output in outputs):
+        raise ValueError("Refusing to change a gateway-generated models.json")
+    return model_file
+
+
 def native_default_route(route, config, profile):
     """Use the native profile's selected model for this provider, if it has one."""
     default = saved_model_default(config, profile)
@@ -634,7 +653,7 @@ def main(argv=None):
         if argv == ["--launcher-help"]:
             print("pi <exact-alias> [Pi options] | pi <alias> --default (save and exit)\n"
                   "pi openai: ChatGPT subscription preset (when direct routes enabled)\n"
-                  "pi openai --set-context=standard|max: save 272K or 872K for reviewed Codex models and exit\n"
+                  "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
                   "pi models: grouped configured aliases (see pi models --help)\n"
                   "--launcher-list: legacy tab-separated alias/route output\n"
@@ -698,28 +717,17 @@ def main(argv=None):
             route = config["routes"].get("openai")
             if not route or route["provider"] != "openai" or route["gateway"]:
                 raise ValueError("The openai ChatGPT subscription shortcut is not configured")
-            from pi_codex_context import CODEX_MAX_CONTEXT, CODEX_STANDARD_CONTEXT, configure
+            from pi_codex_context import configure, subscription_contexts
             profile = Path(os.environ.get("PI_CODING_AGENT_DIR") or route["profile"]
                            or Path.home() / ".pi/agent").expanduser()
-            model_file = profile / "models.json"
-            values = generation_values(config["generation"]["args"])
-            outputs = [Path(values["--models-out"])] if "--models-out" in values else []
-            for legacy in (Path.home() / ".pi/generated/pi-launchers.zsh",
-                           Path.home() / ".pi/model-gateway/pi-launchers.zsh"):
-                if legacy.exists() or legacy.is_symlink():
-                    try:
-                        legacy_values = generation_values(legacy_arguments(legacy))
-                    except (OSError, ValueError, KeyError) as exc:
-                        raise ValueError(f"Cannot verify legacy model output ownership: {legacy}") from exc
-                    if "--models-out" in legacy_values:
-                        outputs.append(Path(legacy_values["--models-out"]))
-            if any(model_file.resolve() == output.resolve() for output in outputs):
-                raise ValueError("Refusing to change a gateway-generated models.json")
+            model_file = native_model_file(config, profile)
             mode = argv[1].split("=", 1)[1]
             changed = configure(model_file, mode=mode)
-            size = CODEX_STANDARD_CONTEXT if mode == "standard" else next(iter(CODEX_MAX_CONTEXT.values()))
-            print(f"Saved ChatGPT subscription context: {mode} ({size // 1000}K) for {len(CODEX_MAX_CONTEXT)} models "
-                  f"in {model_file} ({changed} changed); future sessions only.", file=sys.stderr)
+            contexts = subscription_contexts(profile)
+            sizes = sorted({windows[mode == "max"] for windows in contexts.values()})
+            print(f"Saved ChatGPT subscription context: {mode} ({'/'.join(f'{s // 1000}K' for s in sizes)}) "
+                  f"for {len(contexts)} models in {model_file} ({changed} changed); future sessions only.",
+                  file=sys.stderr)
             return 0
         executable = upstream()
         env = dict(os.environ)
@@ -803,6 +811,20 @@ def main(argv=None):
                 result = subprocess.run([str(ROOT / "bin/pi-omlx-repair")], env=repair_env, stdout=sys.stderr)
                 if result.returncode:
                     return result.returncode
+        if config and not utility and not (route and route["gateway"]):
+            # Models Pi's catalog adds since setup get their subscription context ceiling,
+            # in the models.json setup created (other profiles use --set-context).
+            profile = Path(env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
+            try:
+                try:
+                    model_file = native_model_file(config, profile)
+                except ValueError:
+                    model_file = None  # Gateway-owned catalogs are left to the gateway.
+                if model_file and model_file.is_file() and not model_file.is_symlink():
+                    from pi_codex_context import configure as configure_context
+                    configure_context(model_file)
+            except Exception as exc:  # Never block a launch on this best-effort update.
+                print(f"pi-launch: subscription context update skipped: {exc}", file=sys.stderr)
         if config and path.with_name(path.stem + ".gateway-aliases.json").exists():
             # A remote gateway's catalog is read in the background at most every
             # 15 minutes; new models appear from the next launch. Never blocks.
