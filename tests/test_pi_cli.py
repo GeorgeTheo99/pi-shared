@@ -33,6 +33,10 @@ def no_gateway_discovery(monkeypatch):
     monkeypatch.setenv("MODEL_GATEWAY_ENDPOINT_FILE", "")
 
 
+# Stock Pi's built-in defaults in the stub package (defaultModelPerProvider).
+PI_DEFAULTS = {"openai": "gpt-pi-default", "openai-codex": "gpt-pi-default", "anthropic": "claude-pi-default"}
+
+
 @pytest.fixture
 def machine(tmp_path):
     home = tmp_path / "home"
@@ -41,8 +45,15 @@ def machine(tmp_path):
     aliases = tmp_path / "aliases.json"
     aliases.write_text(json.dumps(ALIASES))
     config = home / ".pi/launcher.json"
-    # A stub "stock Pi" that echoes argv + a few env vars and never runs a model.
-    upstream = tmp_path / "pi-upstream"
+    # A stub "stock Pi" that echoes argv + a few env vars and never runs a model,
+    # laid out like the installed package so its built-in default model can be read.
+    package = tmp_path / "pi-package"
+    (package / "dist/bundle").mkdir(parents=True)
+    (package / "dist/core").mkdir()
+    (package / "package.json").write_text('{"name": "@earendil-works/pi-coding-agent"}')
+    (package / "dist/core/model-resolver.js").write_text(
+        f"export const defaultModelPerProvider = {json.dumps(PI_DEFAULTS)};\n")
+    upstream = package / "dist/bundle/cli.js"
     upstream.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
@@ -108,7 +119,8 @@ def test_cli_out_generates_expected_schema(machine):
 def test_direct_launchers_add_native_subscription_routes(machine):
     assert render(machine, "--direct-launchers").returncode == 0
     routes = json.loads(machine["config"].read_text())["routes"]
-    assert routes["openai"] == {"provider": "openai", "model": "gpt-6-astra",
+    # No pinned model: the profile's saved one, else stock Pi's built-in default.
+    assert routes["openai"] == {"provider": "openai", "model": None,
                                 "profile": None, "gateway": False}
     assert routes["anthropic"] == {"provider": "anthropic", "model": "claude-sonnet-4-6",
                                    "profile": None, "gateway": False}
@@ -218,7 +230,7 @@ def test_openai_preset_unsets_api_key_env(machine):
     assert render(machine, "--direct-launchers").returncode == 0
     inv = invocation(launch(machine, "openai", env_extra={
         "OPENAI_API_KEY": "secret", "OPENAI_BASE_URL": "https://invalid.example"}))
-    assert inv["argv"] == ["--provider", "openai", "--model", "gpt-6-astra"]
+    assert inv["argv"] == ["--provider", "openai", "--model", "gpt-pi-default"]
     assert inv["env"]["OPENAI_API_KEY"] is None and inv["env"]["OPENAI_BASE_URL"] is None
 
 
@@ -234,7 +246,7 @@ def test_openai_preset_uses_the_subscription_login(machine, auth, provider):
     profile.mkdir()
     (profile / "auth.json").write_text(json.dumps(auth))
     inv = invocation(launch(machine, "openai", env_extra={"OPENAI_API_KEY": "secret"}))
-    assert inv["argv"] == ["--provider", provider, "--model", "gpt-6-astra"]
+    assert inv["argv"] == ["--provider", provider, "--model", "gpt-pi-default"]
     assert inv["env"]["OPENAI_API_KEY"] is None
 
 
@@ -272,6 +284,34 @@ def test_openai_model_override_stays_on_the_plan(machine):
     assert inv["argv"] == ["--provider", "other", "--model", "custom"]
 
 
+def test_missing_model_uses_stock_pi_default(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    # Stock Pi rejects --provider without --model; the launcher adds Pi's own default.
+    assert invocation(launch(machine, "--provider", "anthropic", "hi"))["argv"] == [
+        "--model", "claude-pi-default", "--provider", "anthropic", "hi"]
+    # Stock Pi's last --provider wins; --provider=x is not its option, so nothing is added.
+    assert invocation(launch(machine, "--provider", "anthropic", "--provider", "openai-codex"))["argv"] == [
+        "--model", "gpt-pi-default", "--provider", "anthropic", "--provider", "openai-codex"]
+    assert invocation(launch(machine, "--provider=openai-codex"))["argv"] == ["--provider=openai-codex"]
+    assert invocation(launch(machine, "--provider"))["argv"] == ["--provider"]
+    assert invocation(launch(machine, "--", "--provider", "openai"))["argv"] == ["--", "--provider", "openai"]
+    assert invocation(launch(machine, "--provider", "unknown"))["argv"] == ["--provider", "unknown"]
+    profile = machine["home"] / ".pi/agent"
+    profile.mkdir()
+    (profile / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
+    result = launch(machine, "openai", "--default")
+    assert result.returncode == 0 and "Saved Pi default: openai/gpt-pi-default" in result.stderr
+    assert json.loads((profile / "settings.json").read_text())["defaultModel"] == "gpt-pi-default"
+
+
+def test_openai_preset_explains_an_unreadable_pi_default(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    (Path(machine["upstream"]).parents[1] / "core/model-resolver.js").write_text("export const x = 1;\n")
+    result = launch(machine, "openai")
+    assert result.returncode == 1 and not result.stdout
+    assert "pi openai --model <id> --default" in result.stderr
+
+
 def test_openai_preset_refuses_a_stored_api_key(machine):
     assert render(machine, "--direct-launchers").returncode == 0
     profile = machine["home"] / ".pi/agent"
@@ -286,7 +326,8 @@ def test_openai_preset_refuses_a_stored_api_key(machine):
     ("openai", "gpt-6-sol", "gpt-6-sol", True),
     # A legacy openai-codex default carries its model over; bare `pi` still uses openai-codex.
     ("openai-codex", "gpt-6-luna", "gpt-6-luna", False),
-    ("anthropic", "claude-sonnet", "gpt-6-astra", False),
+    # Nothing saved for OpenAI: stock Pi's own default, listed as such.
+    ("anthropic", "claude-sonnet", "gpt-pi-default", False),
 ])
 def test_openai_preset_uses_native_saved_default(machine, provider, model, expected, is_default):
     assert render(machine, "--direct-launchers").returncode == 0
@@ -297,19 +338,30 @@ def test_openai_preset_uses_native_saved_default(machine, provider, model, expec
     assert inv["argv"] == ["--provider", "openai", "--model", expected]
     listing = json.loads(launch(machine, "models", "--json", upstream=False).stdout)
     route = next(row for row in listing["models"] if row["alias"] == "openai")
-    assert route["model"] == expected
+    listed = None if expected == "gpt-pi-default" else expected
+    assert route["model"] == listed
     assert route["default"] is is_default
     legacy_listing = launch(machine, "--launcher-list", upstream=False)
-    assert f"openai\topenai/{expected}" in legacy_listing.stdout
+    assert f"openai\topenai/{listed or '(Pi default)'}" in legacy_listing.stdout
     # An explicit model wins over the shortcut's saved default but stays on the plan.
     inv = invocation(launch(machine, "openai", "--model", "gpt-6-astra"))
     assert inv["argv"] == ["--provider", "openai", "--model", "gpt-6-astra"]
+
+
+def pi_subscription_catalog(profile, *models):
+    """Pi's refreshed subscription catalog (models-store.json), which the context policy reads."""
+    store = profile / "models-store.json"
+    store.write_text(json.dumps({"openai-codex": {"models": [
+        {"id": model, "contextWindow": window, "type": "chat"}
+        for model, window in models or (("gpt-6-sol", 272000), ("gpt-6.1-sol", 500000))]}}))
+    store.chmod(0o600)
 
 
 def test_openai_context_choice_persists_all_subscription_models_without_launching(machine):
     assert render(machine, "--direct-launchers").returncode == 0
     profile = machine["home"] / ".pi/agent"
     profile.mkdir()
+    pi_subscription_catalog(profile)
     (profile / "settings.json").write_text(json.dumps({
         "defaultProvider": "openai-codex", "defaultModel": "gpt-6-sol"}))
     model_file = profile / "models.json"
@@ -320,15 +372,15 @@ def test_openai_context_choice_persists_all_subscription_models_without_launchin
             "other": {"contextWindow": 40000}}}}}))
     result = launch(machine, "openai", "--set-context=standard", upstream=False)
     assert result.returncode == 0 and not result.stdout, result.stderr
-    assert "standard (272K) for 6 models" in result.stderr
+    assert "standard for 2 models (272K/500K)" in result.stderr
     data = json.loads(model_file.read_text())["providers"]
-    openai = data["openai"]["modelOverrides"]
-    assert len(openai) == 6 and {value["contextWindow"] for value in openai.values()} == {272000}
+    standard = {"gpt-6-sol": 272000, "gpt-6.1-sol": 500000}
+    assert {key: value["contextWindow"] for key, value in data["openai"]["modelOverrides"].items()} == standard
     overrides = data["openai-codex"]["modelOverrides"]
     assert overrides["other"] == {"contextWindow": 40000}
     assert overrides["gpt-6-sol"] == {"contextWindow": 272000, "name": "My Sol"}
-    assert len([key for key in overrides if key != "other"]) == 6
-    assert {value["contextWindow"] for key, value in overrides.items() if key != "other"} == {272000}
+    assert {key: value["contextWindow"] for key, value in overrides.items() if key != "other"} == standard
+    assert json.loads((profile / "pi-shared-openai-context.json").read_text()) == {"mode": "standard"}
     assert json.loads((profile / "settings.json").read_text())["defaultModel"] == "gpt-6-sol"
     assert "(0 changed)" in launch(machine, "openai", "--set-context=standard", upstream=False).stderr
     assert launch(machine, "openai", "--set-context=max", upstream=False).returncode == 0
@@ -338,6 +390,27 @@ def test_openai_context_choice_persists_all_subscription_models_without_launchin
         assert {value["contextWindow"] for key, value in overrides.items() if key != "other"} == {872000}
     assert invocation(launch(machine, "openai"))["argv"] == [
         "--provider", "openai", "--model", "gpt-6-sol"]
+
+
+def test_openai_context_choice_uses_explicit_native_profile(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    profile = machine["home"] / "custom-native-profile"
+    profile.mkdir()
+    pi_subscription_catalog(profile)
+    result = launch(machine, "openai", "--set-context=standard", upstream=False,
+                    env_extra={"PI_CODING_AGENT_DIR": str(profile)})
+    assert result.returncode == 0, result.stderr
+    overrides = json.loads((profile / "models.json").read_text())["providers"]["openai-codex"]["modelOverrides"]
+    assert {key: item["contextWindow"] for key, item in overrides.items()} == {
+        "gpt-6-sol": 272000, "gpt-6.1-sol": 500000}
+    assert not (machine["home"] / ".pi/agent/models.json").exists()
+    # Before Pi's first run there are no models yet, but the choice is still saved.
+    empty = machine["home"] / "fresh-profile"
+    empty.mkdir()
+    result = launch(machine, "openai", "--set-context=standard", upstream=False,
+                    env_extra={"PI_CODING_AGENT_DIR": str(empty)})
+    assert result.returncode == 0 and "no models yet" in result.stderr, result.stderr
+    assert json.loads((empty / "pi-shared-openai-context.json").read_text()) == {"mode": "standard"}
 
 
 def test_launch_fills_ceilings_for_models_pi_adds_later(machine):
@@ -360,29 +433,26 @@ def test_launch_fills_ceilings_for_models_pi_adds_later(machine):
     before = model_file.read_bytes()
     assert launch(machine, "openai").returncode == 0
     assert model_file.read_bytes() == before
-    # A profile without models.json is not given one by a launch.
+    # Only the shortcut's native profile is given a models.json, once Pi has listed models.
     other = machine["home"] / "other-profile"
     other.mkdir()
+    pi_subscription_catalog(other)
     assert launch(machine, "openai", env_extra={"PI_CODING_AGENT_DIR": str(other)}).returncode == 0
     assert not (other / "models.json").exists()
+    model_file.unlink()
+    store.unlink()
+    assert launch(machine, "openai").returncode == 0
+    assert not model_file.exists()  # Pi has not listed any models yet.
+    pi_subscription_catalog(profile)
+    assert launch(machine, "openai").returncode == 0
+    assert set(json.loads(model_file.read_text())["providers"]["openai"]["modelOverrides"]) == {
+        "gpt-6-sol", "gpt-6.1-sol"}
     # A gateway-generated profile is never changed by a launch.
     generated = machine["home"] / ".pi-omlx/agent/models.json"
     before = generated.read_bytes()
     result = launch(machine, env_extra={"PI_CODING_AGENT_DIR": str(generated.parent)})
     assert result.returncode == 0 and not result.stderr, result.stderr
     assert generated.read_bytes() == before
-
-
-def test_openai_context_choice_uses_explicit_native_profile(machine):
-    assert render(machine, "--direct-launchers").returncode == 0
-    profile = machine["home"] / "custom-native-profile"
-    profile.mkdir()
-    result = launch(machine, "openai", "--set-context=standard", upstream=False,
-                    env_extra={"PI_CODING_AGENT_DIR": str(profile)})
-    assert result.returncode == 0, result.stderr
-    overrides = json.loads((profile / "models.json").read_text())["providers"]["openai-codex"]["modelOverrides"]
-    assert len(overrides) == 6 and {item["contextWindow"] for item in overrides.values()} == {272000}
-    assert not (machine["home"] / ".pi/agent/models.json").exists()
 
 
 def test_openai_context_choice_refuses_gateway_output_and_unavailable_route(machine):

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -169,7 +170,8 @@ def routes_for(aliases, provider, profile, direct, claude_bridge_only=False):
     if direct:
         if "anthropic" in routes and not claude_bridge_only:
             raise ValueError("gateway alias 'anthropic' conflicts with the direct Anthropic shortcut; rename the gateway alias before enabling direct launchers")
-        routes["openai"] = {"provider": "openai", "model": "gpt-6-astra",
+        # No model: the profile's saved one, else stock Pi's own default (see pi_default_model).
+        routes["openai"] = {"provider": "openai", "model": None,
                             "profile": None, "gateway": False}
         if not claude_bridge_only:
             routes["anthropic"] = {"provider": "anthropic", "model": "claude-sonnet-4-6",
@@ -243,7 +245,9 @@ def load_config(path):
             raise ValueError("Invalid/reserved route alias")
         if not isinstance(route, dict) or set(route) != {"provider", "model", "profile", "gateway"}:
             raise ValueError("Invalid route")
-        if any(not isinstance(route[k], str) or not route[k] or "\0" in route[k] for k in ("provider", "model")):
+        unresolved = alias == "openai" and route["model"] is None and route["gateway"] is False
+        if any(not isinstance(route[k], str) or not route[k] or "\0" in route[k]
+               for k in ("provider",) + (() if unresolved else ("model",))):
             raise ValueError("Invalid route model/provider")
         if type(route["gateway"]) is not bool:
             raise ValueError("Invalid route kind")
@@ -512,6 +516,52 @@ def subscription_provider(profile, *, require_login=False):
     return "openai"
 
 
+def pi_default_model(executable, provider):
+    """Stock Pi's built-in default model for `provider`, or None when it cannot be read.
+
+    Pi keeps it in defaultModelPerProvider (dist/core/model-resolver.js), which its
+    package does not export, so read it from the installed package by path.
+    """
+    package = Path(executable).resolve().parents[2]  # <package>/dist/bundle/cli.js
+    resolver = package / "dist/core/model-resolver.js"
+    try:  # The interpreter stock Pi runs under, from its #! line.
+        with open(executable, "rb") as stream:
+            shebang = stream.readline(512).decode(errors="replace")[2:].split()
+    except OSError:
+        shebang = []
+    node = (shebang[0] if shebang and Path(shebang[0]).name == "node" and os.access(shebang[0], os.X_OK)
+            else shutil.which("node"))
+    try:
+        name = json.loads((package / "package.json").read_text()).get("name")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if name != "@earendil-works/pi-coding-agent" or not resolver.is_file() or not node:
+        return None
+    script = ("const [, url, provider] = process.argv;"
+              "const { defaultModelPerProvider: models } = await import(url);"
+              "const model = models?.[provider]; if (typeof model === 'string') process.stdout.write(model);")
+    try:
+        result = subprocess.run([node, "--input-type=module", "-e", script, resolver.as_uri(), provider],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    model = result.stdout.strip()
+    return model if result.returncode == 0 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", model) else None
+
+
+def option_value(argv, name):
+    """The value stock Pi uses for a space-separated option such as --provider: the last one."""
+    value, i = None, 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            break
+        if token == name:
+            value = argv[i + 1] if i + 1 < len(argv) else None
+        i += 2 if token in STOCK_VALUES else 1
+    return value
+
+
 def native_model_file(config, profile):
     """Return the profile's native models.json, refusing a gateway-generated catalog."""
     model_file = Path(profile) / "models.json"
@@ -581,7 +631,7 @@ def model_listing(config):
     for alias, route in routes.items():
         if alias not in covered:
             label = {"openai": " · ChatGPT subscription", "anthropic": " · Claude (OAuth or API key)"}
-            add([alias], route["model"] + (label.get(alias, "") if not route["gateway"] else ""),
+            add([alias], (route["model"] or "Pi default model") + (label.get(alias, "") if not route["gateway"] else ""),
                 "gateway" if route["gateway"] else "direct")
     order = list(MODEL_GROUPS)
     rows.sort(key=lambda row: (order.index(row["group"]), row["alias"]))
@@ -614,7 +664,7 @@ def print_models(config, flags):
             alternate = f" (also: {', '.join(row['aliases'])})" if row["aliases"] else ""
             lines.append(f"  {marker} {row['alias']:<{width}}  {text(row['name'])}{alternate}")
             if "--verbose" in flags:
-                lines.append(f"    {'':<{width}}  Route: {text(row['provider'])}/{text(row['model'])}")
+                lines.append(f"    {'':<{width}}  Route: {text(row['provider'])}/{text(row['model'] or '(Pi default)')}")
                 profile = os.environ.get("PI_CODING_AGENT_DIR") or row["profile"] or str(Path.home() / ".pi/agent")
                 lines.append(f"    {'':<{width}}  Profile: {text(profile)}")
         sections.append("\n".join(lines))
@@ -704,7 +754,7 @@ def main(argv=None):
                     if alias in ("openai", "anthropic") and not route["gateway"]:
                         profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
                         route = native_default_route(route, config, profile)
-                    print(f"{alias}\t{route['provider']}/{route['model']}")
+                    print(f"{alias}\t{route['provider']}/{route['model'] or '(Pi default)'}")
             else:
                 print("Pi launcher configuration OK (offline; no inference).")
             return 0
@@ -724,10 +774,11 @@ def main(argv=None):
             mode = argv[1].split("=", 1)[1]
             changed = configure(model_file, mode=mode)
             contexts = subscription_contexts(profile)
-            sizes = sorted({windows[mode == "max"] for windows in contexts.values()})
-            print(f"Saved ChatGPT subscription context: {mode} ({'/'.join(f'{s // 1000}K' for s in sizes)}) "
-                  f"for {len(contexts)} models in {model_file} ({changed} changed); future sessions only.",
-                  file=sys.stderr)
+            sizes = "/".join(f"{s // 1000}K" for s in sorted({w[mode == "max"] for w in contexts.values()}))
+            models = (f"{len(contexts)} models ({sizes})" if contexts else
+                      "no models yet (Pi lists them after its first run)")
+            print(f"Saved ChatGPT subscription context: {mode} for {models} in {model_file} "
+                  f"({changed} changed); models added later follow it. Future sessions only.", file=sys.stderr)
             return 0
         executable = upstream()
         env = dict(os.environ)
@@ -779,6 +830,12 @@ def main(argv=None):
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
             if alias in ("openai", "anthropic") and not route["gateway"]:
                 route = native_default_route(route, config, profile)
+            if route["model"] is None:
+                model = pi_default_model(executable, route["provider"])
+                if model is None:
+                    raise ValueError("No OpenAI model is saved and stock Pi's default could not be read; "
+                                     "run pi openai --model <id> --default (pi --list-models openai lists them)")
+                route = {**route, "model": model}
             if save:
                 settings_path = Path(profile).expanduser() / "settings.json"
                 raw = read_owned(settings_path, missing=True)
@@ -797,6 +854,13 @@ def main(argv=None):
             if not route["gateway"]:
                 for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
                     env.pop(key, None)
+        elif not utility and "--provider" in opts and "--model" not in opts:
+            # Stock Pi rejects --provider without --model: use its own default for that provider.
+            # (It reads only the space form, last one wins; --provider=x is not its option.)
+            provider = option_value(argv, "--provider")
+            model = pi_default_model(executable, provider) if provider else None
+            if model:
+                argv = ["--model", model, *argv]
         elif config and not explicit_model and not opts & {"--resume", "-r", "--continue", "-c", "--session", "--fork"}:
             if "PI_CODING_AGENT_DIR" not in env and config.get("defaultProfile"):
                 env["PI_CODING_AGENT_DIR"] = config["defaultProfile"]
@@ -812,15 +876,18 @@ def main(argv=None):
                 if result.returncode:
                     return result.returncode
         if config and not utility and not (route and route["gateway"]):
-            # Models Pi's catalog adds since setup get their subscription context ceiling,
-            # in the models.json setup created (other profiles use --set-context).
+            # Models in Pi's subscription catalog get their context ceiling. Only the
+            # shortcut's native profile is given a models.json; others use --set-context.
             profile = Path(env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
+            shortcut = config["routes"].get("openai") or {}
+            native = Path(shortcut.get("profile") or Path.home() / ".pi/agent").expanduser()
             try:
                 try:
                     model_file = native_model_file(config, profile)
                 except ValueError:
                     model_file = None  # Gateway-owned catalogs are left to the gateway.
-                if model_file and model_file.is_file() and not model_file.is_symlink():
+                if (model_file and not model_file.is_symlink()
+                        and (model_file.is_file() or profile.resolve() == native.resolve())):
                     from pi_codex_context import configure as configure_context
                     configure_context(model_file)
             except Exception as exc:  # Never block a launch on this best-effort update.

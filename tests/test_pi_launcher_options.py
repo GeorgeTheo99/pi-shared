@@ -77,7 +77,7 @@ def test_canonical_and_legacy_flags_render_canonical_regen(machine, flag):
     assert result.returncode == 0, result.stderr
     text = assert_state(machine, True, "ls99-models")
     assert '-u PI_CODING_AGENT_DIR -u OPENAI_API_KEY -u OPENAI_BASE_URL' in text
-    assert 'pi --provider "$provider" --model gpt-6-astra --models "$provider/*"' in text
+    assert 'pi --provider "$provider" --models "$provider/*"' in text  # pi-launch adds Pi's default model
     assert '--provider anthropic --model claude-sonnet-4-6 --models "anthropic/*"' in text
     assert render(machine, "--check").returncode == 0
 
@@ -102,7 +102,7 @@ def run_pi_openai(machine, override, auth=None):
 
 
 @pytest.mark.skipif(not shutil.which("zsh") or not shutil.which("plutil"), reason="zsh and plutil are required")
-@pytest.mark.parametrize("override", [[], ["--model", "gpt-5.5"]])
+@pytest.mark.parametrize("override", [[], ["--model", "gpt-6.2-sol"]])
 @pytest.mark.parametrize("auth,provider", [
     (None, "openai"),
     ({"openai": {"type": "oauth"}, "openai-codex": {"type": "oauth"}}, "openai"),
@@ -114,8 +114,7 @@ def test_openai_launcher_uses_the_subscription_and_preserves_explicit_override(m
     result = run_pi_openai(machine, override, auth)
     assert result.returncode == 0, result.stderr
     invocation = json.loads(result.stdout.splitlines()[-1])
-    assert invocation["args"] == ["--provider", provider, "--model", "gpt-6-astra",
-                                  "--models", f"{provider}/*", *override]
+    assert invocation["args"] == ["--provider", provider, "--models", f"{provider}/*", *override]
     assert all(value is None for value in invocation["env"].values())
 
 

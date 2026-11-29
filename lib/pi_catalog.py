@@ -407,17 +407,6 @@ def _apply_reasoning(model: dict, kind: str, meta: dict) -> None:
         elif identities & {"claude-opus-4-6", "claude-sonnet-4-6"}:
             compat["forceAdaptiveThinking"] = True
             level_map["max"] = "max"
-    elif kind == "openai-responses":
-        if identities & {"gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"}:
-            level_map.update({"off": "none", "xhigh": "xhigh", "max": "max"})
-        elif identities & {"gpt-5.5-pro"}:
-            level_map.update({"off": None, "minimal": None, "low": None, "xhigh": "xhigh"})
-        elif identities & {"gpt-5.5"}:
-            level_map.update({"off": "none", "minimal": None, "xhigh": "xhigh"})
-        elif identities & {"gpt-5.4-pro"}:
-            level_map.update({"off": None, "xhigh": "xhigh"})
-        elif identities & {"gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano"}:
-            level_map.update({"off": "none", "xhigh": "xhigh"})
 
     if level_map:
         model["thinkingLevelMap"] = level_map
@@ -1099,12 +1088,11 @@ def _render_pi_openai() -> str:
     # api.openai.com), with any API-key env unset so the subscription auth path
     # is used. A profile with only the legacy openai-codex login keeps it, and a
     # stored OpenAI API key is refused rather than billed (plutil reads only the
-    # credential types). The model is pinned because Pi only applies --provider when
-    # resolving --model; without a pinned model Pi falls through to its
-    # built-in default (google/gemini). --models scopes the Ctrl+P + /model
-    # picker to OpenAI routes only (the default profile's models.json is the
-    # gateway catalog symlink). Last flag wins, so user-supplied
-    # --model/--models still override both.
+    # credential types). No model is pinned: stock Pi rejects --provider without
+    # --model, so pi-launch adds stock Pi's own default for the provider.
+    # --models scopes the Ctrl+P + /model picker to OpenAI routes only (the default
+    # profile's models.json is the gateway catalog symlink). Last flag wins, so
+    # user-supplied --model/--models still override.
     return (
         "pi-openai() {\n"
         '  local auth="$HOME/.pi/agent/auth.json" provider=openai openai_type\n'
@@ -1117,7 +1105,7 @@ def _render_pi_openai() -> str:
         "  fi\n"
         '  echo "Pi → OpenAI subscription (ChatGPT Plus/Pro via Sign in with ChatGPT)"\n'
         "  env -u PI_CODING_AGENT_DIR -u OPENAI_API_KEY -u OPENAI_BASE_URL \\\n"
-        '    pi --provider "$provider" --model gpt-6-astra --models "$provider/*" "$@"\n'
+        '    pi --provider "$provider" --models "$provider/*" "$@"\n'
         "}"
     )
 

@@ -371,9 +371,7 @@ def test_cloud_gpt_uses_responses_api(tmp_path):
     m = json.loads((tmp_path / "models.json").read_text())["providers"]["ls99-models"]["models"][0]
     assert m["api"] == "openai-responses"
     assert m["reasoning"] is True
-    assert m["thinkingLevelMap"]["off"] == "none"
-    assert m["thinkingLevelMap"]["xhigh"] == "xhigh"
-    assert "max" not in m["thinkingLevelMap"]
+    assert "thinkingLevelMap" not in m  # Pi's generic levels; no per-model GPT map.
     assert "baseUrl" not in m  # openai-shaped uses provider /v1 base
 
 
@@ -524,29 +522,6 @@ def test_openrouter_deepseek_v4_matches_current_pi_effort_map(tmp_path):
         "high": "high", "xhigh": "xhigh", "max": None,
     }
     assert m["compat"]["requiresReasoningContentOnAssistantMessages"] is True
-
-
-@pytest.mark.parametrize(
-    ("model_id", "expected"),
-    [
-        ("gpt-5.4-pro", {"off": None, "xhigh": "xhigh"}),
-        ("gpt-5.5", {"off": "none", "minimal": None, "xhigh": "xhigh"}),
-        ("gpt-5.5-pro", {"off": None, "minimal": None, "low": None, "xhigh": "xhigh"}),
-        ("gpt-5.6-sol", {"off": "none", "xhigh": "xhigh", "max": "max"}),
-    ],
-)
-def test_openai_responses_variant_effort_restrictions(tmp_path, model_id, expected):
-    aliases = {
-        f"cloud:{model_id}": {
-            "name": model_id, "alias": "gpt", "provider": "openai",
-            "provider_model_id": model_id, "thinking": "optional",
-        },
-    }
-    p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "models.json"))
-    assert r.returncode == 0, r.stderr
-    m = json.loads((tmp_path / "models.json").read_text())["providers"]["ls99-models"]["models"][0]
-    assert m["thinkingLevelMap"] == expected
 
 
 def test_cloud_gemini_openrouter_reasoning(tmp_path):
@@ -735,7 +710,7 @@ def test_ls99_extras_adds_pi_default_and_pi_openai(tmp_path):
     assert "pi-openai()" in launchers
     assert "pi-anthropic()" in launchers
     assert "-u PI_CODING_AGENT_DIR" in launchers  # both use default profile
-    assert 'pi --provider "$provider" --model gpt-6-astra --models "$provider/*"' in launchers
+    assert 'pi --provider "$provider" --models "$provider/*"' in launchers
     pi_list = launchers.split("pi-list() {", 1)[1].split("\n}", 1)[0]
     assert pi_list.index("Cloud models") < pi_list.index("Direct Pi:") < pi_list.index("Management:")
     assert "pi-default" in pi_list

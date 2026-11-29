@@ -11,12 +11,11 @@
  *                on REVISE the worker retries with the redirect, up to
  *                `maxRounds`. Accepted (or max-round) build is returned.
  *
- * The worker defaults to the ChatGPT subscription model
- * `openai/gpt-5.6-sol` (ChatGPT subscription), auto-routed through the `~/.pi/agent` profile
- * by the shared subagent runner's GPT-family subscription routing. Override per call via
- * `args.workerModel`. Reviewer/planner/scout inherit the parent session model
- * — on a resident local model that keeps spawn cost at ~0 swap, which is the
- * whole point of not auto-routing those roles (see AGENTS.md residency note).
+ * Every stage, the worker included, inherits the parent session model unless
+ * `args.<stage>Model` routes it elsewhere — on a resident local model that keeps
+ * spawn cost at ~0 swap (see AGENTS.md residency note). A GPT `openai/<model>`
+ * is auto-routed through the `~/.pi/agent` ChatGPT subscription profile by the
+ * shared subagent runner.
  *
  * Run from Pi:
  *   workflow({ name: "implement", args: {
@@ -27,7 +26,7 @@
  *     scoutModel:   "ls99-models/qwen3.6-27b-mlx",  // optional, default = inherit parent
  *     plannerModel: "ls99-models/glm-5.2-mxfp4",    // optional, default = inherit parent
  *     reviewerModel:"ls99-models/qwen3.6-27b-mlx",  // optional, default = inherit parent
- *     workerModel:  "openai/gpt-5.6-sol",            // optional, default = GPT-5.6 Sol
+ *     workerModel:  "openai/gpt-6.2-sol",            // optional, default = inherit parent
  *   } })
  *
  * Returns { phases, rounds, accepted, plan, finalOutput, recon, history }.
@@ -49,8 +48,7 @@ const maxRounds = Math.max(1, Math.min(6, Number(args.maxRounds ?? 2) || 2));
 // on a resident local model those phases cost ~0 swap). Set any of them to a
 // `provider/model` id to route that stage elsewhere — e.g. offload read-only
 // recon/review to a free local gateway model when the parent is a metered
-// cloud model. The worker defaults to Codex 5.6 Sol via the OpenAI Codex
-// subscription provider (auto-routed through ~/.pi/agent, no agentDir needed).
+// cloud model.
 const modelFor = (stage) => {
   const raw = String(args[`${stage}Model`] ?? "").trim();
   return raw || undefined;
@@ -58,7 +56,7 @@ const modelFor = (stage) => {
 const scoutModel = modelFor("scout");
 const plannerModel = modelFor("planner");
 const reviewerModel = modelFor("reviewer");
-const workerModel = modelFor("worker") ?? "openai/gpt-5.6-sol";
+const workerModel = modelFor("worker");
 
 const reviewerAgent = "reviewer";
 const plannerAgent = "planner";

@@ -139,7 +139,7 @@ Requirements and behavior:
 - `pi` must be installed separately and available on `PATH`, or set `PI_VANILLA_PI_BIN=/path/to/pi`.
 - It uses `~/.pi/vanilla-agent` and `~/.pi/vanilla-sessions` by default.
 - If `~/.pi/vanilla-agent/auth.json` does not exist, it symlinks `~/.pi/agent/auth.json` so existing Pi login/auth can be reused without copying secrets.
-- Defaults are `PI_VANILLA_MODEL=gpt-6-astra` and `PI_VANILLA_THINKING=high`. Without `PI_VANILLA_PROVIDER` it uses the ChatGPT plan: `openai` signed in with Sign in with ChatGPT, else the legacy `openai-codex` login, never an OpenAI API key (it clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`); override those environment variables per machine if needed.
+- `PI_VANILLA_MODEL` is unset by default, so the pi-shared launcher adds stock Pi's default model for the provider; set it when `PI_VANILLA_PI_BIN` points at stock Pi itself, which requires `--model` with `--provider`. `PI_VANILLA_THINKING` defaults to `high`. Without `PI_VANILLA_PROVIDER` it uses the ChatGPT plan: `openai` signed in with Sign in with ChatGPT, else the legacy `openai-codex` login, never an OpenAI API key (it clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`); override those environment variables per machine if needed.
 - Existing shell aliases/functions for `pi` do not affect `pi-vanilla`; if a machine already has a `pi-vanilla` alias/function, remove it or point it at this script.
 
 ## oMLX/cloud profile repair
@@ -202,7 +202,7 @@ Contract:
   `pi openai` is the ChatGPT-subscription preset (when direct routes are enabled):
   the `openai` provider signed in with Sign in with ChatGPT. It follows the native
   profile's saved OpenAI model default (a legacy `openai-codex` default carries
-  over; otherwise GPT-6 Astra) and clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`. A
+  over; otherwise stock Pi's built-in default) and clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`. A
   profile with only the legacy `openai-codex` login keeps it, and a stored OpenAI
   API key is refused rather than billed (`pi-openai` and `pi-vanilla` apply the
   same rule; `pi-vanilla` falls back to `openai-codex` instead of refusing).
@@ -249,7 +249,8 @@ Contract:
 - `pi models --json` emits `{version: 1, models: [...], savedDefault: ...}` with one
   row per primary alias: `alias`, alternate `aliases`, `name`, `group`
   (`local|cloud|gateway|direct`), `provider`, `model`, configured `profile`, `gateway`,
-  and boolean `default`. `savedDefault` is null or the selected profile's saved
+  and boolean `default` (`model` is null for the direct `openai` row when no default is
+  saved; stock Pi's built-in default then applies). `savedDefault` is null or the selected profile's saved
   `{provider, model, profile}`. Filters apply only to `models`; `--verbose` does not
   change JSON. No credentials, gateway URLs, or authentication state are included.
 

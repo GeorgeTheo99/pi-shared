@@ -79,7 +79,7 @@ The optional `pi openai` preset selects the `openai` provider signed in with
 Sign in with ChatGPT (`/login openai`), OpenAI's supported way to use a ChatGPT
 Plus/Pro plan in Pi, not OpenAI API-key billing; it follows that profile's
 `/model`-saved OpenAI default (a legacy `openai-codex` default carries over; or
-GPT-6 Astra when none is saved). A profile with only the legacy `openai-codex`
+stock Pi's own default for the provider when none is saved). A profile with only the legacy `openai-codex`
 login keeps it, and `pi openai` refuses a stored OpenAI API key rather than bill it. The optional `pi anthropic` and
 `pi-anthropic` presets use Pi's native Anthropic provider: sign in with
 `/login anthropic` to use OAuth, or use an Anthropic API key. Unlike Codex,
@@ -87,18 +87,18 @@ Pi's Claude Pro/Max OAuth usage is billed as **extra usage per token**, not
 against plan limits. Subagents therefore run Claude models through
 [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) (Claude
 Code on the plan) whenever a profile loads it, running the requested model
-only when none does, and `/panel` prefers it. On setup/update and on each `pi` launch
-(into the profile's existing `models.json`), pi-shared adds missing ChatGPT subscription context overrides to `openai` and legacy
-`openai-codex` for every subscription model in Pi's catalog, including models Pi adds
-later: each gets its max context (the `max_context_window` the Sign in with ChatGPT
-model list reports, read from the Codex CLI's cache when present, else 872K).
-`openai` inherits an existing `openai-codex` choice, and existing overrides are
+only when none does, and `/panel` prefers it. On setup/update and on each `pi` launch,
+pi-shared adds missing ChatGPT subscription context overrides to `openai` and legacy
+`openai-codex` for exactly the subscription models in Pi's own catalog, including
+models Pi adds later: each gets its max context (the `max_context_window` the Sign in
+with ChatGPT model list reports, read from the Codex CLI's cache when present, else
+872K). `openai` inherits an existing `openai-codex` choice, and existing overrides are
 untouched. These overrides apply to the whole `openai` provider, so an OpenAI API
 key used on the same profile shares them.
 `pi openai --set-context=standard|max` explicitly saves each subscription model's
 default or max context in the selected profile, for future sessions only; it replaces
 those existing context values but leaves other models alone, and models added later
-follow a saved standard choice.
+follow the saved choice.
 The preset label is shown before authentication, but Claude appears in `/model`
 only after Anthropic credentials are available. The [Anthropic tool-schema
 compatibility hook](extensions/anthropic-schema/index.ts) removes unsupported
@@ -565,8 +565,9 @@ package removal is a separate operation.
 
 `pi-vanilla` launches stock Pi without shared packages, extensions, skills,
 prompts, themes, or context files to help diagnose customization failures.
-It defaults to `openai/gpt-6-astra` and needs Sign in with ChatGPT (`/login openai`);
-`PI_VANILLA_PROVIDER` and `PI_VANILLA_MODEL` select another available provider/model.
+It uses the ChatGPT plan with stock Pi's default model for it and needs Sign in with
+ChatGPT (`/login openai`); `PI_VANILLA_PROVIDER` and `PI_VANILLA_MODEL` select another
+available provider/model.
 It is not a credential reset or environment repair tool.
 [Recovery launcher](bin/pi-vanilla).
 

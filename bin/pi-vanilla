@@ -46,7 +46,13 @@ if [[ -z "$PROVIDER" ]]; then
   fi
   CLEAR_OPENAI_ENV=1
 fi
-MODEL="${PI_VANILLA_MODEL:-gpt-6-astra}"
+# Without PI_VANILLA_MODEL, the pi-shared launcher adds stock Pi's own default for
+# the provider. Stock Pi alone rejects --provider without --model, so set
+# PI_VANILLA_MODEL when PI_VANILLA_PI_BIN is stock Pi itself.
+MODEL_ARGS=()
+if [[ -n "${PI_VANILLA_MODEL:-}" ]]; then
+  MODEL_ARGS=(--model "$PI_VANILLA_MODEL")
+fi
 THINKING="${PI_VANILLA_THINKING:-high}"
 
 # shellcheck disable=SC2086 # Intentionally empty or two literal options.
@@ -56,7 +62,7 @@ exec env ${CLEAR_OPENAI_ENV:+-u OPENAI_API_KEY -u OPENAI_BASE_URL} \
   PI_SKIP_VERSION_CHECK="${PI_SKIP_VERSION_CHECK:-1}" \
   "$PI_BIN" \
   --provider "$PROVIDER" \
-  --model "$MODEL" \
+  ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
   --thinking "$THINKING" \
   --session-dir "$VANILLA_SESSION_DIR" \
   --no-extensions \

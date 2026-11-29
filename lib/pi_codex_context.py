@@ -7,13 +7,17 @@ default context_window. These are not API-key context limits. They apply to
 the `openai` provider, which the openai shortcut signs in to with Sign in with
 ChatGPT, and to the legacy `openai-codex` provider.
 
-The models come from Pi's own subscription catalog (the `openai-codex` entry
-of the profile's models-store.json, refreshed by Pi), so models Pi adds later
-are covered without a pi-shared release. Each model's ceiling is the
-max_context_window the local Codex CLI cached from the ChatGPT model list
-(~/.codex/models_cache.json) when it lists the model, and otherwise
+The models are exactly those in Pi's own subscription catalog (the
+`openai-codex` entry of the profile's models-store.json, which Pi refreshes),
+so models Pi adds are covered without a pi-shared release, retired ones are not
+re-added, and a profile Pi has not run in yet gets nothing. Each model's
+ceiling is the max_context_window the local Codex CLI cached from the ChatGPT
+model list (~/.codex/models_cache.json) when it lists the model, and otherwise
 SUBSCRIPTION_MAX_CONTEXT, the ceiling that list reports for every long-context
 subscription model so far.
+
+`pi openai --set-context=standard|max` records its choice in the profile's
+CHOICE_FILE, so models added later follow it; without one they get their max.
 """
 from __future__ import annotations
 
@@ -29,15 +33,7 @@ from pi_cli import atomic_write, dump, read_owned
 CODEX_STANDARD_CONTEXT = 272000
 SUBSCRIPTION_MAX_CONTEXT = 872000
 SUBSCRIPTION_PROVIDERS = ("openai", "openai-codex")
-# Reviewed subscription models, used when the profile has no Pi catalog yet.
-CODEX_MAX_CONTEXT = {
-    "gpt-5.6-luna": SUBSCRIPTION_MAX_CONTEXT,
-    "gpt-5.6-sol": SUBSCRIPTION_MAX_CONTEXT,
-    "gpt-5.6-terra": SUBSCRIPTION_MAX_CONTEXT,
-    "gpt-6-astra": SUBSCRIPTION_MAX_CONTEXT,
-    "gpt-6-luna": SUBSCRIPTION_MAX_CONTEXT,
-    "gpt-6-sol": SUBSCRIPTION_MAX_CONTEXT,
-}
+CHOICE_FILE = "pi-shared-openai-context.json"
 CONTEXT_LIMIT = 10_000_000  # Rejects corrupt catalog values.
 
 
@@ -59,43 +55,38 @@ def _catalog(path: Path, provider: str | None, key: str) -> dict[str, dict]:
 
 
 def subscription_contexts(profile: Path, codex_home: Path | None = None) -> dict[str, tuple[int, int]]:
-    """Map each subscription model to its (standard, max) context windows."""
+    """Map each subscription model in Pi's catalog to its (standard, max) context windows."""
     if codex_home is None:
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     codex = {slug: ceiling for slug, model in _catalog(codex_home / "models_cache.json", None, "slug").items()
              if (ceiling := _window(model.get("max_context_window")))}
-    standards = {model: CODEX_STANDARD_CONTEXT for model in CODEX_MAX_CONTEXT}
-    for model_id, model in _catalog(profile / "models-store.json", "openai-codex", "id").items():
-        if model.get("type", "chat") == "chat" and (standard := _window(model.get("contextWindow"))):
-            standards[model_id] = standard
     contexts = {}
-    for model, standard in standards.items():
+    for model_id, model in _catalog(Path(profile) / "models-store.json", "openai-codex", "id").items():
+        standard = _window(model.get("contextWindow"))
+        if model.get("type", "chat") != "chat" or standard is None:
+            continue
         # Short-context models (such as Spark) get a ceiling only when Codex reports one.
-        ceiling = codex.get(model) or (
+        ceiling = codex.get(model_id) or (
             SUBSCRIPTION_MAX_CONTEXT if standard >= CODEX_STANDARD_CONTEXT else None)
         if ceiling and ceiling >= standard:
-            contexts[model] = (standard, ceiling)
+            contexts[model_id] = (standard, ceiling)
     return contexts
 
 
-def _saved_windows(overrides: dict, contexts: dict) -> dict:
-    return {model: value["contextWindow"] for model, value in overrides.items()
-            if model in contexts and isinstance(value, dict) and "contextWindow" in value}
-
-
-def _prefers_standard(overrides: dict, contexts: dict) -> bool:
-    """True after pi openai --set-context=standard: every reviewed and saved window is a standard."""
-    saved = _saved_windows(overrides, contexts)
-    choices = {model: standard for model, (standard, ceiling) in contexts.items() if standard != ceiling}
-    reviewed = [model for model in CODEX_MAX_CONTEXT if model in choices]
-    return (bool(reviewed) and all(model in saved for model in reviewed)
-            # A default Pi later raises still counts, so the choice survives catalog updates.
-            and all(saved[model] in (choices[model], CODEX_STANDARD_CONTEXT) for model in saved if model in choices))
+def saved_choice(profile: Path) -> str:
+    """The mode the last `pi openai --set-context` saved for this profile (max when none)."""
+    raw = read_owned(Path(profile) / CHOICE_FILE, missing=True)
+    if not raw:
+        return "max"
+    choice = json.loads(raw)
+    if not isinstance(choice, dict) or choice.get("mode") not in ("standard", "max"):
+        raise ValueError(f"Expected {{\"mode\": \"standard\"|\"max\"}} in {Path(profile) / CHOICE_FILE}")
+    return choice["mode"]
 
 
 def configure(path: Path, *, check: bool = False, mode: str | None = None,
               codex_home: Path | None = None) -> int:
-    """Fill absent subscription ceilings, or explicitly set every subscription context to standard or max."""
+    """Fill absent subscription contexts, or explicitly set and save every one to standard or max."""
     if mode not in (None, "standard", "max") or (check and mode is not None):
         raise ValueError("Codex context mode must be standard or max")
     if path.is_symlink():
@@ -113,6 +104,7 @@ def configure(path: Path, *, check: bool = False, mode: str | None = None,
     providers = config.get("providers", {})
     if not isinstance(providers, dict):
         raise ValueError(f"Expected providers object: {path}")
+    choice = saved_choice(path.parent) if mode is None else mode
     contexts = subscription_contexts(path.parent, codex_home)
     overrides_by_provider = {}
     for provider in SUBSCRIPTION_PROVIDERS:
@@ -127,35 +119,39 @@ def configure(path: Path, *, check: bool = False, mode: str | None = None,
                 raise ValueError(f"Expected {provider} {model} override object: {path}")
         overrides_by_provider[provider] = (entry, overrides)
     legacy = overrides_by_provider["openai-codex"][1]
+    targets = {model: windows[choice == "max"] for model, windows in contexts.items()}
     changes = {}
     for provider, (entry, overrides) in overrides_by_provider.items():
         if mode is None:
-            # New models follow a saved standard choice; otherwise they get their ceiling.
-            source = overrides if provider != "openai" or _saved_windows(overrides, contexts) else legacy
-            standard_choice = _prefers_standard(source, contexts)
-            targets = {model: standard if standard_choice else ceiling
-                       for model, (standard, ceiling) in contexts.items()}
+            provider_targets = dict(targets)
             if provider == "openai":
                 # Moving to Sign in with ChatGPT keeps the context the owner chose for openai-codex.
-                targets.update({model: value["contextWindow"] for model, value in legacy.items()
-                                if model in contexts and value.get("contextWindow") in contexts[model]})
-            missing = [model for model in targets if "contextWindow" not in overrides.get(model, {})]
+                provider_targets.update({model: value["contextWindow"] for model, value in legacy.items()
+                                         if model in contexts and value.get("contextWindow") in contexts[model]})
+            missing = [model for model in provider_targets if "contextWindow" not in overrides.get(model, {})]
         else:
-            targets = {model: windows[mode == "max"] for model, windows in contexts.items()}
+            provider_targets = targets
             missing = [model for model, size in targets.items()
                        if overrides.get(model, {}).get("contextWindow") != size]
         if missing:
-            changes[provider] = (entry, overrides, missing, targets)
+            changes[provider] = (entry, overrides, missing, provider_targets)
     if changes and not check:
         config = dict(config)
         providers = dict(providers)
-        for provider, (entry, overrides, missing, targets) in changes.items():
+        for provider, (entry, overrides, missing, provider_targets) in changes.items():
             overrides = {**overrides}
             for model in missing:
-                overrides[model] = {**overrides.get(model, {}), "contextWindow": targets[model]}
+                overrides[model] = {**overrides.get(model, {}), "contextWindow": provider_targets[model]}
             providers[provider] = {**entry, "modelOverrides": overrides}
         config["providers"] = providers
         atomic_write(path, dump(config))
+    if mode is not None:
+        try:
+            unchanged = saved_choice(path.parent) == mode
+        except ValueError:
+            unchanged = False  # An explicit choice replaces a malformed one.
+        if not unchanged:
+            atomic_write(path.parent / CHOICE_FILE, dump({"mode": mode}))
     return sum(len(change[2]) for change in changes.values())
 
 

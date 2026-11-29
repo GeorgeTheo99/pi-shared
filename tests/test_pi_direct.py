@@ -17,12 +17,22 @@ def install_direct(machine, *args, **env):
     )
 
 
+def pi_subscription_catalog(profile):
+    """Pi's refreshed subscription catalog, which the context policy reads."""
+    store = profile / "models-store.json"
+    store.write_text(json.dumps({"openai-codex": {"models": [
+        {"id": "gpt-6-sol", "contextWindow": 272000, "type": "chat"},
+        {"id": "gpt-6.1-sol", "contextWindow": 500000, "type": "chat"}]}}))
+    store.chmod(0o600)
+
+
 def test_direct_install_ignores_catalog_and_preserves_native_models(machine):
     home = machine["home"]
     (home / ".pi-omlx/agent").rmdir()
     (home / ".pi-omlx").rmdir()
     native = home / ".pi/agent"
     native.mkdir()
+    pi_subscription_catalog(native)
     models = native / "models.json"
     models.write_text('{"providers":{"custom":{"apiKey":"$CUSTOM_KEY"}}}')
     settings = native / "settings.json"
@@ -189,7 +199,7 @@ def test_direct_config_rejects_gateway_metadata(machine, mutation):
     if mutation == "generation":
         config["generation"]["args"] += ["--aliases", str(machine["aliases"])]
     elif mutation == "route":
-        config["routes"]["openai"]["gateway"] = True
+        config["routes"]["openai"].update(gateway=True, model="gateway-model")
     else:
         config["defaultProfile"] = str(machine["home"] / ".pi-omlx/agent")
     machine["config"].write_text(json.dumps(config))
@@ -229,6 +239,7 @@ def test_add_gateway_preserves_native_configuration_and_is_idempotent(machine, s
     settings.write_text(json.dumps(original))
     (native / "models.json").write_text('{"providers":{"custom":{"apiKey":"$USER_KEY"}}}')
     (native / "auth.json").write_text('{"custom":{"type":"api_key","key":"fixture-only"}}')
+    pi_subscription_catalog(native)
     saved = {path: path.read_bytes() for path in native.glob("*.json")}
     result = install_combined(machine)
     assert result.returncode == 0, result.stderr

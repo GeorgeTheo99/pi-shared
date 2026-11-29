@@ -20,11 +20,13 @@ selection. Use `/login` and `/model` inside Pi, or its native `--provider` and
 `--model` options. Provider/API credentials are not collected by this setup.
 pi-shared fills missing native context overrides for `openai` (Sign in with
 ChatGPT, used by `pi openai`) and legacy `openai-codex` with each subscription
-model's max context, on setup/update and on each `pi` launch (which updates only an
-existing `models.json`). The models are the
-ones in Pi's own subscription catalog (`openai-codex` in the profile's
+model's max context, on setup/update and on each `pi` launch. The models are exactly
+the ones in Pi's own subscription catalog (`openai-codex` in the profile's
 `models-store.json`, which Pi refreshes), so newly released models are covered
-without a pi-shared update. The ceiling is the `max_context_window` that Codex's
+without a pi-shared update and retired ones are not re-added. A profile Pi has not
+run in yet has no catalog, so its overrides arrive on the launch after Pi's first run.
+A launch creates `models.json` only for the `pi openai` shortcut's native profile;
+other profiles are updated only when they already have one. The ceiling is the `max_context_window` that Codex's
 catalog and the Sign in with ChatGPT model list report, taken from the Codex CLI's
 cache (`$CODEX_HOME/models_cache.json`, default `~/.codex`) when it lists the model,
 else 872K, the value reported for every long-context subscription model so far.
@@ -46,15 +48,21 @@ This offline command saves and exits without starting Pi. It replaces the
 `openai-codex` in the selected profile's `models.json`, including any earlier
 per-model context choices, while preserving other override fields and models. A later
 setup/update or launch fills only missing overrides, so it does not undo a saved
-choice, and models added after a standard choice get their default too.
+choice. The choice is saved in the profile's `pi-shared-openai-context.json`, so
+models added later follow it (without one, they get their max).
 Gateway-generated and symlinked model files are refused. Existing Pi sessions
 must restart to read the change; a larger configured window does not itself
 consume tokens or guarantee provider entitlement.
 
 The existing `pi openai` shortcut selects the **ChatGPT/Codex subscription** preset,
 not OpenAI API-key billing. It uses that profile's `/model`-saved Codex default;
-without one, it falls back to GPT-6 Astra. Switching models without saving the
-default (Ctrl+S in `/model`) affects only the current session.
+without one, it uses stock Pi's built-in default for the provider (read from the
+installed Pi package; if that cannot be read it stops and asks for
+`pi openai --model <id> --default`). The same default fills in any launch that passes
+`--provider` without `--model`, which stock Pi would reject. Switching models without
+saving the default (Ctrl+S in `/model`) affects only the current session.
+The launcher config now stores no model for this route (`"model": null`); an older
+pi-shared module rejects that, so after a rollback run `pi-shared setup` to regenerate it.
 
 `pi anthropic` and the generated zsh `pi-anthropic` helper select Pi's native
 Anthropic provider. In Pi run `/login anthropic` and select Claude Pro/Max OAuth;

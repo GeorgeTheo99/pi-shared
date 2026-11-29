@@ -39,8 +39,14 @@ def run_vanilla(tmp_path, auth, **env):
 ])
 def test_default_provider_is_the_plan_login(tmp_path, auth, provider):
     launched = run_vanilla(tmp_path, auth)
-    assert launched["args"][:4] == ["--provider", provider, "--model", "gpt-6-astra"]
+    # No pinned model: the pi-shared launcher adds stock Pi's default for the provider.
+    assert launched["args"][:4] == ["--provider", provider, "--thinking", "high"]
     assert launched["key"] is None
+
+
+def test_explicit_model_is_passed(tmp_path):
+    launched = run_vanilla(tmp_path, {"openai": {"type": "oauth"}}, PI_VANILLA_MODEL="gpt-6.2-sol")
+    assert launched["args"][:4] == ["--provider", "openai", "--model", "gpt-6.2-sol"]
 
 
 def test_explicit_provider_is_kept_with_its_environment(tmp_path):
