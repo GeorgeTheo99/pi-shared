@@ -4,9 +4,22 @@ Peekaboo is the opinionated choice for native macOS desktop interaction; always 
 
 Use the official MCP `peekaboo` server with its full advertised tool catalog. See [setup](peekaboo-setup.md) for the pinned release and permission owner. Pi normally owns the reasoning loop; prefer individual tools over launching another agent. Peekaboo's optional agent/analysis tools may require their own provider configuration and authorization for data transfer or cost. Do not configure provider credentials automatically. This documentation is guidance, not a sandbox, permission grant, or desktop lock.
 
+## When to use it
+
+Default to Peekaboo instead of telling the user to do a GUI step or saying a task is impossible:
+
+| Situation | Do |
+|---|---|
+| The step serves the requested work, is read-only or reversible, and stays in the task's app or browser (read a signed-in page, click through a settings pane the task needs, copy a value an app shows, export from a native app) | Do it with Peekaboo, then report what you did |
+| It would take foreground control while the user may be working, touch an app the task did not involve, or is a sensitive/external action (send, buy, delete, change security settings) | Offer it through `ask_user`: "I can do this with Peekaboo — go ahead?" |
+| Typing fresh credentials or MFA codes, granting macOS privacy permissions, entering a `sudo` or admin password, physical actions | Hand it to the user with the exact steps |
+| The `peekaboo` MCP server is not available | Say so and point the user to `/setup peekaboo`, then offer the user-run fallback |
+
+Never answer "I can't, you'll need to do it" for a step Peekaboo could do without first trying or offering it.
+
 ## Before starting
 
-1. Confirm the user authorized the task and the target application. Prefer APIs/files for structured work and Xcode/XCUITest for native app tests. For web search/interaction, Peekaboo-driven desktop browsing is explicitly authorized alongside `browser_fetch`/`browser_inspect` and `web_search`/`web_fetch`, including the user's logged-in sessions and pages that block those tools. Browser-worker sessions are always signed out, so signed-in sites route here; `app_inspect`/`app_test` cover configured private web apps (see the routing table in `AGENTS.md`).
+1. Confirm the task is authorized and the target application is part of it; an in-scope, reversible step needs no separate approval (see [When to use it](#when-to-use-it)). Prefer APIs/files for structured work and Xcode/XCUITest for native app tests. For web search/interaction, Peekaboo-driven desktop browsing is explicitly authorized alongside `browser_fetch`/`browser_inspect` and `web_search`/`web_fetch`, including the user's logged-in sessions and pages that block those tools. Browser-worker sessions are always signed out, so signed-in sites route here; `app_inspect`/`app_test` cover configured private web apps (see the routing table in `AGENTS.md`).
 2. Discover `mcp__peekaboo` with codemode `searchTools`/`describeTool` or `tool_search`. Use the returned schemas, not guessed parameters. The user-facing `/mcp` manager reports connections and supports reconnect. With a retained legacy adapter only, use its `mcp` discovery tool instead. Do not assume examples from a different backend version apply.
 3. Call its `permissions` tool. Missing permissions are a user setup step: never grant them automatically, modify TCC databases, or request Full Disk Access as a workaround. See [setup](peekaboo-setup.md).
 4. Check `peer_sessions` before desktop mutations. Do not run concurrent desktop-control subagents or parallel actions. Coordinate with any session using the desktop; advisory peer state is NOT a cross-process lock. Stop if another controller or the user is changing the target unexpectedly.

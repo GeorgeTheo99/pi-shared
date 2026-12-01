@@ -18,6 +18,16 @@ test("Peekaboo is the direct recommendation, not a discoverable computer-use ski
   assert.match(guide, /\[setup\]\(peekaboo-setup\.md\)/);
 });
 
+test("Peekaboo is tried or offered before handing GUI steps to the user", () => {
+  for (const text of [instructions, guide]) {
+    assert.ok(text.includes("I can do this with Peekaboo — go ahead?"));
+    assert.ok(text.includes("Never answer \"I can't, you'll need to do it\""));
+    assert.ok(text.includes("/setup peekaboo"));
+  }
+  assert.match(instructions, /Be optimistic about Peekaboo/);
+  assert.match(instructions, /including GUI steps through Peekaboo/);
+});
+
 test("MCP example uses a pinned local command and direct foreground-capable stdio", () => {
   assert.equal(server.command, "/absolute/path/to/pinned/peekaboo");
   assert.equal(server.args[0], "mcp");
