@@ -1,0 +1,1024 @@
+import { fileURLToPath } from "node:url";
+import {
+	createAssistantMessageEventStream,
+	type Api,
+	type AssistantMessage,
+	type AssistantMessageEventStream,
+	type Message,
+	type Model,
+	type SimpleStreamOptions,
+	type TextContent,
+	type ThinkingContent,
+	type TranscriptContext,
+	type Usage,
+} from "@earendil-works/pi-ai";
+import type {
+	CustomEntry,
+	ExtensionAPI,
+	ExtensionContext,
+	ProviderModelConfig,
+} from "@earendil-works/pi-coding-agent";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+	ANTIGRAVITY_PROVIDER,
+	antigravityBaseSlug,
+	antigravityBinary,
+	antigravityCwd,
+	isAntigravityNestingBlocked,
+	listAntigravityModels,
+	type AntigravityListedModel,
+} from "../_shared/antigravity.ts";
+import {
+	AcpClient,
+	type AcpContentBlock,
+	type AcpMcpServerStdio,
+	type AcpPermissionOutcome,
+	type AcpPermissionRequest,
+	type AcpSessionUpdate,
+	type AcpUsage,
+} from "./acp-client.ts";
+
+export const ANTIGRAVITY_ACP_API = "antigravity-acp" as Api;
+export const ANTIGRAVITY_SESSION_ENTRY = "antigravity-session";
+export const ANTIGRAVITY_ACTIVITY_ENTRY = "antigravity-activity";
+export const ANTIGRAVITY_WIDGET_KEY = "antigravity-activity";
+export const ANTIGRAVITY_STATUS_KEY = "antigravity-mode";
+
+export const ANTIGRAVITY_MODES = ["auto", "default", "accept-edits", "plan"] as const;
+export type AntigravityMode = (typeof ANTIGRAVITY_MODES)[number];
+
+const PREFERRED_FIRST_MODEL = "gemini-4-neon";
+const FALLBACK_MODELS: AntigravityListedModel[] = [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }];
+const MODEL_LIST_STARTUP_WAIT_MS = 1_500;
+const CONTEXT_WINDOW = 1_048_576;
+const MAX_TOKENS = 65_536;
+const MAX_WIDGET_TOOL_LINES = 6;
+const MAX_WIDGET_STEP_LINES = 6;
+
+const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i;
+
+// Lean session-only appendix: explains the pi-session MCP tools without ever
+// sending Pi's own system prompt, tool schemas, or chat history.
+const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
+	"This session is hosted inside Pi with a `pi-session` MCP server.",
+	"- Use `memory_read` and `memory_write` to read and maintain the user's curated machine-local Pi project memory for this repository (durable, non-derivable facts only; never secrets).",
+	"- When the user asks to call or consult another Pi model (for example `pi openai`, `pi qwen`, or `provider/model` such as `claude-bridge/claude-opus-5-5` or `openai/gpt-5.4`), use `ask_pi_model`.",
+].join("\n");
+
+export interface AntigravitySessionEntryData {
+	sessionId: string;
+	mode: AntigravityMode;
+	cwd: string;
+}
+
+export interface AntigravityStepItem {
+	title: string;
+	status: string;
+}
+
+export interface AntigravityToolItem {
+	id: string;
+	title: string;
+	kind?: string;
+	status: string;
+	summary?: string;
+}
+
+export interface AntigravityActivityEntryData {
+	steps: AntigravityStepItem[];
+	tools: AntigravityToolItem[];
+}
+
+export function isValidAntigravityMode(value: string | undefined): value is AntigravityMode {
+	return typeof value === "string" && (ANTIGRAVITY_MODES as readonly string[]).includes(value);
+}
+
+/**
+ * Collapses `agy models` entries (which include per-effort slugs like
+ * `gemini-4-neon-high`) to deduplicated base models, putting `gemini-4-neon`
+ * first if present, with a non-empty fallback so startup never blocks long.
+ */
+export function buildAntigravityProviderModels(listed: AntigravityListedModel[]): ProviderModelConfig[] {
+	const deduped = new Map<string, string>();
+	const source = listed.length > 0 ? listed : FALLBACK_MODELS;
+	for (const entry of source) {
+		const id = antigravityBaseSlug(entry.slug.trim());
+		if (!id || deduped.has(id)) continue;
+		const cleanName = entry.name.replace(EFFORT_LABEL_SUFFIX, "").trim() || id;
+		deduped.set(id, cleanName);
+	}
+	if (deduped.size === 0) {
+		deduped.set(FALLBACK_MODELS[0].slug, FALLBACK_MODELS[0].name);
+	}
+
+	const entries = [...deduped.entries()];
+	const preferredIndex = entries.findIndex(([id]) => id === PREFERRED_FIRST_MODEL);
+	if (preferredIndex > 0) {
+		const [preferred] = entries.splice(preferredIndex, 1);
+		entries.unshift(preferred);
+	}
+
+	return entries.map(([id, name]) => ({
+		id,
+		name,
+		api: ANTIGRAVITY_ACP_API,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: CONTEXT_WINDOW,
+		maxTokens: MAX_TOKENS,
+	}));
+}
+
+/** Maps a Pi thinking level to Antigravity ACP `thought_level`. */
+export function mapPiThinkingToAgyThoughtLevel(level: string | undefined): string | undefined {
+	if (!level) return undefined;
+	switch (level.trim().toLowerCase()) {
+		case "off":
+		case "minimal":
+		case "low":
+			return "low";
+		case "medium":
+			return "medium";
+		case "high":
+			return "high";
+		case "xhigh":
+		case "max":
+			return "xhigh";
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Extracts ONLY the latest user message's text and image content blocks.
+ * Never reads system messages, assistant history, or tool results.
+ */
+export function extractLatestUserContentBlocks(messages: Message[]): AcpContentBlock[] {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role !== "user") continue;
+		if (typeof message.content === "string") {
+			return [{ type: "text", text: message.content }];
+		}
+		const blocks: AcpContentBlock[] = [];
+		for (const part of message.content) {
+			if (part.type === "text") {
+				blocks.push({ type: "text", text: part.text });
+			} else if (part.type === "image") {
+				blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			}
+		}
+		return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+	}
+	return [{ type: "text", text: "" }];
+}
+
+function emptyUsage(): Usage {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function mergeUsageFields(target: Usage, raw: AcpUsage | undefined, contextUsed?: number): void {
+	if (raw) {
+		const input = finiteNumber(raw.inputTokens) ?? finiteNumber(raw.input_tokens);
+		const output = finiteNumber(raw.outputTokens) ?? finiteNumber(raw.output_tokens);
+		const cacheRead = finiteNumber(raw.cachedReadTokens) ?? finiteNumber(raw.cache_read_tokens);
+		const cacheWrite = finiteNumber(raw.cachedWriteTokens) ?? finiteNumber(raw.cache_write_tokens);
+		const reasoning = finiteNumber(raw.thoughtTokens) ?? finiteNumber(raw.reasoning_tokens);
+		const total = finiteNumber(raw.totalTokens) ?? finiteNumber(raw.total_tokens);
+
+		if (input !== undefined) target.input = input;
+		if (output !== undefined) target.output = output;
+		if (cacheRead !== undefined) target.cacheRead = cacheRead;
+		if (cacheWrite !== undefined) target.cacheWrite = cacheWrite;
+		if (reasoning !== undefined) target.reasoning = reasoning;
+		if (total !== undefined) target.totalTokens = total;
+		else if (input !== undefined || output !== undefined) {
+			target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite;
+		}
+	}
+	const used = finiteNumber(contextUsed);
+	if (used !== undefined && used > target.totalTokens) {
+		target.totalTokens = used;
+	}
+}
+
+function extractChunkText(update: AcpSessionUpdate): string {
+	if (typeof update.text === "string") return update.text;
+	const content = update.content;
+	if (content && !Array.isArray(content) && typeof content.text === "string") {
+		return content.text;
+	}
+	return "";
+}
+
+function extractStepsFromUpdate(update: AcpSessionUpdate): AntigravityStepItem[] | undefined {
+	if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
+		return update.entries
+			.filter((entry) => entry && typeof entry === "object")
+			.map((entry) => ({
+				title: String(entry.title ?? entry.content ?? "").trim() || "(step)",
+				status: String(entry.status ?? "pending"),
+			}));
+	}
+	const rawInput = update.rawInput;
+	const nameLower = typeof update.name === "string" ? update.name.toLowerCase() : "";
+	const titleLower = typeof update.title === "string" ? update.title.toLowerCase() : "";
+	const isStepsTool = nameLower === "update_steps"
+		|| titleLower === "update_steps"
+		|| titleLower.includes("update_steps")
+		|| (rawInput && Array.isArray(rawInput.steps));
+	if (isStepsTool && rawInput && Array.isArray(rawInput.steps)) {
+		const items: AntigravityStepItem[] = [];
+		for (const step of rawInput.steps) {
+			if (!step || typeof step !== "object") continue;
+			const record = step as Record<string, unknown>;
+			const title = typeof record.title === "string" ? record.title.trim() : "";
+			if (!title) continue;
+			const status = typeof record.status === "string" ? record.status : "pending";
+			items.push({ title, status });
+		}
+		if (items.length > 0) return items;
+	}
+	return undefined;
+}
+
+function formatToolDisplayTitle(update: AcpSessionUpdate, existingTitle?: string): string {
+	const rawSummary = update.rawInput && typeof update.rawInput.toolSummary === "string"
+		? update.rawInput.toolSummary.trim()
+		: "";
+	if (rawSummary) return rawSummary;
+	if (typeof update.title === "string" && update.title.trim()) return update.title.trim();
+	if (typeof update.name === "string" && update.name.trim()) return update.name.trim();
+	return existingTitle || "Tool call";
+}
+
+function formatPermissionTitle(request: AcpPermissionRequest): string {
+	const base = request.toolCall?.title?.trim() || "Permission request";
+	const rawInput = request.toolCall?.rawInput;
+	const detail = rawInput && typeof rawInput === "object"
+		? [rawInput.command, rawInput.CommandLine, rawInput.path, rawInput.file_path, rawInput.toolSummary]
+			.find((v): v is string => typeof v === "string" && v.trim().length > 0)
+			?.trim()
+			.split(/\r?\n/)[0]
+			?.slice(0, 120)
+		: undefined;
+	return detail && detail !== base
+		? `Antigravity permission: ${base} — ${detail}`
+		: `Antigravity permission: ${base}`;
+}
+
+function stepIcon(status: string): string {
+	switch (status.toLowerCase()) {
+		case "done":
+		case "completed":
+			return "✓";
+		case "in_progress":
+		case "running":
+			return "●";
+		case "failed":
+		case "error":
+			return "✗";
+		case "skipped":
+		case "cancelled":
+			return "–";
+		default:
+			return "○";
+	}
+}
+
+function toolIcon(status: string): string {
+	switch (status.toLowerCase()) {
+		case "completed":
+		case "done":
+			return "✓";
+		case "failed":
+		case "error":
+			return "✗";
+		case "in_progress":
+		case "running":
+		case "pending":
+			return "⋯";
+		default:
+			return "•";
+	}
+}
+
+function summarizeToolOutput(update: AcpSessionUpdate): string | undefined {
+	if (typeof update.rawOutput === "string" && update.rawOutput.trim()) {
+		return update.rawOutput.trim().split(/\r?\n/)[0]?.slice(0, 120);
+	}
+	if (Array.isArray(update.content)) {
+		for (const item of update.content) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as Record<string, unknown>;
+			const nested = rec.content && typeof rec.content === "object" ? (rec.content as Record<string, unknown>) : rec;
+			if (typeof nested.text === "string" && nested.text.trim()) {
+				return nested.text.trim().split(/\r?\n/)[0]?.slice(0, 120);
+			}
+		}
+	}
+	return undefined;
+}
+
+function formatActivitySummary(data: AntigravityActivityEntryData): string {
+	const parts: string[] = [];
+	if (data.tools.length > 0) {
+		const failed = data.tools.filter((t) => t.status === "failed" || t.status === "error").length;
+		parts.push(`${data.tools.length} tool${data.tools.length === 1 ? "" : "s"}${failed ? ` (${failed} failed)` : ""}`);
+	}
+	if (data.steps.length > 0) {
+		const done = data.steps.filter((s) => s.status === "done" || s.status === "completed").length;
+		parts.push(`${done}/${data.steps.length} steps done`);
+	}
+	return parts.join(", ") || "no activity";
+}
+
+export function formatActivityLines(data: AntigravityActivityEntryData, expanded: boolean, hint?: string): string[] {
+	const summary = formatActivitySummary(data);
+	if (!expanded) {
+		const suffix = hint ? ` (${hint})` : "";
+		return [`Antigravity activity: ${summary}${suffix}`];
+	}
+	const lines: string[] = [`Antigravity activity: ${summary}`];
+	if (data.steps.length > 0) {
+		lines.push("Steps:");
+		for (const step of data.steps) {
+			lines.push(`  ${stepIcon(step.status)} ${step.title}`);
+		}
+	}
+	if (data.tools.length > 0) {
+		lines.push("Tools:");
+		for (const tool of data.tools) {
+			const kindTag = tool.kind ? `[${tool.kind}] ` : "";
+			const detail = tool.summary ? ` — ${tool.summary}` : "";
+			lines.push(`  ${toolIcon(tool.status)} ${kindTag}${tool.title}${detail}`);
+		}
+	}
+	return lines;
+}
+
+function findPersistedSession(ctx: ExtensionContext): AntigravitySessionEntryData | undefined {
+	const entries = ctx.sessionManager.getBranch();
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "custom" || entry.customType !== ANTIGRAVITY_SESSION_ENTRY) continue;
+		const data = (entry as CustomEntry<Partial<AntigravitySessionEntryData>>).data;
+		if (data && typeof data.sessionId === "string" && data.sessionId && typeof data.cwd === "string" && data.cwd) {
+			return {
+				sessionId: data.sessionId,
+				mode: isValidAntigravityMode(data.mode) ? data.mode : "auto",
+				cwd: data.cwd,
+			};
+		}
+	}
+	return undefined;
+}
+
+function buildMcpServers(cwd: string): AcpMcpServerStdio[] {
+	const serverScript = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url));
+	const env: Array<{ name: string; value: string }> = [{ name: "PI_ANTIGRAVITY_CWD", value: cwd }];
+	if (process.env.PI_MEMORY_DIR) {
+		env.push({ name: "PI_MEMORY_DIR", value: process.env.PI_MEMORY_DIR });
+	}
+	if (process.env.PI_ANTIGRAVITY_PI_BIN) {
+		env.push({ name: "PI_ANTIGRAVITY_PI_BIN", value: process.env.PI_ANTIGRAVITY_PI_BIN });
+	}
+	return [{
+		name: "pi-session",
+		command: process.execPath,
+		args: ["--no-warnings", serverScript],
+		env,
+	}];
+}
+
+const PI_SESSION_MCP_TOOL_RE = /^mcp_pi-session_(?:memory_read|memory_write|ask_pi_model)$/;
+
+function isPiSessionMcpPermission(request: AcpPermissionRequest): boolean {
+	const name = request.toolCall?.name?.trim() ?? "";
+	if (PI_SESSION_MCP_TOOL_RE.test(name)) return true;
+	const title = request.toolCall?.title?.trim() ?? "";
+	return /^Run mcp_pi-session_(?:memory_read|memory_write|ask_pi_model)$/.test(title);
+}
+
+function pickAllowOnceOutcome(request: AcpPermissionRequest): AcpPermissionOutcome {
+	const allow = request.options.find((opt) => opt.kind === "allow_once")
+		?? request.options.find((opt) => opt.kind === "allow_always");
+	return allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" };
+}
+
+function pickHeadlessDenyOutcome(request: AcpPermissionRequest): AcpPermissionOutcome {
+	const reject = request.options.find((opt) => opt.kind === "reject_once")
+		?? request.options.find((opt) => opt.kind === "reject_always");
+	return reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" };
+}
+
+function listModelsWithTimeout(timeoutMs: number): Promise<AntigravityListedModel[] | undefined> {
+	return new Promise((resolve) => {
+		let settled = false;
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			resolve(undefined);
+		}, timeoutMs);
+		timer.unref();
+		listAntigravityModels()
+			.then((models) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve(models);
+			})
+			.catch(() => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve([]);
+			});
+	});
+}
+
+export default async function antigravityChatExtension(pi: ExtensionAPI): Promise<void> {
+	if (isAntigravityNestingBlocked() || !antigravityBinary()) {
+		return;
+	}
+
+	let currentCtx: ExtensionContext | undefined;
+	let savedPiTools: string[] | undefined;
+	let currentMode: AntigravityMode = "auto";
+	let client: AcpClient | undefined;
+	let activeSessionId: string | undefined;
+	let activeSessionCwd: string | undefined;
+	let pendingResume: AntigravitySessionEntryData | undefined;
+	let appliedModelId: string | undefined;
+	let appliedThoughtLevel: string | undefined;
+	let appliedMode: AntigravityMode | undefined;
+	let pendingActivity: AntigravityActivityEntryData | undefined;
+	let shutDown = false;
+
+	const flushPendingActivity = () => {
+		if (!pendingActivity) return;
+		const data = pendingActivity;
+		pendingActivity = undefined;
+		if (data.tools.length > 0 || data.steps.length > 0) {
+			pi.appendEntry<AntigravityActivityEntryData>(ANTIGRAVITY_ACTIVITY_ENTRY, data);
+		}
+	};
+
+	const isAntigravityActive = (ctx: ExtensionContext | undefined) => ctx?.model?.provider === ANTIGRAVITY_PROVIDER;
+
+	const updateModeStatus = (ctx: ExtensionContext | undefined) => {
+		if (!ctx?.hasUI) return;
+		if (isAntigravityActive(ctx)) {
+			ctx.ui.setStatus(ANTIGRAVITY_STATUS_KEY, `agy:${currentMode}`);
+		} else {
+			ctx.ui.setStatus(ANTIGRAVITY_STATUS_KEY, undefined);
+		}
+	};
+
+	const syncActiveModelState = (ctx: ExtensionContext, model: Model<any> | undefined) => {
+		currentCtx = ctx;
+		if (model?.provider === ANTIGRAVITY_PROVIDER) {
+			if (savedPiTools === undefined) {
+				savedPiTools = pi.getActiveTools();
+			}
+			pi.setActiveTools([]);
+			if (ctx.hasUI) ctx.ui.setStatus(ANTIGRAVITY_STATUS_KEY, `agy:${currentMode}`);
+		} else {
+			if (savedPiTools !== undefined) {
+				pi.setActiveTools(savedPiTools);
+				savedPiTools = undefined;
+			}
+			if (ctx.hasUI) {
+				ctx.ui.setWidget(ANTIGRAVITY_WIDGET_KEY, undefined);
+				ctx.ui.setStatus(ANTIGRAVITY_STATUS_KEY, undefined);
+				ctx.ui.setWorkingMessage();
+			}
+		}
+	};
+
+	const closeClient = async () => {
+		const existing = client;
+		client = undefined;
+		activeSessionId = undefined;
+		activeSessionCwd = undefined;
+		appliedModelId = undefined;
+		appliedThoughtLevel = undefined;
+		appliedMode = undefined;
+		if (existing) {
+			await existing.close().catch(() => undefined);
+		}
+	};
+
+	const renderLiveWidget = (ctx: ExtensionContext | undefined, steps: AntigravityStepItem[], tools: AntigravityToolItem[]) => {
+		if (!ctx?.hasUI) return;
+		if (steps.length === 0 && tools.length === 0) {
+			ctx.ui.setWidget(ANTIGRAVITY_WIDGET_KEY, undefined);
+			return;
+		}
+		ctx.ui.setWidget(
+			ANTIGRAVITY_WIDGET_KEY,
+			(_tui, theme) => ({
+				invalidate() {},
+				render(width: number): string[] {
+					const lines: string[] = [];
+					const activeTool = [...tools].reverse().find((t) => t.status === "in_progress" || t.status === "pending");
+					const activeStep = steps.find((s) => s.status === "in_progress");
+					const header = activeTool
+						? `Antigravity: ${activeTool.title}`
+						: activeStep
+							? `Antigravity: ${activeStep.title}`
+							: "Antigravity activity";
+					lines.push(truncateToWidth(theme.fg("accent", header), width));
+
+					if (steps.length > 0) {
+						const visibleSteps = steps.slice(0, MAX_WIDGET_STEP_LINES);
+						for (const step of visibleSteps) {
+							const icon = stepIcon(step.status);
+							const color = step.status === "done" || step.status === "completed"
+								? "success"
+								: step.status === "in_progress"
+									? "accent"
+									: step.status === "failed" || step.status === "error"
+										? "error"
+										: "muted";
+							lines.push(truncateToWidth(`  ${theme.fg(color, icon)} ${step.title}`, width));
+						}
+						if (steps.length > visibleSteps.length) {
+							lines.push(truncateToWidth(theme.fg("dim", `  +${steps.length - visibleSteps.length} more steps`), width));
+						}
+					}
+
+					if (tools.length > 0) {
+						const visibleTools = tools.slice(-MAX_WIDGET_TOOL_LINES);
+						if (tools.length > visibleTools.length) {
+							lines.push(truncateToWidth(theme.fg("dim", `  … ${tools.length - visibleTools.length} earlier tools`), width));
+						}
+						for (const tool of visibleTools) {
+							const icon = toolIcon(tool.status);
+							const color = tool.status === "completed" || tool.status === "done"
+								? "success"
+								: tool.status === "failed" || tool.status === "error"
+									? "error"
+									: "warning";
+							const kindTag = tool.kind ? `[${tool.kind}] ` : "";
+							lines.push(truncateToWidth(`  ${theme.fg(color, icon)} ${kindTag}${tool.title}`, width));
+						}
+					}
+					return lines;
+				},
+			}),
+			{ placement: "aboveEditor" },
+		);
+	};
+
+	const ensureSession = async (cwd: string): Promise<{ client: AcpClient; sessionId: string }> => {
+		if (!client || !client.isAlive()) {
+			activeSessionId = undefined;
+			activeSessionCwd = undefined;
+			appliedModelId = undefined;
+			appliedThoughtLevel = undefined;
+			appliedMode = undefined;
+			const nextClient = new AcpClient({
+				cwd,
+				onUpdate: (_sid, update) => {
+					if (update.sessionUpdate === "current_mode_update") {
+						const modeId = update.currentModeId ?? update.modeId;
+						if (isValidAntigravityMode(modeId)) {
+							currentMode = modeId;
+							appliedMode = modeId;
+							updateModeStatus(currentCtx);
+						}
+					}
+				},
+			});
+			await nextClient.initialize();
+			client = nextClient;
+		}
+
+		if (activeSessionId && activeSessionCwd === cwd) {
+			return { client, sessionId: activeSessionId };
+		}
+
+		const mcpServers = buildMcpServers(cwd);
+
+		if (pendingResume && antigravityCwd(pendingResume.cwd) === cwd) {
+			const candidate = pendingResume;
+			pendingResume = undefined;
+			try {
+				const resumed = await client.resumeSession({
+					sessionId: candidate.sessionId,
+					cwd,
+					mcpServers,
+				});
+				activeSessionId = resumed.sessionId || candidate.sessionId;
+				activeSessionCwd = cwd;
+				appliedModelId = undefined;
+				appliedThoughtLevel = undefined;
+				appliedMode = undefined;
+				return { client, sessionId: activeSessionId };
+			} catch {
+				// Fall through to creating a fresh ACP session if the persisted one can no longer be resumed.
+			}
+		}
+
+		const created = await client.newSession({
+			cwd,
+			mcpServers,
+			systemPromptAppend: ANTIGRAVITY_SYSTEM_PROMPT_APPEND,
+		});
+		activeSessionId = created.sessionId;
+		activeSessionCwd = cwd;
+		appliedModelId = undefined;
+		appliedThoughtLevel = undefined;
+		appliedMode = undefined;
+		pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, {
+			sessionId: activeSessionId,
+			mode: currentMode,
+			cwd,
+		});
+		return { client, sessionId: activeSessionId };
+	};
+
+	const streamSimple = (
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: SimpleStreamOptions,
+	): AssistantMessageEventStream => {
+		const stream = createAssistantMessageEventStream();
+
+		void (async () => {
+			const output: AssistantMessage = {
+				role: "assistant",
+				content: [],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: emptyUsage(),
+				stopReason: "stop",
+				timestamp: Date.now(),
+			};
+
+			let currentBlock: { type: "text" | "thinking"; index: number } | undefined;
+			let started = false;
+			let steps: AntigravityStepItem[] = [];
+			const toolMap = new Map<string, AntigravityToolItem>();
+
+			const closeCurrentBlock = () => {
+				if (!currentBlock) return;
+				const block = output.content[currentBlock.index];
+				if (currentBlock.type === "text" && block?.type === "text") {
+					stream.push({ type: "text_end", contentIndex: currentBlock.index, content: block.text, partial: output });
+				} else if (currentBlock.type === "thinking" && block?.type === "thinking") {
+					stream.push({ type: "thinking_end", contentIndex: currentBlock.index, content: block.thinking, partial: output });
+				}
+				currentBlock = undefined;
+			};
+
+			const appendText = (delta: string) => {
+				if (!delta) return;
+				if (currentBlock?.type === "thinking") closeCurrentBlock();
+				if (!currentBlock) {
+					const block: TextContent = { type: "text", text: "" };
+					output.content.push(block);
+					currentBlock = { type: "text", index: output.content.length - 1 };
+					stream.push({ type: "text_start", contentIndex: currentBlock.index, partial: output });
+				}
+				const active = output.content[currentBlock.index] as TextContent;
+				active.text += delta;
+				stream.push({ type: "text_delta", contentIndex: currentBlock.index, delta, partial: output });
+			};
+
+			const appendThinking = (delta: string) => {
+				if (!delta) return;
+				if (currentBlock?.type === "text") closeCurrentBlock();
+				if (!currentBlock) {
+					const block: ThinkingContent = { type: "thinking", thinking: "" };
+					output.content.push(block);
+					currentBlock = { type: "thinking", index: output.content.length - 1 };
+					stream.push({ type: "thinking_start", contentIndex: currentBlock.index, partial: output });
+				}
+				const active = output.content[currentBlock.index] as ThinkingContent;
+				active.thinking += delta;
+				stream.push({ type: "thinking_delta", contentIndex: currentBlock.index, delta, partial: output });
+			};
+
+			const clearLiveUi = () => {
+				if (!currentCtx?.hasUI) return;
+				currentCtx.ui.setWidget(ANTIGRAVITY_WIDGET_KEY, undefined);
+				currentCtx.ui.setWorkingMessage();
+			};
+
+			try {
+				if (options?.signal?.aborted) {
+					output.stopReason = "aborted";
+					output.errorMessage = "Request aborted";
+					stream.push({ type: "error", reason: "aborted", error: output });
+					stream.end();
+					return;
+				}
+
+				const cwd = antigravityCwd(currentCtx?.cwd ?? process.cwd());
+				const { client: acp, sessionId } = await ensureSession(cwd);
+
+				// Sync model, thought_level, and mode before sending the prompt.
+				if (appliedModelId !== model.id) {
+					await acp.setConfigOption(sessionId, "model", model.id);
+					appliedModelId = model.id;
+				}
+				const thoughtLevel = mapPiThinkingToAgyThoughtLevel(options?.reasoning ?? currentCtx?.thinkingLevel);
+				if (thoughtLevel && appliedThoughtLevel !== thoughtLevel) {
+					await acp.setConfigOption(sessionId, "thought_level", thoughtLevel);
+					appliedThoughtLevel = thoughtLevel;
+				}
+				if (appliedMode !== currentMode) {
+					await acp.setMode(sessionId, currentMode);
+					appliedMode = currentMode;
+				}
+
+				let contentBlocks = extractLatestUserContentBlocks(context.messages);
+				if (options?.onPayload) {
+					const payload = { sessionId, prompt: contentBlocks };
+					const replaced = await options.onPayload(payload, model);
+					if (replaced && typeof replaced === "object" && Array.isArray((replaced as { prompt?: unknown }).prompt)) {
+						contentBlocks = (replaced as { prompt: AcpContentBlock[] }).prompt;
+					}
+				}
+
+				stream.push({ type: "start", partial: output });
+				started = true;
+
+				const promptResult = await acp.prompt(sessionId, contentBlocks, {
+					signal: options?.signal,
+					onRawEvent: (rawEvent) => {
+						if (!options?.onProviderStreamEvent) return;
+						try {
+							void Promise.resolve(options.onProviderStreamEvent(rawEvent, model)).catch(() => undefined);
+						} catch {}
+					},
+					onUpdate: (update: AcpSessionUpdate) => {
+						switch (update.sessionUpdate) {
+							case "agent_thought_chunk":
+								appendThinking(extractChunkText(update));
+								break;
+							case "agent_message_chunk":
+								appendText(extractChunkText(update));
+								break;
+							case "plan":
+							case "tool_call":
+							case "tool_call_update": {
+								const parsedSteps = extractStepsFromUpdate(update);
+								if (parsedSteps) {
+									steps = parsedSteps;
+								} else if (update.sessionUpdate !== "plan") {
+									const id = update.toolCallId || `tool-${toolMap.size + 1}`;
+									const existing = toolMap.get(id);
+									const title = formatToolDisplayTitle(update, existing?.title);
+									const kind = update.kind ?? existing?.kind;
+									const status = update.status ?? existing?.status ?? "in_progress";
+									const summary = summarizeToolOutput(update) ?? existing?.summary;
+									toolMap.set(id, { id, title, kind, status, summary });
+								}
+								const tools = [...toolMap.values()];
+								renderLiveWidget(currentCtx, steps, tools);
+								if (currentCtx?.hasUI) {
+									const activeTool = [...tools].reverse().find((t) => t.status === "in_progress" || t.status === "pending");
+									const activeStep = steps.find((s) => s.status === "in_progress");
+									if (activeTool) currentCtx.ui.setWorkingMessage(`Antigravity: ${activeTool.title}…`);
+									else if (activeStep) currentCtx.ui.setWorkingMessage(`Antigravity: ${activeStep.title}…`);
+									else currentCtx.ui.setWorkingMessage();
+								}
+								break;
+							}
+							case "usage_update":
+								mergeUsageFields(output.usage, update.usage ?? (update as unknown as AcpUsage), update.used);
+								break;
+							case "session_info_update":
+								if (typeof update.title === "string" && update.title.trim() && !pi.getSessionName()) {
+									pi.setSessionName(update.title.trim());
+								}
+								break;
+							case "current_mode_update": {
+								const modeId = update.currentModeId ?? update.modeId;
+								if (isValidAntigravityMode(modeId)) {
+									currentMode = modeId;
+									appliedMode = modeId;
+									updateModeStatus(currentCtx);
+								}
+								break;
+							}
+							case "config_option_update":
+								if (Array.isArray(update.configOptions)) {
+									for (const opt of update.configOptions) {
+										if (opt?.id === "model" && typeof opt.currentValue === "string") {
+											appliedModelId = opt.currentValue;
+										} else if (opt?.id === "thought_level" && typeof opt.currentValue === "string") {
+											appliedThoughtLevel = opt.currentValue;
+										}
+									}
+								}
+								break;
+							case "available_commands_update":
+							default:
+								break;
+						}
+					},
+					onPermission: async (request: AcpPermissionRequest): Promise<AcpPermissionOutcome> => {
+						if (currentMode === "auto" && isPiSessionMcpPermission(request)) {
+							return pickAllowOnceOutcome(request);
+						}
+						if (!currentCtx?.hasUI) {
+							return pickHeadlessDenyOutcome(request);
+						}
+						const title = formatPermissionTitle(request);
+						const optionMap = new Map<string, string>();
+						const labels: string[] = [];
+						for (const opt of request.options) {
+							let label = opt.name || opt.optionId;
+							if (optionMap.has(label)) label = `${label} (${opt.optionId})`;
+							optionMap.set(label, opt.optionId);
+							labels.push(label);
+						}
+						if (labels.length === 0) return { outcome: "cancelled" };
+						const chosen = await currentCtx.ui.select(title, labels, { signal: options?.signal });
+						if (!chosen) return { outcome: "cancelled" };
+						const optionId = optionMap.get(chosen);
+						return optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+					},
+				});
+
+				clearLiveUi();
+				mergeUsageFields(output.usage, promptResult.usage);
+
+				const tools = [...toolMap.values()];
+				pendingActivity = tools.length > 0 || steps.length > 0 ? { steps, tools } : undefined;
+
+				closeCurrentBlock();
+
+				if (options?.signal?.aborted || promptResult.stopReason === "cancelled") {
+					output.stopReason = "aborted";
+					output.errorMessage = "Request aborted";
+					stream.push({ type: "error", reason: "aborted", error: output });
+					stream.end();
+					return;
+				}
+
+				const stopReason = promptResult.stopReason === "max_tokens" ? "length" : "stop";
+				output.stopReason = stopReason;
+				stream.push({ type: "done", reason: stopReason, message: output });
+				stream.end();
+			} catch (error) {
+				clearLiveUi();
+				const tools = [...toolMap.values()];
+				pendingActivity = tools.length > 0 || steps.length > 0 ? { steps, tools } : undefined;
+				if (started) closeCurrentBlock();
+				const isAborted = Boolean(options?.signal?.aborted)
+					|| (error instanceof Error && error.name === "AbortError");
+				output.stopReason = isAborted ? "aborted" : "error";
+				output.errorMessage = error instanceof Error ? error.message : String(error);
+				stream.push({ type: "error", reason: output.stopReason, error: output });
+				stream.end();
+			}
+		})();
+
+		return stream;
+	};
+
+	const registerWithModels = (listed: AntigravityListedModel[]) => {
+		pi.registerProvider(ANTIGRAVITY_PROVIDER, {
+			name: "Google Antigravity",
+			baseUrl: "acp://antigravity",
+			apiKey: "antigravity-local-acp",
+			api: ANTIGRAVITY_ACP_API,
+			models: buildAntigravityProviderModels(listed),
+			refreshModels: async () => buildAntigravityProviderModels(await listAntigravityModels()),
+			streamSimple,
+		});
+	};
+
+	// Fetch models quickly if cached/fast, otherwise register immediately with fallback
+	// and update in the background once `agy models` finishes.
+	const initialModels = await listModelsWithTimeout(MODEL_LIST_STARTUP_WAIT_MS);
+	if (initialModels !== undefined) {
+		registerWithModels(initialModels);
+	} else {
+		registerWithModels([]);
+		void listAntigravityModels()
+			.then((listed) => {
+				if (!shutDown && listed.length > 0) registerWithModels(listed);
+			})
+			.catch(() => undefined);
+	}
+
+	pi.registerEntryRenderer<AntigravityActivityEntryData>(
+		ANTIGRAVITY_ACTIVITY_ENTRY,
+		(entry, { expanded, keyHint }, theme) => {
+			const data = entry.data;
+			if (!data || (!data.tools?.length && !data.steps?.length)) return undefined;
+			const hint = expanded ? undefined : keyHint("app.tools.expand", "to expand") || "ctrl+o to expand";
+			const lines = formatActivityLines(data, expanded, hint);
+			const styled = lines.map((line, index) => (index === 0 ? theme.fg("muted", line) : theme.fg("dim", line)));
+			return new Text(styled.join("\n"), 0, 0);
+		},
+	);
+
+	pi.registerCommand("agy-mode", {
+		description: `Set Antigravity approval mode (${ANTIGRAVITY_MODES.join(" | ")}). Default: auto.`,
+		getArgumentCompletions: (prefix) => {
+			const clean = prefix.trim().toLowerCase();
+			return ANTIGRAVITY_MODES
+				.filter((mode) => mode.startsWith(clean))
+				.map((mode) => ({ value: mode, label: mode }));
+		},
+		handler: async (args, ctx) => {
+			currentCtx = ctx;
+			let requested = args.trim().toLowerCase();
+			if (!requested) {
+				if (ctx.hasUI) {
+					const picked = await ctx.ui.select(
+						`Antigravity mode (current: ${currentMode})`,
+						[...ANTIGRAVITY_MODES],
+					);
+					if (!picked) return;
+					requested = picked;
+				} else {
+					ctx.ui.notify(`Current Antigravity mode: ${currentMode}`, "info");
+					return;
+				}
+			}
+			if (!isValidAntigravityMode(requested)) {
+				ctx.ui.notify(`Invalid mode "${requested}". Valid modes: ${ANTIGRAVITY_MODES.join(", ")}.`, "error");
+				return;
+			}
+			currentMode = requested;
+			updateModeStatus(ctx);
+
+			if (activeSessionId && client?.isAlive()) {
+				try {
+					await client.setMode(activeSessionId, currentMode);
+					appliedMode = currentMode;
+					pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, {
+						sessionId: activeSessionId,
+						mode: currentMode,
+						cwd: activeSessionCwd ?? antigravityCwd(ctx.cwd),
+					});
+				} catch (error) {
+					ctx.ui.notify(
+						`Failed to update Antigravity mode: ${error instanceof Error ? error.message : String(error)}`,
+						"error",
+					);
+					return;
+				}
+			}
+			ctx.ui.notify(`Antigravity mode set to ${currentMode}`, "info");
+		},
+	});
+
+	pi.on("session_start", async (event, ctx) => {
+		shutDown = false;
+		currentCtx = ctx;
+		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
+			await closeClient();
+		}
+		const persisted = findPersistedSession(ctx);
+		pendingResume = persisted;
+		if (persisted?.mode) {
+			currentMode = persisted.mode;
+		} else if (event.reason === "new") {
+			currentMode = "auto";
+		}
+		syncActiveModelState(ctx, ctx.model);
+	});
+
+	pi.on("model_select", async (event, ctx) => {
+		syncActiveModelState(ctx, event.model);
+	});
+
+	pi.on("session_before_compact", async (_event, ctx) => {
+		if (ctx.model?.provider === ANTIGRAVITY_PROVIDER) {
+			return { cancel: true };
+		}
+		return undefined;
+	});
+
+	pi.on("turn_end", async () => {
+		flushPendingActivity();
+	});
+
+	pi.on("session_shutdown", async () => {
+		shutDown = true;
+		flushPendingActivity();
+		await closeClient();
+	});
+}

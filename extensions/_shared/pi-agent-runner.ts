@@ -24,6 +24,7 @@ import {
 	antigravityCwd,
 	antigravityEffort,
 	antigravityPrompt,
+	isAntigravityNestingBlocked,
 	isReadOnlyAgent,
 	parseAntigravityModel,
 	type AntigravityModel,
@@ -1287,6 +1288,9 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 	let antigravityBin: string | undefined;
 	try {
 		antigravity = parseAntigravityModel(requestedModel);
+		if (antigravity && isAntigravityNestingBlocked(process.env)) {
+			throw new Error("Antigravity subagents are blocked because PI_ANTIGRAVITY_NO_NEST is set (cannot nest Antigravity inside an Antigravity-hosted Pi call).");
+		}
 		antigravityBin = antigravity && !options.invocation ? antigravityBinary() : undefined;
 		if (antigravity && !options.invocation && !antigravityBin) {
 			throw new Error("Antigravity CLI (agy) not found. Install it (https://antigravity.google/docs/getting-started?tab=cli), sign in once by running `agy`, or set PI_ANTIGRAVITY_BIN.");

@@ -320,7 +320,10 @@ sends the task and reads the answer. Antigravity's terms permit calling the
 unmodified harness as a subagent this way; they forbid using its login or using
 it as the model behind Pi's own loop, which this never does. Install `agy` and
 sign in once by running it; `/panel` then lists its models too. See
-[Antigravity subagents](extensions/spawn-subagent/README.md#antigravity-subagents).
+[Antigravity subagents](extensions/spawn-subagent/README.md#antigravity-subagents)
+and [Antigravity chat](extensions/antigravity-chat/README.md) for interactive
+chat via `agy acp` (with `/agy-mode` and a per-session MCP bridge for project
+memory and one-shot `ask_pi_model`).
 
 ### Alternate-model opinions
 

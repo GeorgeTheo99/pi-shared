@@ -12,6 +12,13 @@ import path from "node:path";
  * login or uses agy as the model behind Pi's own agent loop, which they forbid.
  */
 export const ANTIGRAVITY_PROVIDER = "antigravity";
+export const ANTIGRAVITY_NO_NEST_ENV = "PI_ANTIGRAVITY_NO_NEST";
+
+/** True when running inside an Antigravity-hosted Pi call that must not nest back into agy. */
+export function isAntigravityNestingBlocked(env: NodeJS.ProcessEnv = process.env): boolean {
+	const value = env[ANTIGRAVITY_NO_NEST_ENV]?.trim().toLowerCase();
+	return value === "1" || value === "true";
+}
 
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/;

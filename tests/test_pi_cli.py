@@ -29,8 +29,9 @@ ALIASES = {
 @pytest.fixture(autouse=True)
 def no_gateway_discovery(monkeypatch):
     # Some tests call pi_cli in-process with the real HOME: never let them read
-    # this machine's gateway discovery file.
+    # this machine's gateway discovery file or pick up a host-installed agy.
     monkeypatch.setenv("MODEL_GATEWAY_ENDPOINT_FILE", "")
+    monkeypatch.setenv("PI_ANTIGRAVITY_BIN", "")
 
 
 # Stock Pi's built-in defaults in the stub package (defaultModelPerProvider).
@@ -63,7 +64,7 @@ def machine(tmp_path):
     upstream.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PI_")}
     env.update(HOME=str(home), PI_LAUNCHER_CONFIG=str(config), PI_UPSTREAM_BIN=str(upstream),
-               CODEX_HOME=str(home / ".codex"))
+               PI_ANTIGRAVITY_BIN="", CODEX_HOME=str(home / ".codex"))
     return {"home": home, "aliases": aliases, "config": config, "upstream": str(upstream), "env": env}
 
 
@@ -1122,3 +1123,39 @@ def test_claude_bridge_only_ignores_malformed_removed_claude_entries(machine):
     machine["aliases"].write_text(json.dumps(aliases))
     assert render(machine, "--direct-launchers", "--claude-bridge-only").returncode == 0
     assert invocation(launch(machine, "hello"))["argv"] == ["hello"]
+
+
+def test_antigravity_shortcut_requires_direct_and_agy_binary(machine, tmp_path):
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\nexit 0\n")
+    fake_agy.chmod(0o755)
+    assert render(machine, "--direct-launchers").returncode == 0
+
+    # Without agy installed, pi antigravity fails clearly and pi models --direct omits it.
+    missing = launch(machine, "antigravity")
+    assert missing.returncode == 1 and "requires the Antigravity CLI" in missing.stderr
+    assert invocation(launch(machine, "--", "antigravity"))["argv"] == ["--", "antigravity"]
+
+    # With agy installed, pi antigravity routes to antigravity/gemini-4-neon and shows in pi models --direct.
+    ag_env = {"PI_ANTIGRAVITY_BIN": str(fake_agy)}
+    assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon",
+    ]
+    assert invocation(launch(machine, "antigravity", "--model", "claude-opus-5-5", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "claude-opus-5-5",
+    ]
+    listed = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    assert "antigravity" in [row["alias"] for row in listed["models"]]
+    assert "antigravity\tantigravity/gemini-4-neon" in launch(
+        machine, "--launcher-list", env_extra=ag_env, upstream=False
+    ).stdout
+
+    # Nesting guard refuses pi antigravity inside a nested Pi process started by agy.
+    nested = launch(machine, "antigravity", env_extra={**ag_env, "PI_ANTIGRAVITY_NO_NEST": "1"})
+    assert nested.returncode == 1 and "PI_ANTIGRAVITY_NO_NEST" in nested.stderr
+
+    # With direct launchers disabled, pi antigravity fails even when agy is installed.
+    assert render(machine, "--no-direct-launchers").returncode == 0
+    disabled = launch(machine, "antigravity", env_extra=ag_env)
+    assert disabled.returncode == 1 and "pi antigravity is unavailable" in disabled.stderr
+

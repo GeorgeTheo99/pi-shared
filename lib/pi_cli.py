@@ -581,6 +581,36 @@ def native_model_file(config, profile):
     return model_file
 
 
+ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-neon"
+
+
+def antigravity_nesting_blocked(env=None):
+    source = os.environ if env is None else env
+    return source.get("PI_ANTIGRAVITY_NO_NEST", "").strip().lower() in ("1", "true")
+
+
+def antigravity_binary(env=None):
+    source = os.environ if env is None else env
+    if "PI_ANTIGRAVITY_BIN" in source:
+        override = source["PI_ANTIGRAVITY_BIN"].strip()
+        return override or None
+    found = shutil.which("agy", path=source.get("PATH", ""))
+    if found:
+        return found
+    home = source.get("HOME")
+    fallback = (Path(home) if home else Path.home()) / ".local/bin/agy"
+    return str(fallback) if fallback.is_file() and os.access(fallback, os.X_OK) else None
+
+
+def antigravity_route(config, env=None):
+    values = generation_values(config["generation"]["args"])
+    if "--direct-launchers" not in values or "antigravity" in config["routes"]:
+        return None
+    if not antigravity_binary(env):
+        return None
+    return {"provider": "antigravity", "model": ANTIGRAVITY_DEFAULT_MODEL, "profile": None, "gateway": False}
+
+
 def native_default_route(route, config, profile):
     """Use the native profile's selected model for this provider, if it has one."""
     default = saved_model_default(config, profile)
@@ -603,7 +633,9 @@ def model_listing(config):
         aliases = json.loads(raw) if raw else {}
     routes, rows, covered = config["routes"].copy(), [], set()
     native_profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
-    for alias, provider in (("openai", "openai"), ("anthropic", "anthropic")):
+    if (ag := antigravity_route(config)) is not None:
+        routes["antigravity"] = ag
+    for alias, provider in (("openai", "openai"), ("anthropic", "anthropic"), ("antigravity", "antigravity")):
         if alias in routes and routes[alias]["provider"] == provider and not routes[alias]["gateway"]:
             routes[alias] = native_default_route(routes[alias], config, native_profile)
     default = saved_model_default(config)
@@ -628,9 +660,10 @@ def model_listing(config):
                  "cloud" if _is_cloud_key(key) else "local")
         name = _pi_hints(meta).get("name") or meta.get("name") or routes[names[0]]["model"]
         add(names, name, group)
-    for alias, route in routes.items():
+    for alias, route in sorted(routes.items()):
         if alias not in covered:
-            label = {"openai": " · ChatGPT subscription", "anthropic": " · Claude (OAuth or API key)"}
+            label = {"openai": " · ChatGPT subscription", "anthropic": " · Claude (OAuth or API key)",
+                     "antigravity": " · Google Antigravity (agy)"}
             add([alias], (route["model"] or "Pi default model") + (label.get(alias, "") if not route["gateway"] else ""),
                 "gateway" if route["gateway"] else "direct")
     order = list(MODEL_GROUPS)
@@ -705,6 +738,7 @@ def main(argv=None):
                   "pi openai: ChatGPT subscription preset (when direct routes enabled)\n"
                   "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
+                  "pi antigravity: Google Antigravity CLI chat preset (when direct routes enabled and agy installed)\n"
                   "pi models: grouped configured aliases (see pi models --help)\n"
                   "--launcher-list: legacy tab-separated alias/route output\n"
                   "--launcher-check | --launcher-refresh | --launcher-help\n"
@@ -750,8 +784,11 @@ def main(argv=None):
             config = load_config(path)
             config = refresh(path, config, check=argv == ["--launcher-check"])
             if argv == ["--launcher-list"]:
-                for alias, route in config["routes"].items():
-                    if alias in ("openai", "anthropic") and not route["gateway"]:
+                listed = dict(config["routes"])
+                if (ag := antigravity_route(config)) is not None:
+                    listed["antigravity"] = ag
+                for alias, route in sorted(listed.items()):
+                    if alias in ("openai", "anthropic", "antigravity") and not route["gateway"]:
                         profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
                         route = native_default_route(route, config, profile)
                     print(f"{alias}\t{route['provider']}/{route['model'] or '(Pi default)'}")
@@ -783,7 +820,7 @@ def main(argv=None):
         executable = upstream()
         env = dict(os.environ)
         opts = options(argv)
-        direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic"))
+        direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic", "antigravity"))
         utility = not direct_shortcut and (bool(argv and argv[0] in COMMANDS)
                                            or bool(opts & {"--help", "-h", "--version", "-v", "--export", "--list-models"}))
         explicit_model = bool(opts & {"--provider", "--model"})
@@ -791,12 +828,20 @@ def main(argv=None):
         route = None
         # Utilities and literal prompts must work even if launcher metadata is broken.
         literal = argv[:1] == ["--"]
+        if not utility and not literal and argv[:1] == ["antigravity"] and antigravity_nesting_blocked(env):
+            raise ValueError("pi antigravity is disabled inside a nested Pi session started by Antigravity "
+                             "(PI_ANTIGRAVITY_NO_NEST=1)")
         if not utility and not literal and path.exists():
             config = load_config(path)
             if argv and not argv[0].startswith("-"):
                 # Refresh first to discover newly added shortcuts and retire removed ones.
                 config = refresh(path, config)
                 route = config["routes"].get(argv[0])
+                if route is None and argv[0] == "antigravity":
+                    route = antigravity_route(config, env)
+                    if route is None and "--direct-launchers" in generation_values(config["generation"]["args"]):
+                        raise ValueError("pi antigravity requires the Antigravity CLI (agy). Install it or set "
+                                         "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- antigravity")
                 if route is None and (model := removed_claude_shortcut(config, argv[0])) is not None:
                     raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
                                      f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
@@ -821,6 +866,10 @@ def main(argv=None):
                     argv = ["--provider", subscription_provider(profile), *argv]
                     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
                         env.pop(key, None)
+                # An Antigravity model override stays on the antigravity provider.
+                if (alias == "antigravity" and route["provider"] == "antigravity"
+                        and not route["gateway"] and "--model" in opts and "--provider" not in opts):
+                    argv = ["--provider", "antigravity", *argv]
                 route = None  # Explicit stock selection wins, with no implicit profile switch.
         if route:
             profile = env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
@@ -828,7 +877,7 @@ def main(argv=None):
                 env["PI_CODING_AGENT_DIR"] = profile
             if alias == "openai" and route["provider"] == "openai" and not route["gateway"]:
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
-            if alias in ("openai", "anthropic") and not route["gateway"]:
+            if alias in ("openai", "anthropic", "antigravity") and not route["gateway"]:
                 route = native_default_route(route, config, profile)
             if route["model"] is None:
                 model = pi_default_model(executable, route["provider"])
