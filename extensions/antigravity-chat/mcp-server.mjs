@@ -4,6 +4,9 @@
 // consultation of other Pi models (`ask_pi_model`) with recursion prevention.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createInterface } from "node:readline";
 import { ANTIGRAVITY_NO_NEST_ENV } from "../_shared/antigravity.ts";
 import { MAX_MEMORY_CHARS, readProjectMemory, writeProjectMemory } from "../_shared/project-memory.ts";
@@ -13,6 +16,8 @@ const MAX_OUTPUT_CHARS = 100_000;
 const MAX_STDERR_CHARS = 16_000;
 const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const ANTIGRAVITY_MODEL_RE = /^antigravity(?:[:/]|$)/i;
+const ANTHROPIC_CLAUDE_RE = /^anthropic\/(claude-.+)$/i;
+const CLAUDE_BRIDGE_RE = /^claude-bridge\//i;
 
 const TOOLS = [
 	{
@@ -120,19 +125,109 @@ function validateAskPiModelArgs(args) {
 	return { model, prompt, thinking };
 }
 
-function buildPiArgs({ model, prompt, thinking }) {
+function expandHome(value) {
+	return value.replace(/^~(?=$|\/)/, os.homedir());
+}
+
+function loadsClaudeBridge(agentDir) {
+	try {
+		const settings = JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8"));
+		return Array.isArray(settings?.packages) && settings.packages.some((entry) => {
+			const source = typeof entry === "string" ? entry : entry?.source;
+			return typeof source === "string" && source.includes("pi-claude-bridge");
+		});
+	} catch {
+		return false;
+	}
+}
+
+function findClaudeBridgeAgentDir(env = process.env) {
+	const candidates = [];
+	const current = env.PI_CODING_AGENT_DIR?.trim();
+	if (current) candidates.push(expandHome(current));
+	const defaultDir = path.join(os.homedir(), ".pi", "agent");
+	if (!candidates.includes(defaultDir)) candidates.push(defaultDir);
+	return candidates.find((dir) => loadsClaudeBridge(dir));
+}
+
+function readLauncherRoutes(env = process.env) {
+	const configPath = expandHome(env.PI_LAUNCHER_CONFIG?.trim() || path.join(os.homedir(), ".pi", "launcher.json"));
+	try {
+		const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+		if (parsed && typeof parsed === "object" && parsed.routes && typeof parsed.routes === "object" && !Array.isArray(parsed.routes)) {
+			return Object.keys(parsed.routes);
+		}
+	} catch {
+		// No readable launcher config: caller falls back to explicit --model.
+	}
+	return undefined;
+}
+
+function resolvePiInvocation({ model, prompt, thinking }, env = process.env) {
 	const common = ["-p", "--no-session", "--no-tools", "--no-context-files"];
 	const thinkingArgs = thinking ? ["--thinking", thinking] : [];
-	if (model.includes("/")) {
-		return [...common, "--model", model, ...thinkingArgs, prompt];
+	const childEnv = {
+		...env,
+		[ANTIGRAVITY_NO_NEST_ENV]: "1",
+	};
+
+	let resolvedModel = model;
+	const bridgeDir = findClaudeBridgeAgentDir(env);
+	const anthropicMatch = ANTHROPIC_CLAUDE_RE.exec(resolvedModel);
+	if (anthropicMatch && bridgeDir) {
+		resolvedModel = `claude-bridge/${anthropicMatch[1]}`;
 	}
-	return [model, ...common, ...thinkingArgs, prompt];
+
+	if (resolvedModel.includes("/")) {
+		if (CLAUDE_BRIDGE_RE.test(resolvedModel) && bridgeDir) {
+			const current = env.PI_CODING_AGENT_DIR?.trim();
+			if (!current || !loadsClaudeBridge(expandHome(current))) {
+				childEnv.PI_CODING_AGENT_DIR = bridgeDir;
+			}
+		}
+		return {
+			resolvedModel,
+			argv: [...common, "--model", resolvedModel, ...thinkingArgs, prompt],
+			env: childEnv,
+		};
+	}
+
+	if (resolvedModel.toLowerCase() === "claude") {
+		return {
+			resolvedModel: "claude",
+			argv: ["claude", ...common, ...thinkingArgs, prompt],
+			env: childEnv,
+		};
+	}
+
+	const routes = readLauncherRoutes(env);
+	if (routes !== undefined) {
+		if (!routes.includes(resolvedModel)) {
+			const sample = ["claude", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
+			throw new Error(
+				`Unknown Pi alias ${JSON.stringify(resolvedModel)}. Use a configured alias (${sample}) or an explicit provider/model (for example \`claude-bridge/claude-opus-5-5\` or \`openai/gpt-5.4\`).`,
+			);
+		}
+		return {
+			resolvedModel,
+			argv: [resolvedModel, ...common, ...thinkingArgs, prompt],
+			env: childEnv,
+		};
+	}
+
+	// Without a launcher config, pass --model so stock Pi fails closed instead of
+	// treating an unknown alias as literal prompt text.
+	return {
+		resolvedModel,
+		argv: [...common, "--model", resolvedModel, ...thinkingArgs, prompt],
+		env: childEnv,
+	};
 }
 
 function runAskPiModel(args) {
 	const validated = validateAskPiModelArgs(args);
 	const piBin = process.env.PI_ANTIGRAVITY_PI_BIN?.trim() || "pi";
-	const argv = buildPiArgs(validated);
+	const { argv, env: childEnv, resolvedModel } = resolvePiInvocation(validated, process.env);
 	const timeoutMs = askTimeoutMs();
 	const cwd = baseCwd();
 
@@ -146,10 +241,7 @@ function runAskPiModel(args) {
 		const child = spawn(piBin, argv, {
 			cwd,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: {
-				...process.env,
-				[ANTIGRAVITY_NO_NEST_ENV]: "1",
-			},
+			env: childEnv,
 		});
 
 		const timer = setTimeout(() => {
@@ -212,7 +304,7 @@ function runAskPiModel(args) {
 			if (code !== 0) {
 				const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
 				const detail = cleanErr || cleanOut;
-				finish(new Error(`Pi (${validated.model}) failed (${reason})${detail ? `: ${detail}` : ""}`));
+				finish(new Error(`Pi (${resolvedModel}) failed (${reason})${detail ? `: ${detail}` : ""}`));
 				return;
 			}
 			const output = stdoutTruncated

@@ -459,7 +459,12 @@ test("mcp-server.mjs serves memory_read, memory_write, and ask_pi_model with ant
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-server-test-"));
 	const memoryDir = path.join(dir, "mem");
 	const projectDir = path.join(dir, "project");
+	const agentDir = path.join(dir, "agent");
+	const launcherConfig = path.join(dir, "launcher.json");
 	fs.mkdirSync(projectDir, { recursive: true });
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
+	fs.writeFileSync(launcherConfig, JSON.stringify({ version: 1, routes: { openai: { provider: "openai", model: null, profile: null, gateway: false } } }));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 	const fakePiRecord = path.join(dir, "pi-calls.jsonl");
@@ -468,6 +473,7 @@ import fs from "node:fs";
 fs.appendFileSync(${JSON.stringify(fakePiRecord)}, JSON.stringify({
 	argv: process.argv.slice(2),
 	noNest: process.env.PI_ANTIGRAVITY_NO_NEST,
+	agentDir: process.env.PI_CODING_AGENT_DIR,
 	cwd: process.cwd(),
 }) + "\\n");
 process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
@@ -481,6 +487,8 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 			PI_MEMORY_DIR: memoryDir,
 			PI_ANTIGRAVITY_CWD: projectDir,
 			PI_ANTIGRAVITY_PI_BIN: fakePi,
+			PI_CODING_AGENT_DIR: agentDir,
+			PI_LAUNCHER_CONFIG: launcherConfig,
 		},
 	});
 	let stderr = "";
@@ -565,7 +573,7 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 	assert.equal(modelCall.result.isError, undefined);
 	assert.match(modelCall.result.content[0].text, /^answer:-p\|--no-session\|--no-tools\|--no-context-files\|--model\|openai\/gpt-5\.4\|--thinking\|high\|say hello$/);
 
-	// ask_pi_model with launcher alias (no /)
+	// ask_pi_model with configured launcher alias (no /)
 	const aliasCall = await rpc("tools/call", {
 		name: "ask_pi_model",
 		arguments: { model: "openai", prompt: "check alias" },
@@ -573,10 +581,34 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 	assert.equal(aliasCall.result.isError, undefined);
 	assert.match(aliasCall.result.content[0].text, /^answer:openai\|-p\|--no-session\|--no-tools\|--no-context-files\|check alias$/);
 
+	// ask_pi_model with `claude` shortcut passes through to `pi claude`
+	const claudeAlias = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "claude", prompt: "check claude" },
+	});
+	assert.equal(claudeAlias.result.isError, undefined);
+	assert.match(claudeAlias.result.content[0].text, /^answer:claude\|-p\|--no-session\|--no-tools\|--no-context-files\|check claude$/);
+
+	// ask_pi_model auto-routes anthropic/claude-* to claude-bridge/* when pi-claude-bridge is loaded
+	const claudeBridgeRoute = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "anthropic/claude-opus-5-5", prompt: "check bridge" },
+	});
+	assert.equal(claudeBridgeRoute.result.isError, undefined);
+	assert.match(claudeBridgeRoute.result.content[0].text, /^answer:-p\|--no-session\|--no-tools\|--no-context-files\|--model\|claude-bridge\/claude-opus-5-5\|check bridge$/);
+
+	// ask_pi_model fails closed on unrecognized aliases instead of falling back to default model
+	const unknownAlias = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "opus55", prompt: "should not fall back" },
+	});
+	assert.equal(unknownAlias.result.isError, true);
+	assert.match(unknownAlias.result.content[0].text, /Unknown Pi alias "opus55"/);
+	assert.match(unknownAlias.result.content[0].text, /claude-bridge\/claude-opus-5-5/);
+
 	const piCalls = readJsonLines(fakePiRecord);
-	assert.equal(piCalls.length, 2);
-	assert.equal(piCalls[0].noNest, "1");
-	assert.equal(piCalls[1].noNest, "1");
+	assert.equal(piCalls.length, 4);
+	assert.equal(piCalls.every((c) => c.noNest === "1"), true);
 });
 
 test("antigravity-chat extension skips registration when PI_ANTIGRAVITY_NO_NEST=1", async (t) => {
