@@ -32,6 +32,7 @@ Run an independent second-opinion Pi session with `subagent_run` or `subagent_pa
    - Prefer the selected model(s) from `panel_select`; do not hardcode shared model IDs.
    - If no model is selected, do not spawn a child. Disclose that no suitable panel or vision model is available.
    - If a selected model has `agentDir` in tool details, preserve it when spawning the panelist. This lets `/panel` use models from another Pi profile, such as `~/.pi-omlx/agent`, even when the parent session was launched with a narrow model profile.
+   - `antigravity/<slug>` models run Google Antigravity's own `agy` CLI on the user's Antigravity plan, with agy's tools instead of Pi's. They appear only when `agy` is installed and signed in; select them like any other model (for example `/panel antigravity <task>`).
 3. Spawn panelist(s):
    - Single mode: call `subagent_run` with `agent: "panelist"`, the self-contained task, the selected `model`, and selected `agentDir` when present.
    - Compare mode: call `subagent_parallel` with `tasks`, each `{ agent: "panelist", task, model, agentDir }`, so different models/profiles run in parallel.

@@ -464,7 +464,8 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
   - questions/answers are bounded and explicitly untrusted tool-result data; parked children release the scheduler lease and reacquire it before an answer resumes work
   - optional bounded `outputSchema` contracts validate exact JSON for one-shot single, parallel, and chain runs; chain handoffs isolate prior output in an untrusted JSON envelope
   - parallel tasks and chain steps may specify task-level `model`, `thinking`, `agentDir`, and `outputSchema` overrides; child thinking defaults explicitly to `high`
-  - bundled shared agents: `scout`, `planner`, `reviewer`, `worker`, `panelist`
+  - bundled shared agents: `scout`, `planner`, `reviewer`, `worker`, `panelist`, `skill-runner`, `antigravity`
+  - model `antigravity` or `antigravity/<agy slug>` runs the unmodified Antigravity CLI (`agy`) headless on the user's Antigravity plan instead of a Pi child, for any one-shot agent; read-only roles get agy's file-write tool denied, and `subagent_interactive` refuses it
   - default fan-out is 16 tasks with a host-wide 8-child concurrency lease shared by the subagent tools, `workflow`, background jobs, and independent Pi processes; foreground priority, starvation aging, and optional provider pools keep the queue responsive
   - background job completion is a UI notification in interactive/RPC sessions, never an injected LLM-context message; fetch/list/cancel jobs with `subagent_status({jobId})` / `subagent_list({})` / `subagent_cancel({jobId})`
   - `wait_for_jobs({jobs:["sub_…"],timeout:3600})` wakes on `awaiting_answer` as well as terminal completion, preventing parent/child wait deadlocks
@@ -476,6 +477,7 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
   - `/panel --compare` runs multiple model families through `subagent_parallel` and asks the main session to synthesize
   - `/panel --list [search]`, `panel_models`, and `panel_select` use Pi model registries for portable runtime model discovery, including the alternate `~/.pi-omlx/agent` profile by default; lists disclose `vision`/`text-only` capability and `panel_select({requiresImages:true})` fails closed to vision-capable choices
   - when a text-only model omits an image, the agent can delegate the accessible local path to a vision-capable panelist and consume bounded textual observations without putting image bytes in the parent request history
+  - when `agy` is installed and signed in, its models are listed as `antigravity/<slug>` (text-only); Gemini panel choices prefer them over API-billed Gemini
   - optional model preferences/exclusions live in `~/.pi/panel-config.json` or project `.pi/panel-config.json`; trusted `modelProfileDirs` overrides are honored only from `~/.pi/panel-config.json`
 - `extensions/workflow` — trusted JS workflow runner on top of Pi subagents:
   - `workflow` runs a JavaScript workflow body (inline `script`, saved `name`, or `scriptPath`) whose primitives are Pi subagent calls

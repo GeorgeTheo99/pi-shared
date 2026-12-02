@@ -18,6 +18,17 @@ import {
 import { ProcessGroupLedger } from "./process-group-ledger.ts";
 import { truncateUtf8Head } from "./text-bounds.ts";
 import {
+	ANTIGRAVITY_PROVIDER,
+	antigravityArgs,
+	antigravityBinary,
+	antigravityCwd,
+	antigravityEffort,
+	antigravityPrompt,
+	isReadOnlyAgent,
+	parseAntigravityModel,
+	type AntigravityModel,
+} from "./antigravity.ts";
+import {
 	ASK_PARENT_PLACEHOLDER,
 	ASK_PARENT_TITLE_PREFIX,
 	DEFAULT_INTERACTIVE_EXCHANGES,
@@ -368,6 +379,105 @@ function applyPiAgentEvent(
 	}
 }
 
+/** Streaming text per run, for live previews of agy's agent_response steps. */
+const antigravityStreams = new WeakMap<PiAgentResult, { step: unknown; text: string }>();
+
+function antigravityTokens(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** Maps one agy `--output-format stream-json` event onto the run's progress and result. */
+function applyAntigravityEvent(
+	result: PiAgentResult,
+	event: any,
+	config: SubagentConfig,
+	emit: () => void,
+): void {
+	const boundedLiveText = (text: string) => truncateUtf8Head(text, config.maxCaptureBytes, "live output");
+	if (event?.event === "init") {
+		const model = typeof event.init?.model === "string" ? event.init.model : undefined;
+		updateProgress(result, { status: "running", lastEvent: `Antigravity session started${model ? ` (${model})` : ""}` });
+		emit();
+		return;
+	}
+	if (event?.event === "step_update") {
+		const step = event.step_update ?? {};
+		if (step.step_type === "tool") {
+			const name = String(step.tool_name ?? step.tool_info?.name ?? "tool");
+			if (step.state === "ACTIVE") {
+				updateProgress(result, { status: "running", activeTool: name, lastEvent: `running tool ${name}` });
+			} else {
+				const failure = step.tool_info?.error?.message;
+				const output = typeof failure === "string" ? failure : step.tool_info?.output;
+				updateProgress(result, {
+					status: "running",
+					activeTool: undefined,
+					lastEvent: `tool ${name} ${step.state === "DONE" ? "completed" : "failed"}`,
+					lastText: typeof output === "string" && output ? boundedLiveText(output) : result.lastText,
+				});
+			}
+			emit();
+		} else if (step.step_type === "agent_response" && typeof step.text_delta === "string" && step.text_delta) {
+			const previous = antigravityStreams.get(result);
+			const text = previous && previous.step === step.step_index ? previous.text + step.text_delta : step.text_delta;
+			antigravityStreams.set(result, { step: step.step_index, text });
+			updateProgress(result, { status: "running", lastEvent: "streaming assistant response", lastText: boundedLiveText(text) });
+			emit();
+		}
+		return;
+	}
+	if (event?.event !== "result") return;
+	const outcome = event.result ?? {};
+	const usage = outcome.usage ?? {};
+	result.usage.input += antigravityTokens(usage.input_tokens);
+	result.usage.output += antigravityTokens(usage.output_tokens);
+	result.usage.cacheRead += antigravityTokens(usage.cache_read_tokens);
+	result.usage.contextTokens = antigravityTokens(usage.total_tokens);
+	result.usage.turns += antigravityTokens(outcome.num_turns) || 1;
+	const denied = Array.isArray(outcome.denied_actions)
+		? [...new Set(outcome.denied_actions.map((item: any) => String(item?.action ?? "unknown")))]
+		: [];
+	const deniedNote = denied.length
+		? `Antigravity auto-denied ${denied.join(", ")}: headless agy cannot ask for approval. Allow it under permissions.allow in ~/.gemini/antigravity-cli/settings.json if the task needs it.`
+		: "";
+	const response = typeof outcome.response === "string" ? outcome.response.trim() : "";
+	const succeeded = outcome.status === "SUCCESS" && response.length > 0;
+	if (succeeded) {
+		const message = {
+			role: "assistant",
+			content: [{ type: "text", text: deniedNote ? `${response}\n\n[${deniedNote}]` : response }],
+			api: "antigravity-cli",
+			provider: "antigravity",
+			model: result.model ?? "antigravity",
+			usage: {
+				input: antigravityTokens(usage.input_tokens),
+				output: antigravityTokens(usage.output_tokens),
+				cacheRead: antigravityTokens(usage.cache_read_tokens),
+				cacheWrite: 0,
+				totalTokens: antigravityTokens(usage.total_tokens),
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as unknown as Message;
+		pushBoundedMessage(result, message, config.maxCaptureBytes);
+		result.stopReason = "stop";
+	} else {
+		result.stopReason = "error";
+		result.errorMessage = [
+			typeof outcome.error === "string" && outcome.error ? `Antigravity: ${outcome.error}` : "Antigravity returned no response.",
+			deniedNote,
+		].filter(Boolean).join(" ");
+	}
+	updateProgress(result, {
+		status: "running",
+		activeTool: undefined,
+		lastEvent: succeeded ? "Antigravity turn completed" : "Antigravity turn failed",
+		lastText: response ? boundedLiveText(response) : result.lastText,
+	});
+	emit();
+}
+
 export function getFinalAssistantOutput(messages: Message[]): string {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
@@ -689,6 +799,9 @@ export async function createInteractivePiAgent(
 	}
 
 	const requestedModel = options.model ?? agent.model ?? options.parentModel;
+	if (parseAntigravityModel(requestedModel)) {
+		throw new Error("Antigravity subagents run headless agy, which cannot ask the parent; use subagent_run, subagent_parallel or subagent_chain.");
+	}
 	const { agentDir, model } = resolveSubagentModel(requestedModel, options.agentDir);
 	const result: PiAgentResult = {
 		agent: options.agentName,
@@ -1170,7 +1283,30 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 	}
 
 	const requestedModel = options.model ?? agent.model ?? options.parentModel;
-	const { agentDir, model } = resolveSubagentModel(requestedModel, options.agentDir);
+	let antigravity: AntigravityModel | undefined;
+	let antigravityBin: string | undefined;
+	try {
+		antigravity = parseAntigravityModel(requestedModel);
+		antigravityBin = antigravity && !options.invocation ? antigravityBinary() : undefined;
+		if (antigravity && !options.invocation && !antigravityBin) {
+			throw new Error("Antigravity CLI (agy) not found. Install it (https://antigravity.google/docs/getting-started?tab=cli), sign in once by running `agy`, or set PI_ANTIGRAVITY_BIN.");
+		}
+	} catch (error: unknown) {
+		updateProgress(result, {
+			exitCode: 1,
+			status: "failed",
+			model: requestedModel,
+			completedAt: new Date().toISOString(),
+			errorMessage: error instanceof Error ? error.message : String(error),
+			lastEvent: "Antigravity subagent rejected",
+		});
+		emit();
+		return result;
+	}
+	// Antigravity runs agy itself: no Pi profile or subscription rerouting applies.
+	const { agentDir, model } = antigravity
+		? { agentDir: undefined, model: requestedModel?.trim() }
+		: resolveSubagentModel(requestedModel, options.agentDir);
 	result.model = model;
 	const args = ["--mode", "json", "-p", "--no-session"];
 	if (options.config.depth + 1 >= options.config.maxDepth) {
@@ -1186,30 +1322,50 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 	let handle: ManagedProcessHandle | undefined;
 	const settlement = createSettlementWatch(settledExitGraceMs(options.config), () => handle);
 	try {
-		ledger = ProcessGroupLedger.create();
-		// The Bash override must load first: the first registration of a tool name wins.
-		if (ledger) args.push("--extension", CHILD_BASH_EXTENSION);
-		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
-			tmpPromptDir = tmp.dir;
-			tmpPromptPath = tmp.filePath;
-			args.push("--append-system-prompt", tmpPromptPath);
+		let invocation: { command: string; args: string[] };
+		let cwd = resolveCwd(options.defaultCwd, options.cwd);
+		let env: NodeJS.ProcessEnv;
+		let antigravityTask: string | undefined;
+		if (antigravity) {
+			// agy runs its own loop and tools; Pi sends only the role and task as one user message.
+			const readOnly = isReadOnlyAgent(agent.tools);
+			antigravityTask = antigravityPrompt(agent.systemPrompt, options.task, readOnly);
+			invocation = options.invocation ?? {
+				command: antigravityBin!,
+				args: antigravityArgs({
+					slug: antigravity.slug,
+					effort: antigravityEffort(antigravity.slug, options.thinking ?? antigravity.thinking),
+					readOnly,
+				}),
+			};
+			cwd = antigravityCwd(cwd);
+			env = { ...process.env };
+		} else {
+			ledger = ProcessGroupLedger.create();
+			// The Bash override must load first: the first registration of a tool name wins.
+			if (ledger) args.push("--extension", CHILD_BASH_EXTENSION);
+			if (agent.systemPrompt.trim()) {
+				const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+				tmpPromptDir = tmp.dir;
+				tmpPromptPath = tmp.filePath;
+				args.push("--append-system-prompt", tmpPromptPath);
+			}
+			args.push(`Task: ${options.task}`);
+			invocation = options.invocation ?? getPiInvocation(args);
+			env = subagentEnv({
+				...process.env,
+				...(agentDir ? { PI_CODING_AGENT_DIR: agentDir } : {}),
+				...ledger?.env(),
+				PI_SUBAGENT_DEPTH: String(options.config.depth + 1),
+			}, model);
 		}
-		args.push(`Task: ${options.task}`);
-		const invocation = options.invocation ?? getPiInvocation(args);
-		const cwd = resolveCwd(options.defaultCwd, options.cwd);
-		const env = subagentEnv({
-			...process.env,
-			...(agentDir ? { PI_CODING_AGENT_DIR: agentDir } : {}),
-			...ledger?.env(),
-			PI_SUBAGENT_DEPTH: String(options.config.depth + 1),
-		}, model);
 		const ownedLedger = ledger;
 
 		const managed = await options.group.run(
 			{
 				label: `${agent.name}: ${options.task.slice(0, 80)}`,
-				resourceKey: schedulerResourceKey(model, options.config.resourceLimits),
+				// Every agy run, with or without a slug, shares the "antigravity" limit.
+				resourceKey: antigravity ? ANTIGRAVITY_PROVIDER : schedulerResourceKey(model, options.config.resourceLimits),
 				onState: (state, queueWaitMs) => {
 					updateProgress(result, {
 						status: state === "running" ? "starting" : "queued",
@@ -1233,6 +1389,7 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 					maxStderrBytes: options.config.maxStderrBytes,
 					maxEventBytes: options.config.maxEventBytes,
 					cleanupOnExit: true,
+					stdin: antigravityTask === undefined ? undefined : "pipe",
 					ownedProcessGroups: ownedLedger ? () => ownedLedger.read() : undefined,
 					onTeardown: () => ownedLedger?.seal(),
 					onSpawn: (pid) => {
@@ -1253,10 +1410,23 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 						} catch {
 							return; // One-shot JSON mode historically ignores non-JSON stdout.
 						}
+						if (antigravityTask !== undefined) {
+							applyAntigravityEvent(result, event, options.config, emit);
+							return;
+						}
 						applyPiAgentEvent(result, event, options.config, emit);
 						settlement.onEvent(event);
 					},
 				});
+				if (antigravityTask !== undefined) {
+					// Closing stdin after the one prompt makes agy exit once the turn ends.
+					// A failed write surfaces through the process result.
+					const child = handle;
+					void child
+						.writeJsonLine({ event: "user", message: { content: antigravityTask } })
+						.then(() => child.endStdin())
+						.catch(() => undefined);
+				}
 				return handle.completion;
 			},
 		);
@@ -1283,6 +1453,13 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 			managed.terminationReason !== undefined ||
 			result.stopReason === "error" ||
 			result.stopReason === "aborted";
+		// agy explains startup and sign-in failures on stderr, which an early-exit stdin error would hide.
+		const agyStderr = antigravityTask !== undefined && failed && managed.terminationReason !== "aborted"
+			? managed.stderr.trim().slice(-1000)
+			: "";
+		if (agyStderr && !result.errorMessage?.includes(agyStderr)) {
+			result.errorMessage = [result.errorMessage, `agy stderr: ${agyStderr}`].filter(Boolean).join("\n");
+		}
 		updateProgress(result, {
 			status: managed.terminationReason === "aborted" ? "canceled" : failed ? "failed" : "completed",
 			completedAt: new Date().toISOString(),

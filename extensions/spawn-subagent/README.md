@@ -65,6 +65,9 @@ Bundled shared agents live in `extensions/spawn-subagent/agents/`:
 - `planner` — read-only implementation planning
 - `reviewer` — read-only review
 - `worker` — focused implementation with standard coding tools
+- `panelist` — independent second opinions for `/panel`
+- `skill-runner` — runs one named skill end to end in an isolated session
+- `antigravity` — delegates a question or task to Google Antigravity (`agy`); see [Antigravity subagents](#antigravity-subagents)
 
 Additional agent scopes:
 
@@ -93,6 +96,46 @@ becomes the agent name, and the heading becomes its description. Names must use
 letters, digits, `_`, or `-`. The original document is retained verbatim as the
 system prompt; model and tools use the normal inherited defaults. Explicit YAML
 remains authoritative: invalid or incomplete metadata is skipped, never inferred.
+
+## Antigravity subagents
+
+Model `antigravity` (agy's default model) or `antigravity/<slug>` (from `agy models`
+or `panel_models`; a `:<thinking>` suffix works too) runs the task with Google's
+Antigravity CLI instead of a Pi child, for any agent and for `subagent_run`,
+`subagent_parallel`, `subagent_chain`, `subagent_worktree` and background jobs.
+`agent: "antigravity"` selects it by default.
+
+- **What runs:** the unmodified `agy` binary in headless stream-json mode, in the
+  task's working directory (resolved to its real path, as agy checks permissions
+  on real paths). Pi sends one user message (the agent's role text and the task)
+  over stdin and reads the answer, tool progress and token usage from agy's
+  events. agy keeps its own sign-in, system prompt, tools, permissions and agent
+  loop; Pi tools, Pi's system prompt and slash commands are not passed.
+- **Why it is allowed:** section 6 of the
+  [Antigravity terms](https://antigravity.google/terms) permits running the
+  unmodified Antigravity harness through its supported interfaces, including
+  "calling it as a tool or subagent from another harness" and headless mode.
+  It forbids using Antigravity credentials outside agy, modifying it, or using it
+  as a raw model proxy for another agent loop. Pi never reads the login and never
+  uses agy as the model behind Pi's own loop.
+- **Permissions:** agy's own policy applies; Pi never passes
+  `--dangerously-skip-permissions` or a mode. Workspace edits and the commands
+  agy judges safe run; anything that needs approval is auto-denied in headless
+  mode, and the answer (or the failure, when agy produced none) names it. Allow
+  such actions under `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
+  Read-only agents (a `tools:` list without `write` or `edit`, such as `scout`,
+  `planner` and `reviewer`) also run with `write_file(*)` denied for the session;
+  like Pi's own read-only roles, their shell commands are not sandboxed by this.
+- **Thinking:** an explicit `thinking` becomes agy's `--effort` (`off` and
+  `minimal` map to `low`) unless the slug already names an effort, as
+  `gemini-4-neon-high` does; agy rejects efforts a model lacks.
+- **Setup:** install agy (`curl -fsSL https://antigravity.google/cli/install.sh | bash`)
+  and sign in once by running `agy`. Pi finds it on `PATH`, then at
+  `~/.local/bin/agy`; `PI_ANTIGRAVITY_BIN` overrides the path.
+- **Limits:** no `subagent_interactive` (agy cannot call `ask_parent`); usage is
+  reported in tokens with no cost, as it draws on the Antigravity plan. The
+  scheduler treats `antigravity` as its own provider, so a
+  `PI_SUBAGENT_RESOURCE_LIMITS` entry for it caps concurrent agy runs.
 
 ## Command
 

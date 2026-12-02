@@ -308,10 +308,19 @@ isolation is not a security sandbox.
 
 ### Bundled specialist roles
 
-Six [agent definitions](extensions/spawn-subagent/agents/) ship with delegation:
-`scout`, `planner`, `worker`, `reviewer`, `panelist`, and `skill-runner`.
+Seven [agent definitions](extensions/spawn-subagent/agents/) ship with delegation:
+`scout`, `planner`, `worker`, `reviewer`, `panelist`, `skill-runner`, and `antigravity`.
 They provide different task instructions, not independent permissions, guaranteed
 expertise, or a bundled catalog of organization-specific data integrations.
+
+`antigravity` (or any role with model `antigravity` or `antigravity/<agy slug>`)
+hands the task to Google's own Antigravity CLI (`agy`) on the user's Antigravity
+plan: agy runs headless with its own sign-in, tools and agent loop, and Pi only
+sends the task and reads the answer. Antigravity's terms permit calling the
+unmodified harness as a subagent this way; they forbid using its login or using
+it as the model behind Pi's own loop, which this never does. Install `agy` and
+sign in once by running it; `/panel` then lists its models too. See
+[Antigravity subagents](extensions/spawn-subagent/README.md#antigravity-subagents).
 
 ### Alternate-model opinions
 

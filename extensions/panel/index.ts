@@ -3,6 +3,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  ANTIGRAVITY_PROVIDER,
+  antigravityBaseSlug,
+  listAntigravityModels,
+  type AntigravityListedModel,
+} from "../_shared/antigravity.ts";
 
 interface PanelConfig {
   preferredModels?: string[];
@@ -131,12 +137,35 @@ export async function loadProfileModels(agentDir: string): Promise<PanelModel[]>
   }
 }
 
+/**
+ * Antigravity models the signed-in agy account offers. A panelist on one of
+ * these runs the unmodified agy CLI with its own tools, not a Pi session.
+ */
+export function antigravityPanelModels(listed: AntigravityListedModel[]): PanelModel[] {
+  return listed.map(({ slug }) => ({
+    provider: ANTIGRAVITY_PROVIDER,
+    id: slug,
+    key: `${ANTIGRAVITY_PROVIDER}/${slug}`,
+    family: familyFor(ANTIGRAVITY_PROVIDER, slug),
+    contextWindow: 0,
+    maxTokens: 0,
+    reasoning: true,
+    // Panel tasks reach agy as text only.
+    images: false,
+    source: "current" as const,
+  }));
+}
+
 async function availablePanelModels(ctx: { modelRegistry: any; cwd: string }): Promise<PanelModel[]> {
   const config = loadPanelConfig(ctx.cwd);
   const models: PanelModel[] = ctx.modelRegistry.getAvailable().map((model: any) => toPanelModel(model));
   const profileDirs = config.modelProfileDirs ?? defaultProfileDirs();
-  const profileModels = await Promise.all(profileDirs.map((dir) => loadProfileModels(dir)));
+  const [profileModels, antigravityModels] = await Promise.all([
+    Promise.all(profileDirs.map((dir) => loadProfileModels(dir))),
+    listAntigravityModels(),
+  ]);
   for (const items of profileModels) models.push(...items);
+  models.push(...antigravityPanelModels(antigravityModels));
 
   const seen = new Set<string>();
   return models.filter((model) => {
@@ -205,9 +234,12 @@ function modelScore(model: PanelModel, currentFamily?: string, preferredRank = 9
   const subscriptionGpt = subscription ? (model.provider === "openai" ? 21_000 : 20_000) : 0;
   const apiRoutedGptPenalty = model.family === "gpt" && !subscription ? -20_000 : 0;
   const subscriptionClaude = isSubscriptionClaude(model) ? 20_000 : 0;
-  const apiRoutedClaudePenalty = model.family === "claude" && !isSubscriptionClaude(model) ? -20_000 : 0;
+  // Gemini on the Antigravity plan beats API-billed Gemini routes.
+  const subscriptionGemini = model.provider === ANTIGRAVITY_PROVIDER && model.family === "gemini" ? 20_000 : 0;
+  const apiRoutedClaudePenalty =
+    model.family === "claude" && !isSubscriptionClaude(model) && model.provider !== ANTIGRAVITY_PROVIDER ? -20_000 : 0;
   const reasoning = model.reasoning ? 500 : 0;
-  return preference + differentFamily + subscriptionGpt + apiRoutedGptPenalty + subscriptionClaude + apiRoutedClaudePenalty + reasoning + Math.floor(model.contextWindow / 10_000) + Math.floor(model.maxTokens / 10_000);
+  return preference + differentFamily + subscriptionGpt + apiRoutedGptPenalty + subscriptionClaude + apiRoutedClaudePenalty + subscriptionGemini + reasoning + Math.floor(model.contextWindow / 10_000) + Math.floor(model.maxTokens / 10_000);
 }
 
 function modelIsExcluded(model: PanelModel, config: PanelConfig): boolean {
@@ -278,9 +310,14 @@ export function selectModels(
   }
   // openai/X and openai-codex/X both run as the same subscription model, and
   // anthropic/X and claude-bridge/X as the same Claude model, so count them once.
+  // Antigravity slugs name an effort tier (gemini-4-neon-high), which is the same model.
+  const baseId = (model: PanelModel) => (model.provider === ANTIGRAVITY_PROVIDER ? antigravityBaseSlug(model.id) : model.id);
   const sameModel = (a: PanelModel, b: PanelModel) =>
     a.key === b.key ||
-    (a.id === b.id && ((isSubscriptionGpt(a) && isSubscriptionGpt(b)) || (a.family === "claude" && b.family === "claude")));
+    (baseId(a) === baseId(b) &&
+      ((isSubscriptionGpt(a) && isSubscriptionGpt(b)) ||
+        (a.family === "claude" && b.family === "claude") ||
+        (a.provider === ANTIGRAVITY_PROVIDER && b.provider === ANTIGRAVITY_PROVIDER)));
   for (const model of ordered) {
     if (selected.length >= count) break;
     if (!selected.some((item) => sameModel(item, model))) selected.push(model);
@@ -292,7 +329,7 @@ function formatModel(model: PanelModel): string {
   const context = model.contextWindow ? ` ctx:${Math.round(model.contextWindow / 1000)}K` : "";
   const thinking = model.reasoning ? " thinking" : "";
   const imageCapability = model.images ? " vision" : " text-only";
-  const profile = model.agentDir ? ` profile:${model.agentDir}` : "";
+  const profile = model.agentDir ? ` profile:${model.agentDir}` : model.provider === ANTIGRAVITY_PROVIDER ? " agy" : "";
   return `${model.key} (${model.family}${context}${thinking}${imageCapability}${profile})`;
 }
 
@@ -353,7 +390,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "panel_models",
     label: "Panel Models",
-    description: "List available Pi models grouped by model family for the /panel second-opinion workflow.",
+    description: "List available Pi models, plus Antigravity (agy) models when agy is installed and signed in, grouped by model family for the /panel second-opinion workflow.",
     parameters: Type.Object({
       search: Type.Optional(Type.String({ description: "Optional model/provider/family search pattern" })),
     }),

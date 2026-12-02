@@ -11,7 +11,7 @@ import {
   setPanelRuntimeModels,
   useLegacyPanelRuntime,
 } from "./fixtures/panel_test_pi_stub.mjs";
-import { formatModelList, loadProfileModels, selectModels } from "../extensions/panel/index.ts";
+import { antigravityPanelModels, formatModelList, loadProfileModels, selectModels } from "../extensions/panel/index.ts";
 
 async function profileDir(): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-panel-test-"));
@@ -232,4 +232,47 @@ test("compare mode counts anthropic/X and claude-bridge/X as one model", () => {
     claudeModel("claude-bridge", "claude-sonnet-5-5")];
   const keys = selectModels(models, {}, { mode: "compare", count: 3 }).selected.map((model) => model.key);
   assert.deepEqual(keys.sort(), ["claude-bridge/claude-opus-5-5", "claude-bridge/claude-sonnet-5-5"]);
+});
+
+test("Antigravity models are listed as text-only agy panel models", () => {
+  const [gemini, claude] = antigravityPanelModels([
+    { slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    { slug: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+  ]);
+  assert.deepEqual(
+    { key: gemini.key, provider: gemini.provider, family: gemini.family, images: gemini.images },
+    { key: "antigravity/gemini-4-neon-high", provider: "antigravity", family: "gemini", images: false },
+  );
+  assert.equal(claude.family, "claude");
+  assert.match(formatModelList([gemini]), /antigravity\/gemini-4-neon-high \(gemini thinking text-only agy\)/);
+});
+
+test("Gemini panel choices prefer the Antigravity plan over API-billed Gemini", () => {
+  const glm = { ...selectionModels[0], family: "glm" };
+  const apiGemini = { ...selectionModels[1], provider: "cloud", id: "gemini-4-neon", key: "cloud/gemini-4-neon", images: false };
+  const [agyGemini] = antigravityPanelModels([{ slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }]);
+  const picked = selectModels([glm, apiGemini, agyGemini], {}, { current: glm.key }).selected.map((model) => model.key);
+  assert.deepEqual(picked, ["antigravity/gemini-4-neon-high"]);
+  // Vision tasks never go to agy, which receives text only.
+  const vision = selectModels([glm, { ...apiGemini, images: true }, agyGemini], {}, { current: glm.key, requiresImages: true });
+  assert.deepEqual(vision.selected.map((model) => model.key), ["cloud/gemini-4-neon"]);
+});
+
+test("Claude via Antigravity ranks below claude-bridge but above the anthropic API", () => {
+  const glm = { ...selectionModels[0], family: "glm" };
+  const [agyClaude] = antigravityPanelModels([{ slug: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" }]);
+  const pick = (models: any[]) => selectModels([glm, ...models], {}, { current: glm.key }).selected.map((model) => model.key);
+  assert.deepEqual(pick([claudeModel("anthropic", "claude-opus-5-5"), agyClaude]), ["antigravity/claude-opus-5-5-high"]);
+  assert.deepEqual(pick([agyClaude, claudeModel("claude-bridge", "claude-opus-5-5")]), ["claude-bridge/claude-opus-5-5"]);
+});
+
+test("compare mode counts effort tiers of one Antigravity model, and its Claude, as one model", () => {
+  const agy = antigravityPanelModels([
+    { slug: "gemini-4-neon-high", name: "" },
+    { slug: "gemini-4-neon-low", name: "" },
+    { slug: "claude-opus-5-5-high", name: "" },
+  ]);
+  const keys = selectModels([...agy, claudeModel("claude-bridge", "claude-opus-5-5")], {}, { mode: "compare", count: 4 })
+    .selected.map((model) => model.key);
+  assert.deepEqual(keys.sort(), ["antigravity/gemini-4-neon-high", "claude-bridge/claude-opus-5-5"]);
 });
