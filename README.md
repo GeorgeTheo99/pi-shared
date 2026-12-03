@@ -282,6 +282,17 @@ and blocked tasks and dependency links. They display declared progress; they do
 not execute tasks or verify that an agent's completion claim is true.
 [Work-plan behavior](extensions/work-plan/README.md).
 
+### Compact activity view
+
+Interactive Pi sessions collapse tool calls out of the chat transcript by
+default so previous user and assistant messages stay visible without live
+scroll/redraw jitter. Active `work_plan` steps and a rolling tail of recent tool
+calls render in a single widget above the editor, with a collapsible summary
+entry appended when a run finishes (`Ctrl+O` expands every tool card in full).
+Use `/activity` to switch between `compact` and `verbose` inline tool cards, or
+set `PI_ACTIVITY_VIEW=verbose`. Yields to Antigravity chat when that provider is
+active. [Activity-view behavior](extensions/activity-view/README.md).
+
 ### Narrow-terminal footer
 
 Pi's footer cuts the model name when the token stats leave no room for it, so a

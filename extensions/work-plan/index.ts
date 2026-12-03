@@ -1,6 +1,11 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+	isUnifiedActivityWidgetActive,
+	publishWorkPlanSnapshot,
+	subscribeUnifiedActivityWidget,
+} from "../_shared/activity-state.ts";
 import { inspectChildHandoffOrientation } from "../_shared/handoff-state.ts";
 
 type PlanStatus = "todo" | "active" | "done" | "blocked";
@@ -273,8 +278,25 @@ function selfHandoffPending(ctx: ExtensionContext) {
 	);
 }
 
+let lastUiCtx: ExtensionContext | undefined;
+
+function publishPlanSnapshot() {
+	publishWorkPlanSnapshot({
+		activeId: state.activeId,
+		items: state.items.map((item) => ({
+			id: item.id,
+			title: item.title,
+			status: item.status,
+			blockedBy: item.blockedBy,
+			note: item.note,
+		})),
+	});
+}
+
 function setUi(ctx: ExtensionContext) {
+	publishPlanSnapshot();
 	if (!ctx.hasUI) return;
+	lastUiCtx = ctx;
 	if (state.items.length === 0) {
 		ctx.ui.setWidget("work-plan", undefined);
 		ctx.ui.setStatus("work-plan", undefined);
@@ -282,6 +304,10 @@ function setUi(ctx: ExtensionContext) {
 	}
 
 	ctx.ui.setStatus("work-plan", planStatusSummary());
+	if (isUnifiedActivityWidgetActive()) {
+		ctx.ui.setWidget("work-plan", undefined);
+		return;
+	}
 	ctx.ui.setWidget("work-plan", (tui, theme) => {
 		// Self-tick once per second so the active-item timer animates while the
 		// agent is streaming. We only request a render when the timer is
@@ -292,6 +318,7 @@ function setUi(ctx: ExtensionContext) {
 			const active = activeItem();
 			if (active?.runStartedAt) tui.requestRender();
 		}, 1000);
+		tickHandle.unref?.();
 		return {
 			invalidate() {},
 			render(width: number) {
@@ -345,6 +372,10 @@ const PlanItemInput = Type.Object({
 });
 
 export default function workPlanExtension(pi: ExtensionAPI) {
+	const unsubscribeUnified = subscribeUnifiedActivityWidget(() => {
+		if (lastUiCtx?.hasUI) setUi(lastUiCtx);
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		restore(ctx);
 		lastStopReason = undefined;
@@ -456,6 +487,13 @@ export default function workPlanExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		clearTimeout(reconcileTimer);
+		unsubscribeUnified();
+		try {
+			lastUiCtx?.ui.setWidget("work-plan", undefined);
+		} catch {
+			// Ignore UI errors during teardown.
+		}
+		lastUiCtx = undefined;
 	});
 
 	pi.registerCommand("plan", {
