@@ -11,7 +11,8 @@ Uses Google's unmodified Antigravity CLI (`agy acp`) as an interactive chat prov
 ## Features
 
 - **Provider models**: Discovers models from `agy models` (collapsed to base slugs, preferring `gemini-4-neon` first, with a fallback entry if `agy models` is slow or unavailable at startup).
-- **Approval modes**: Defaults to `auto`. Switch with `/agy-mode [auto|default|accept-edits|plan]`.
+- **Approval modes**: Defaults to `auto`. Switch with `/agy-mode [auto|default|accept-edits|plan]`. In `auto`, Pi approves the pi-session MCP tools and plain `pi …` subagent commands (no shell operators, redirection or substitution) without prompting, since `agy` runs them outside its sandbox and its risk monitor flags every sandbox bypass. To skip the prompt at the source too, add `"permissions": {"allow": ["command(pi)"]}` to `~/.gemini/antigravity-cli/settings.json`.
+- **Context usage**: Pi's context % comes from `agy`'s `usage_update.used` (current context size); `agy`'s token counts are summed over every model call in a turn, so they are kept for stats only.
 - **Live activity & history**: Shows `agy` step checklists and tool calls in an above-editor widget while streaming, then persists a compact `antigravity-activity` entry expandable with `Ctrl+O`.
 - **Session resume**: Persists the ACP session ID in a custom `antigravity-session` entry so `/resume` calls `session/resume` and re-applies model, `thought_level`, and mode.
 - **Session MCP server (`mcp-server.mjs`)**: Attached per session over stdio to give `agy` access to:

@@ -199,11 +199,14 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
 		});
 
 		let permissionOutcome = null;
-		if (promptText.includes("__ASK_PERMISSION__") || promptText.includes("__ASK_PI_MCP_PERMISSION__")) {
+		const commandMatch = promptText.match(/__ASK_COMMAND_PERMISSION__:(.*)$/);
+		if (promptText.includes("__ASK_PERMISSION__") || promptText.includes("__ASK_PI_MCP_PERMISSION__") || commandMatch) {
 			const permPromise = new Promise((resolve) => { pendingPermissionResolve = resolve; });
 			const toolCall = promptText.includes("__ASK_PI_MCP_PERMISSION__")
 				? { toolCallId: "tc-mcp", name: "mcp_pi-session_memory_read", title: "Run mcp_pi-session_memory_read", kind: "other" }
-				: { toolCallId: "tc-2", title: "Run npm test", kind: "execute" };
+				: commandMatch
+					? { toolCallId: "tc-cmd", title: "Run command", kind: "execute", rawInput: { BypassSandbox: true, CommandLine: commandMatch[1] } }
+					: { toolCallId: "tc-2", title: "Run npm test", kind: "execute" };
 			send({
 				id: 9001,
 				method: "session/request_permission",
@@ -239,6 +242,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
 				update: {
 					sessionUpdate: "usage_update",
 					usage: { inputTokens: 210, outputTokens: 45, cachedReadTokens: 100, thoughtTokens: 12, totalTokens: 355 },
+					used: 180,
+					size: 1048576,
 				},
 			},
 		});
@@ -745,7 +750,8 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	assert.equal(finalMsg.usage.output, 45);
 	assert.equal(finalMsg.usage.cacheRead, 100);
 	assert.equal(finalMsg.usage.reasoning, 12);
-	assert.equal(finalMsg.usage.totalTokens, 355);
+	// Context occupancy (usage_update.used), not agy's turn-cumulative token sum.
+	assert.equal(finalMsg.usage.totalTokens, 180);
 	assert.equal(sessionName, "Fake Session Title");
 	assert.equal(selectCalls.length, 1);
 	assert.match(selectCalls[0].title, /Run npm test/);
@@ -786,6 +792,28 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 		autoMcpMsg.content.some((b: any) => b.type === "text" && b.text.includes('perm={"outcome":"selected","optionId":"allow_once"}')),
 		true,
 	);
+
+	// In auto mode, a plain `pi` subagent command is auto-approved; chained commands still prompt
+	const runCommandPermission = async (command: string, timestamp: number) => {
+		const s = provider.streamSimple(
+			agyModel,
+			{ messages: [{ role: "user", content: "__ASK_COMMAND_PERMISSION__:" + command, timestamp }] } as any,
+			{ reasoning: "low" },
+		);
+		for await (const _ of s) { /* consume */ }
+		return s.result();
+	};
+	const subagentMsg = await runCommandPermission('pi -p --no-session --model claude-bridge/claude-opus-5-5 @/tmp/worker.md "Follow the attached prompt file."', 4.1);
+	assert.equal(selectCalls.length, 1);
+	assert.equal(
+		subagentMsg.content.some((b: any) => b.type === "text" && b.text.includes('perm={"outcome":"selected","optionId":"allow_once"}')),
+		true,
+	);
+	for (const [i, command] of ["pi -p x; rm -rf /tmp/y", "pi -p x && curl example.com", "pi -p $(cat secret)", "pipx run thing"].entries()) {
+		await runCommandPermission(command, 4.2 + i / 100);
+		assert.equal(selectCalls.length, 2 + i, command);
+	}
+	selectCalls.length = 1;
 
 	// /agy-mode updates status and sends session/set_mode
 	await commands.get("agy-mode").handler("plan", ctx);

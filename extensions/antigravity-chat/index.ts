@@ -189,7 +189,13 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-function mergeUsageFields(target: Usage, raw: AcpUsage | undefined, contextUsed?: number): void {
+/**
+ * Copies agy token counts into Pi usage. agy reports them summed over every
+ * model call in its agent loop, so they are not the context size; Pi derives
+ * context % from `totalTokens`, which `applyContextUsed` later replaces with
+ * the occupancy agy reports in `usage_update.used`.
+ */
+function mergeUsageFields(target: Usage, raw: AcpUsage | undefined): void {
 	if (raw) {
 		const input = finiteNumber(raw.inputTokens) ?? finiteNumber(raw.input_tokens);
 		const output = finiteNumber(raw.outputTokens) ?? finiteNumber(raw.output_tokens);
@@ -208,10 +214,10 @@ function mergeUsageFields(target: Usage, raw: AcpUsage | undefined, contextUsed?
 			target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite;
 		}
 	}
-	const used = finiteNumber(contextUsed);
-	if (used !== undefined && used > target.totalTokens) {
-		target.totalTokens = used;
-	}
+}
+
+function applyContextUsed(target: Usage, contextUsed: number | undefined): void {
+	if (contextUsed !== undefined && contextUsed > 0) target.totalTokens = contextUsed;
 }
 
 function extractChunkText(update: AcpSessionUpdate): string {
@@ -410,6 +416,21 @@ function isPiSessionMcpPermission(request: AcpPermissionRequest): boolean {
 	if (PI_SESSION_MCP_TOOL_RE.test(name)) return true;
 	const title = request.toolCall?.title?.trim() ?? "";
 	return /^Run mcp_pi-session_(?:memory_read|memory_write|ask_pi_model)$/.test(title);
+}
+
+// A single `pi` invocation (a Pi subagent/worker) with no shell operators,
+// redirection or substitution anywhere, so nothing else can ride along.
+const PI_SUBAGENT_COMMAND_RE = /^pi\s[^;&|<>`$\\\r\n]*$/;
+
+/**
+ * agy runs Pi subagents through `run_command` outside its sandbox, and auto
+ * mode's risk monitor flags every sandbox bypass for review. Pi subagents are
+ * trusted here, so auto mode approves them like the pi-session MCP tools.
+ */
+function isPiSubagentCommandPermission(request: AcpPermissionRequest): boolean {
+	const rawInput = request.toolCall?.rawInput;
+	const command = rawInput?.CommandLine ?? rawInput?.command;
+	return typeof command === "string" && PI_SUBAGENT_COMMAND_RE.test(command.trim());
 }
 
 function pickAllowOnceOutcome(request: AcpPermissionRequest): AcpPermissionOutcome {
@@ -674,6 +695,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			let started = false;
 			let steps: AntigravityStepItem[] = [];
 			const toolMap = new Map<string, AntigravityToolItem>();
+			let contextUsed: number | undefined;
 
 			const closeCurrentBlock = () => {
 				if (!currentBlock) return;
@@ -802,7 +824,9 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 								break;
 							}
 							case "usage_update":
-								mergeUsageFields(output.usage, update.usage ?? (update as unknown as AcpUsage), update.used);
+								mergeUsageFields(output.usage, update.usage ?? (update as unknown as AcpUsage));
+								contextUsed = finiteNumber(update.used) ?? contextUsed;
+								applyContextUsed(output.usage, contextUsed);
 								break;
 							case "session_info_update":
 								if (typeof update.title === "string" && update.title.trim() && !pi.getSessionName()) {
@@ -835,7 +859,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 						}
 					},
 					onPermission: async (request: AcpPermissionRequest): Promise<AcpPermissionOutcome> => {
-						if (currentMode === "auto" && isPiSessionMcpPermission(request)) {
+						if (currentMode === "auto" && (isPiSessionMcpPermission(request) || isPiSubagentCommandPermission(request))) {
 							return pickAllowOnceOutcome(request);
 						}
 						if (!currentCtx?.hasUI) {
@@ -860,6 +884,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 
 				clearLiveUi();
 				mergeUsageFields(output.usage, promptResult.usage);
+				applyContextUsed(output.usage, contextUsed);
 
 				const tools = [...toolMap.values()];
 				pendingActivity = tools.length > 0 || steps.length > 0 ? { steps, tools } : undefined;
