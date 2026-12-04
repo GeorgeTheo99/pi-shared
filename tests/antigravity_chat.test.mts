@@ -18,7 +18,11 @@ import { createSubagentExecutionGroup } from "../extensions/_shared/subagent-sch
 import { AcpClient, type AcpSessionUpdate } from "../extensions/antigravity-chat/acp-client.ts";
 import antigravityChatExtension, {
 	ANTIGRAVITY_ACTIVITY_ENTRY,
+	ANTIGRAVITY_MODES,
 	ANTIGRAVITY_SESSION_ENTRY,
+	DEFAULT_ANTIGRAVITY_MODE,
+	acpArgsForMode,
+	acpSessionModeFor,
 	buildAntigravityProviderModels,
 	extractLatestUserContentBlocks,
 	formatActivityLines,
@@ -63,6 +67,8 @@ if (process.argv[2] !== "acp") {
 	process.stderr.write("Unexpected args: " + process.argv.slice(2).join(" ") + "\\n");
 	process.exit(2);
 }
+
+record({ dir: "spawn", argv: process.argv.slice(2) });
 
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
 
@@ -336,6 +342,15 @@ test("pure helpers: model collapsing, thinking mapping, latest user block extrac
 	assert.equal(mapPiThinkingToAgyThoughtLevel("xhigh"), "xhigh");
 	assert.equal(mapPiThinkingToAgyThoughtLevel("max"), "xhigh");
 	assert.equal(mapPiThinkingToAgyThoughtLevel(undefined), undefined);
+
+	assert.equal(DEFAULT_ANTIGRAVITY_MODE, "bypass");
+	assert.equal(ANTIGRAVITY_MODES[0], "bypass");
+	assert.deepEqual(acpArgsForMode("bypass"), ["acp", "--dangerously-skip-permissions"]);
+	assert.deepEqual(acpArgsForMode("auto"), ["acp"]);
+	assert.deepEqual(acpArgsForMode("plan"), ["acp"]);
+	assert.equal(acpSessionModeFor("bypass"), "default");
+	assert.equal(acpSessionModeFor("auto"), "auto");
+	assert.equal(acpSessionModeFor("plan"), "plan");
 
 	const blocks = extractLatestUserContentBlocks([
 		{ role: "system", content: "SECRET PI SYSTEM PROMPT", timestamp: 1 } as any,
@@ -708,17 +723,18 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 		},
 	});
 
-	// session_start with antigravity model hides Pi tools
+	// session_start with antigravity model hides Pi tools and defaults to bypass mode
 	const ctx = makeCtx(agyModel);
 	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
 	assert.deepEqual(activeTools, []);
-	assert.equal(statusHistory.at(-1)?.value, "agy:auto");
+	assert.equal(statusHistory.at(-1)?.value, "agy:bypass");
 
 	// session_before_compact cancels for antigravity, allows for other providers
 	assert.deepEqual(await handlers.get("session_before_compact")({}, ctx), { cancel: true });
 	assert.equal(await handlers.get("session_before_compact")({}, makeCtx(otherModel)), undefined);
 
-	// streamSimple sends ONLY latest user message, streams only thinking + text, handles permission via ui.select
+	// streamSimple in default bypass mode spawns `agy acp --dangerously-skip-permissions`,
+	// sends ONLY latest user message, streams only thinking + text, and auto-approves permissions without ui.select
 	const observedRawEvents: unknown[] = [];
 	let payloadSeen: any;
 	const stream = provider.streamSimple(
@@ -746,6 +762,10 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	assert.equal(events.some((e) => e.type.startsWith("toolcall_")), false);
 	assert.equal(finalMsg.content.some((b: any) => b.type === "thinking" && b.thinking === "Thinking carefully."), true);
 	assert.equal(finalMsg.content.some((b: any) => b.type === "text" && b.text.includes("Hello from agy")), true);
+	assert.equal(
+		finalMsg.content.some((b: any) => b.type === "text" && b.text.includes('perm={"outcome":"selected","optionId":"allow_once"}')),
+		true,
+	);
 	assert.equal(finalMsg.usage.input, 210);
 	assert.equal(finalMsg.usage.output, 45);
 	assert.equal(finalMsg.usage.cacheRead, 100);
@@ -753,8 +773,9 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	// Context occupancy (usage_update.used), not agy's turn-cumulative token sum.
 	assert.equal(finalMsg.usage.totalTokens, 180);
 	assert.equal(sessionName, "Fake Session Title");
-	assert.equal(selectCalls.length, 1);
-	assert.match(selectCalls[0].title, /Run npm test/);
+	// Bypass mode never prompts via ui.select, and keeps status as agy:bypass even after ACP reports "default"
+	assert.equal(selectCalls.length, 0);
+	assert.equal(statusHistory.at(-1)?.value, "agy:bypass");
 	assert.equal(observedRawEvents.length > 0, true);
 	assert.deepEqual(payloadSeen.prompt, [{ type: "text", text: "new turn __ASK_PERMISSION__" }]);
 	// Live widget was shown and cleared after turn
@@ -768,6 +789,7 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	const sessionEntry = appendedEntries.find((e) => e.customType === ANTIGRAVITY_SESSION_ENTRY);
 	const activityEntry = appendedEntries.find((e) => e.customType === ANTIGRAVITY_ACTIVITY_ENTRY);
 	assert.equal(sessionEntry?.data.sessionId, "acp-session-1");
+	assert.equal(sessionEntry?.data.mode, "bypass");
 	assert.equal(activityEntry?.data.tools.length, 1);
 	assert.equal(activityEntry?.data.steps.length, 2);
 
@@ -778,6 +800,20 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	const expandedComponent = renderer(activityEntry, { expanded: true, keyHint: () => "" }, fakeTheme);
 	assert.ok(collapsedComponent);
 	assert.ok(expandedComponent);
+
+	// Switching from bypass -> auto restarts agy acp without --dangerously-skip-permissions and resumes the session
+	await commands.get("agy-mode").handler("auto", ctx);
+	assert.equal(statusHistory.at(-1)?.value, "agy:auto");
+
+	// In auto mode, non-exempt permissions prompt via ui.select
+	const autoPromptStream = provider.streamSimple(
+		agyModel,
+		{ messages: [{ role: "user", content: "run tests __ASK_PERMISSION__", timestamp: 3.5 }] } as any,
+		{ reasoning: "low" },
+	);
+	for await (const _ of autoPromptStream) { /* consume */ }
+	assert.equal(selectCalls.length, 1);
+	assert.match(selectCalls[0].title, /Run npm test/);
 
 	// In auto mode, pi-session MCP permissions are auto-approved without prompting UI
 	const autoMcpStream = provider.streamSimple(
@@ -815,11 +851,11 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	}
 	selectCalls.length = 1;
 
-	// /agy-mode updates status and sends session/set_mode
+	// /agy-mode updates status and sends session/set_mode (without restarting when staying outside bypass)
 	await commands.get("agy-mode").handler("plan", ctx);
 	assert.equal(statusHistory.at(-1)?.value, "agy:plan");
 
-	// Outside auto mode, pi-session MCP permissions prompt via ctx.ui.select
+	// Outside auto/bypass mode, pi-session MCP permissions prompt via ctx.ui.select
 	const planMcpStream = provider.streamSimple(
 		agyModel,
 		{ messages: [{ role: "user", content: "read mem __ASK_PI_MCP_PERMISSION__", timestamp: 4.5 }] } as any,
@@ -846,17 +882,43 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	for await (const _ of resumeStream) { /* consume */ }
 	assert.equal((await resumeStream.result()).stopReason, "stop");
 
-	// Verify ACP log: NEVER received system prompt, called session/resume, re-applied model/thought_level/mode
+	// Switching back to bypass restarts agy acp WITH --dangerously-skip-permissions and resumes the session in default ACP mode
+	await commands.get("agy-mode").handler("bypass", ctx);
+	assert.equal(statusHistory.at(-1)?.value, "agy:bypass");
+	const backToBypassStream = provider.streamSimple(
+		agyModel,
+		{ messages: [{ role: "user", content: "back in bypass __ASK_PERMISSION__", timestamp: 5.5 }] } as any,
+		{ reasoning: "low" },
+	);
+	for await (const _ of backToBypassStream) { /* consume */ }
+	assert.equal(selectCalls.length, 2);
+	assert.equal(statusHistory.at(-1)?.value, "agy:bypass");
+
+	// Verify ACP log: spawns used --dangerously-skip-permissions only for bypass, NEVER received system prompt,
+	// called session/resume, and re-applied model/thought_level/mode
 	const log = readJsonLines(logFile);
+	const spawns = log.filter((e) => e.dir === "spawn").map((e) => e.argv);
+	assert.deepEqual(spawns, [
+		["acp", "--dangerously-skip-permissions"],
+		["acp"],
+		["acp"],
+		["acp", "--dangerously-skip-permissions"],
+	]);
 	const serializedLog = JSON.stringify(log);
 	assert.equal(serializedLog.includes("DO NOT SEND THIS SYSTEM PROMPT"), false);
 	assert.equal(serializedLog.includes("old turn"), false);
-	assert.equal(log.some((e) => e.dir === "in" && e.msg.method === "session/resume" && e.msg.params.sessionId === "acp-session-1"), true);
-	const resumeIdx = log.findIndex((e) => e.dir === "in" && e.msg.method === "session/resume");
-	const afterResume = log.slice(resumeIdx + 1).filter((e) => e.dir === "in").map((e) => e.msg);
-	assert.ok(afterResume.some((m) => m.method === "session/set_config_option" && m.params.configId === "model" && m.params.value === "gemini-4-neon"));
-	assert.ok(afterResume.some((m) => m.method === "session/set_config_option" && m.params.configId === "thought_level" && m.params.value === "low"));
-	assert.ok(afterResume.some((m) => m.method === "session/set_mode" && m.params.modeId === "plan"));
+	const resumeIndices = log
+		.map((e, idx) => (e.dir === "in" && e.msg.method === "session/resume" && e.msg.params.sessionId === "acp-session-1" ? idx : -1))
+		.filter((idx) => idx >= 0);
+	assert.equal(resumeIndices.length, 3);
+	// Second resume is the explicit /resume while in plan mode
+	const planResumeAfter = log.slice(resumeIndices[1] + 1, resumeIndices[2]).filter((e) => e.dir === "in").map((e) => e.msg);
+	assert.ok(planResumeAfter.some((m) => m.method === "session/set_config_option" && m.params.configId === "model" && m.params.value === "gemini-4-neon"));
+	assert.ok(planResumeAfter.some((m) => m.method === "session/set_config_option" && m.params.configId === "thought_level" && m.params.value === "low"));
+	assert.ok(planResumeAfter.some((m) => m.method === "session/set_mode" && m.params.modeId === "plan"));
+	// Third resume is switching back from plan -> bypass (resets ACP mode to "default" while running with --dangerously-skip-permissions)
+	const bypassResumeAfter = log.slice(resumeIndices[2] + 1).filter((e) => e.dir === "in").map((e) => e.msg);
+	assert.ok(bypassResumeAfter.some((m) => m.method === "session/set_mode" && m.params.modeId === "default"));
 
 	// AbortSignal sends session/cancel and emits error with reason "aborted"
 	const ac = new AbortController();

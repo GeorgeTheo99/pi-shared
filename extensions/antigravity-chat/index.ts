@@ -44,8 +44,9 @@ export const ANTIGRAVITY_ACTIVITY_ENTRY = "antigravity-activity";
 export const ANTIGRAVITY_WIDGET_KEY = "antigravity-activity";
 export const ANTIGRAVITY_STATUS_KEY = "antigravity-mode";
 
-export const ANTIGRAVITY_MODES = ["auto", "default", "accept-edits", "plan"] as const;
+export const ANTIGRAVITY_MODES = ["bypass", "auto", "default", "accept-edits", "plan"] as const;
 export type AntigravityMode = (typeof ANTIGRAVITY_MODES)[number];
+export const DEFAULT_ANTIGRAVITY_MODE: AntigravityMode = "bypass";
 
 const PREFERRED_FIRST_MODEL = "gemini-4-neon";
 const FALLBACK_MODELS: AntigravityListedModel[] = [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }];
@@ -91,6 +92,14 @@ export interface AntigravityActivityEntryData {
 
 export function isValidAntigravityMode(value: string | undefined): value is AntigravityMode {
 	return typeof value === "string" && (ANTIGRAVITY_MODES as readonly string[]).includes(value);
+}
+
+export function acpArgsForMode(mode: AntigravityMode): string[] {
+	return mode === "bypass" ? ["acp", "--dangerously-skip-permissions"] : ["acp"];
+}
+
+export function acpSessionModeFor(mode: AntigravityMode): string {
+	return mode === "bypass" ? "default" : mode;
 }
 
 /**
@@ -384,7 +393,7 @@ function findPersistedSession(ctx: ExtensionContext): AntigravitySessionEntryDat
 		if (data && typeof data.sessionId === "string" && data.sessionId && typeof data.cwd === "string" && data.cwd) {
 			return {
 				sessionId: data.sessionId,
-				mode: isValidAntigravityMode(data.mode) ? data.mode : "auto",
+				mode: isValidAntigravityMode(data.mode) ? data.mode : DEFAULT_ANTIGRAVITY_MODE,
 				cwd: data.cwd,
 			};
 		}
@@ -477,8 +486,9 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 
 	let currentCtx: ExtensionContext | undefined;
 	let savedPiTools: string[] | undefined;
-	let currentMode: AntigravityMode = "auto";
+	let currentMode: AntigravityMode = DEFAULT_ANTIGRAVITY_MODE;
 	let client: AcpClient | undefined;
+	let clientSkipPermissions: boolean | undefined;
 	let activeSessionId: string | undefined;
 	let activeSessionCwd: string | undefined;
 	let pendingResume: AntigravitySessionEntryData | undefined;
@@ -532,6 +542,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	const closeClient = async () => {
 		const existing = client;
 		client = undefined;
+		clientSkipPermissions = undefined;
 		activeSessionId = undefined;
 		activeSessionCwd = undefined;
 		appliedModelId = undefined;
@@ -540,6 +551,16 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		if (existing) {
 			await existing.close().catch(() => undefined);
 		}
+	};
+
+	const handleModeUpdate = (modeId: string | undefined) => {
+		if (!isValidAntigravityMode(modeId)) return;
+		// When running with --dangerously-skip-permissions, ACP reports its
+		// underlying mode ("default"); keep Pi's mode as "bypass".
+		if (currentMode === "bypass" && modeId === "default") return;
+		currentMode = modeId;
+		appliedMode = modeId;
+		updateModeStatus(currentCtx);
 	};
 
 	const renderLiveWidget = (ctx: ExtensionContext | undefined, steps: AntigravityStepItem[], tools: AntigravityToolItem[]) => {
@@ -605,6 +626,18 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	};
 
 	const ensureSession = async (cwd: string): Promise<{ client: AcpClient; sessionId: string }> => {
+		const wantSkipPermissions = currentMode === "bypass";
+		if (client && client.isAlive() && clientSkipPermissions !== wantSkipPermissions) {
+			if (activeSessionId && activeSessionCwd) {
+				pendingResume = {
+					sessionId: activeSessionId,
+					mode: currentMode,
+					cwd: activeSessionCwd,
+				};
+			}
+			await closeClient();
+		}
+
 		if (!client || !client.isAlive()) {
 			activeSessionId = undefined;
 			activeSessionCwd = undefined;
@@ -613,19 +646,16 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			appliedMode = undefined;
 			const nextClient = new AcpClient({
 				cwd,
+				args: acpArgsForMode(currentMode),
 				onUpdate: (_sid, update) => {
 					if (update.sessionUpdate === "current_mode_update") {
-						const modeId = update.currentModeId ?? update.modeId;
-						if (isValidAntigravityMode(modeId)) {
-							currentMode = modeId;
-							appliedMode = modeId;
-							updateModeStatus(currentCtx);
-						}
+						handleModeUpdate(update.currentModeId ?? update.modeId);
 					}
 				},
 			});
 			await nextClient.initialize();
 			client = nextClient;
+			clientSkipPermissions = wantSkipPermissions;
 		}
 
 		if (activeSessionId && activeSessionCwd === cwd) {
@@ -765,7 +795,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 					appliedThoughtLevel = thoughtLevel;
 				}
 				if (appliedMode !== currentMode) {
-					await acp.setMode(sessionId, currentMode);
+					await acp.setMode(sessionId, acpSessionModeFor(currentMode));
 					appliedMode = currentMode;
 				}
 
@@ -833,15 +863,9 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 									pi.setSessionName(update.title.trim());
 								}
 								break;
-							case "current_mode_update": {
-								const modeId = update.currentModeId ?? update.modeId;
-								if (isValidAntigravityMode(modeId)) {
-									currentMode = modeId;
-									appliedMode = modeId;
-									updateModeStatus(currentCtx);
-								}
+							case "current_mode_update":
+								handleModeUpdate(update.currentModeId ?? update.modeId);
 								break;
-							}
 							case "config_option_update":
 								if (Array.isArray(update.configOptions)) {
 									for (const opt of update.configOptions) {
@@ -859,6 +883,9 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 						}
 					},
 					onPermission: async (request: AcpPermissionRequest): Promise<AcpPermissionOutcome> => {
+						if (currentMode === "bypass") {
+							return pickAllowOnceOutcome(request);
+						}
 						if (currentMode === "auto" && (isPiSessionMcpPermission(request) || isPiSubagentCommandPermission(request))) {
 							return pickAllowOnceOutcome(request);
 						}
@@ -959,7 +986,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	);
 
 	pi.registerCommand("agy-mode", {
-		description: `Set Antigravity approval mode (${ANTIGRAVITY_MODES.join(" | ")}). Default: auto.`,
+		description: `Set Antigravity approval mode (${ANTIGRAVITY_MODES.join(" | ")}). Default: ${DEFAULT_ANTIGRAVITY_MODE} (--dangerously-skip-permissions).`,
 		getArgumentCompletions: (prefix) => {
 			const clean = prefix.trim().toLowerCase();
 			return ANTIGRAVITY_MODES
@@ -989,22 +1016,38 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			currentMode = requested;
 			updateModeStatus(ctx);
 
+			const wantSkipPermissions = currentMode === "bypass";
 			if (activeSessionId && client?.isAlive()) {
-				try {
-					await client.setMode(activeSessionId, currentMode);
-					appliedMode = currentMode;
+				const sessionCwd = activeSessionCwd ?? antigravityCwd(ctx.cwd);
+				if (clientSkipPermissions !== wantSkipPermissions) {
+					const sessionId = activeSessionId;
+					pendingResume = { sessionId, mode: currentMode, cwd: sessionCwd };
 					pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, {
-						sessionId: activeSessionId,
+						sessionId,
 						mode: currentMode,
-						cwd: activeSessionCwd ?? antigravityCwd(ctx.cwd),
+						cwd: sessionCwd,
 					});
-				} catch (error) {
-					ctx.ui.notify(
-						`Failed to update Antigravity mode: ${error instanceof Error ? error.message : String(error)}`,
-						"error",
-					);
-					return;
+					await closeClient();
+				} else {
+					try {
+						await client.setMode(activeSessionId, acpSessionModeFor(currentMode));
+						appliedMode = currentMode;
+						pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, {
+							sessionId: activeSessionId,
+							mode: currentMode,
+							cwd: sessionCwd,
+						});
+					} catch (error) {
+						ctx.ui.notify(
+							`Failed to update Antigravity mode: ${error instanceof Error ? error.message : String(error)}`,
+							"error",
+						);
+						return;
+					}
 				}
+			} else if (pendingResume) {
+				pendingResume = { ...pendingResume, mode: currentMode };
+				pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, pendingResume);
 			}
 			ctx.ui.notify(`Antigravity mode set to ${currentMode}`, "info");
 		},
@@ -1021,7 +1064,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		if (persisted?.mode) {
 			currentMode = persisted.mode;
 		} else if (event.reason === "new") {
-			currentMode = "auto";
+			currentMode = DEFAULT_ANTIGRAVITY_MODE;
 		}
 		syncActiveModelState(ctx, ctx.model);
 	});
