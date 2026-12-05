@@ -1,0 +1,616 @@
+// Tests for the client-agnostic pi-shared MCP server (tools/pi-shared-mcp).
+// Runs under plain `node --test` with no loader: the server must work outside Pi.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const serverPath = path.join(root, "tools", "pi-shared-mcp", "server.mjs");
+const posixOnly = { skip: process.platform === "win32" ? "POSIX-only fixtures" : false };
+
+// In-process isolation must be in place before any handler touches shared state.
+const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-shared-mcp-test-")));
+const coordinatorDir = path.join(scratch, "coordinator");
+const agentDir = path.join(scratch, "agent");
+const project = path.join(scratch, "project");
+fs.mkdirSync(agentDir, { recursive: true });
+fs.mkdirSync(project, { recursive: true });
+process.env.PI_SESSION_COORDINATOR_DIR = coordinatorDir;
+process.env.PI_MEMORY_DIR = path.join(scratch, "memory");
+process.env.PI_CODING_AGENT_DIR = agentDir;
+process.env.PI_SOFTWARE_KB_ROOT = path.join(root, "knowledge", "software-engineering");
+process.env.PI_SHARED_MCP_CWD = project;
+test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+const tools: any = await import("../tools/pi-shared-mcp/tools.mjs");
+const session: any = await import("../tools/pi-shared-mcp/handlers/session.mjs");
+const sdk: any = await import("../tools/pi-shared-mcp/sdk.mjs");
+const SDK_DIR: string | undefined = sdk.sdkRoot();
+const needsSdk = { skip: SDK_DIR ? false : "Pi runtime SDK (@earendil-works/pi-coding-agent) not installed" };
+
+const SESSION_TOOLS = ["memory_read", "memory_write", "ask_pi_model", "pi_peers"];
+const GLOBAL_TOOLS = [
+	"web_search", "web_fetch", "deep_research", "browser_fetch", "browser_inspect", "pi_kb", "pi_jobs",
+	"pi_code_intel", "pi_verify", "pi_app", "pi_pptx", "pi_dev_doctor", "pi_panel",
+];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const INHERITED_BLOCKLIST = /^(?:PI_JOBS_|PI_SHARED_MCP_|PI_ANTIGRAVITY_|BROWSER_WORKER_|PI_WEBSEARCH_|SEARCH_MCP_URL$|WEBSEARCH_MCP_URL$|PI_SUBAGENT_DEPTH$|PI_LAUNCHER_CONFIG$|PI_VERIFICATION)/;
+
+function cleanEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(process.env)) if (!INHERITED_BLOCKLIST.test(key)) env[key] = value;
+	if (SDK_DIR) env.PI_SHARED_MCP_SDK_DIR = SDK_DIR;
+	for (const [key, value] of Object.entries(extra)) {
+		if (value === undefined) delete env[key];
+		else env[key] = value;
+	}
+	return env;
+}
+
+function tempDir(t: any, prefix: string): string {
+	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+function writeExecutable(dir: string, name: string, body: string): string {
+	const file = path.join(dir, name);
+	fs.writeFileSync(file, `#!${process.execPath}\n${body}`);
+	fs.chmodSync(file, 0o755);
+	return file;
+}
+
+function readJsonLines(file: string): any[] {
+	if (!fs.existsSync(file)) return [];
+	return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+type Server = {
+	rpc(method: string, params?: Record<string, unknown>): Promise<any>;
+	call(name: string, args?: Record<string, unknown>): Promise<any>;
+	write(raw: string): void;
+	messages: any[];
+	stderr(): string;
+	close(): Promise<number | null>;
+};
+
+/** Spawn the server under plain `node` (no flags, no loader) and speak newline-delimited JSON-RPC. */
+function startServer(t: any, { profile, env = {}, cwd = project }: { profile?: string; env?: Record<string, string | undefined>; cwd?: string } = {}): Server {
+	const args = [serverPath, ...(profile ? [`--profile=${profile}`] : [])];
+	const child = spawn(process.execPath, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env: cleanEnv(env) });
+	let stderr = "";
+	child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+	const pending = new Map<unknown, { resolve: (msg: any) => void; reject: (error: Error) => void }>();
+	const messages: any[] = [];
+	const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => {
+		for (const [, entry] of pending) entry.reject(new Error(`server exited (code=${code}): ${stderr}`));
+		pending.clear();
+		resolve(code);
+	}));
+	const rl = createInterface({ input: child.stdout });
+	rl.on("line", (line) => {
+		const message = JSON.parse(line);
+		messages.push(message);
+		const entry = pending.get(message.id);
+		if (entry) {
+			pending.delete(message.id);
+			entry.resolve(message);
+		}
+	});
+	t.after(() => {
+		rl.close();
+		if (child.exitCode === null) child.kill("SIGKILL");
+	});
+	let nextId = 1;
+	const rpc = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((resolve, reject) => {
+		const id = nextId++;
+		pending.set(id, { resolve, reject });
+		child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+	});
+	return {
+		rpc,
+		call: async (name, args = {}) => (await rpc("tools/call", { name, arguments: args })).result,
+		write: (raw) => child.stdin.write(raw),
+		messages,
+		stderr: () => stderr,
+		close: async () => {
+			child.stdin.end();
+			return exited;
+		},
+	};
+}
+
+const text = (result: any) => result.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n");
+
+function listen(t: any, handler: http.RequestListener): Promise<string> {
+	const server = http.createServer(handler);
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
+		const { port } = server.address() as { port: number };
+		resolve(`http://127.0.0.1:${port}`);
+	}));
+}
+
+async function body(req: http.IncomingMessage): Promise<string> {
+	let data = "";
+	for await (const chunk of req) data += chunk;
+	return data;
+}
+
+// ---------------------------------------------------------------------------
+// Inventory and protocol
+// ---------------------------------------------------------------------------
+
+test("profiles expose the exact tool inventory with compact strict schemas", () => {
+	assert.deepEqual(tools.listTools("session").map((tool: any) => tool.name), SESSION_TOOLS);
+	assert.deepEqual(tools.listTools("global").map((tool: any) => tool.name), GLOBAL_TOOLS);
+	assert.deepEqual(tools.listTools("all").map((tool: any) => tool.name), [...SESSION_TOOLS, ...GLOBAL_TOOLS]);
+	for (const tool of tools.listTools("all")) {
+		assert.equal(tool.inputSchema.type, "object", tool.name);
+		assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+		assert.ok(tool.description.length <= 220, `${tool.name} description is too long`);
+	}
+	// tools/list goes to the client every session; keep it lightweight.
+	assert.ok(JSON.stringify(tools.listTools("all")).length < 12_000);
+	assert.ok(JSON.stringify(tools.listTools("session")).length < 3_500);
+	assert.equal(tools.parseProfile(undefined), "all");
+	assert.throws(() => tools.parseProfile("everything"), /Unknown profile/);
+});
+
+test("toMcpResult bounds text, keeps images, and flags web broker failures", () => {
+	const long = tools.toMcpResult("pi_kb", { result: { content: [{ type: "text", text: "x".repeat(tools.MAX_OUTPUT_CHARS + 10) }] } });
+	assert.match(long.content[0].text, /Output truncated at 100000 characters/);
+	assert.ok(long.content[0].text.length < tools.MAX_OUTPUT_CHARS + 100);
+	const image = tools.toMcpResult("pi_app", { result: { content: [{ type: "text", text: "shot" }, { type: "image", data: "AAAA", mimeType: "image/png" }] } });
+	assert.deepEqual(image.content[1], { type: "image", data: "AAAA", mimeType: "image/png" });
+	assert.equal(image.isError, undefined);
+	assert.equal(tools.toMcpResult("web_search", { result: { content: [{ type: "text", text: "Search error" }], details: { error: true } } }).isError, true);
+	assert.equal(tools.toMcpResult("pi_kb", { result: { content: [], isError: true } }).isError, true);
+	assert.equal(tools.toMcpResult("memory_read", "plain").content[0].text, "plain");
+});
+
+test("callTool never throws: unknown tools, profile scoping, bad cwd and handler errors become isError results", async () => {
+	assert.match(text(await tools.callTool("nope", {})), /Unknown tool: nope/);
+	const scoped = await tools.callTool("web_search", { query: "x" }, { profile: "session" });
+	assert.equal(scoped.isError, true);
+	assert.match(text(scoped), /not in the session profile/);
+	const badCwd = await tools.callTool("pi_verify", { action: "list", cwd: path.join(scratch, "missing") });
+	assert.equal(badCwd.isError, true);
+	assert.match(text(badCwd), /cwd does not exist/);
+	const badAction = await tools.callTool("pi_kb", { action: "write" });
+	assert.equal(badAction.isError, true);
+	assert.match(text(badAction), /pi_kb action must be one of: search, read, sources/);
+});
+
+for (const profile of ["global", "session", "all"]) {
+	test(`stdio server (--profile=${profile}) answers MCP lifecycle methods under plain node`, posixOnly, async (t) => {
+		const server = startServer(t, { profile });
+		const init = await server.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test" } });
+		assert.equal(init.result.protocolVersion, "2025-06-18");
+		assert.deepEqual(init.result.capabilities, { tools: {} });
+		assert.equal(init.result.serverInfo.name, profile === "session" ? "pi-session" : "pi-shared");
+		server.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+		assert.deepEqual((await server.rpc("ping")).result, {});
+		const expected = profile === "session" ? SESSION_TOOLS : profile === "global" ? GLOBAL_TOOLS : [...SESSION_TOOLS, ...GLOBAL_TOOLS];
+		assert.deepEqual((await server.rpc("tools/list")).result.tools.map((tool: any) => tool.name), expected);
+		// agy probes `server/discover`; unknown methods must be JSON-RPC -32601, not a crash.
+		const discover = await server.rpc("server/discover");
+		assert.equal(discover.error.code, -32601);
+		server.write("{not json\n");
+		const outsider = await server.call(profile === "global" ? "memory_read" : "pi_nope", {});
+		assert.equal(outsider.isError, true);
+		assert.deepEqual((await server.rpc("ping")).result, {});
+		assert.equal(server.messages.filter((message) => message.id === undefined).length, 0, "notifications must not be answered");
+		assert.equal(server.messages.find((message) => message.id === null)?.error.code, -32700);
+		assert.equal(await server.close(), 0);
+		assert.equal(server.stderr(), "", "no warnings or errors on stderr");
+	});
+}
+
+test("server rejects unknown profiles and arguments with exit code 2", posixOnly, async (t) => {
+	for (const args of [["--profile=bogus"], ["--verbose"]]) {
+		const child = spawn(process.execPath, [serverPath, ...args], { stdio: ["ignore", "ignore", "pipe"], env: cleanEnv() });
+		let stderr = "";
+		child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+		const code = await new Promise((resolve) => child.on("exit", resolve));
+		assert.equal(code, 2, args.join(" "));
+		assert.match(stderr, /pi-shared MCP:/);
+	}
+});
+
+test("without the Pi SDK, memory tools still work and SDK-backed tools explain how to fix it", posixOnly, async (t) => {
+	const dir = tempDir(t, "pi-shared-mcp-nosdk-");
+	const server = startServer(t, { env: { PI_SHARED_MCP_SDK_DIR: path.join(dir, "missing-sdk"), PI_MEMORY_DIR: path.join(dir, "mem") } });
+	const memory = await server.call("memory_read");
+	assert.equal(memory.isError, undefined, text(memory));
+	for (const [name, args] of [["web_search", { query: "x" }], ["pi_peers", { action: "sessions" }], ["pi_panel", { action: "models" }]] as const) {
+		const result = await server.call(name, args);
+		assert.equal(result.isError, true, name);
+		assert.match(text(result), /Pi runtime SDK \(@earendil-works\/pi-coding-agent\) was not found.*PI_SHARED_MCP_SDK_DIR/);
+	}
+	assert.equal(await server.close(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Session profile
+// ---------------------------------------------------------------------------
+
+test("memory_read / memory_write edit machine-local project memory over stdio", posixOnly, async (t) => {
+	const dir = tempDir(t, "pi-shared-mcp-memory-");
+	const projectDir = path.join(dir, "project");
+	fs.mkdirSync(projectDir);
+	const server = startServer(t, { profile: "session", cwd: projectDir, env: { PI_MEMORY_DIR: path.join(dir, "mem"), PI_ANTIGRAVITY_CWD: projectDir } });
+
+	assert.match(text(await server.call("memory_read")), /\(empty\)/);
+	const set = await server.call("memory_write", { action: "set_section", section: "Ports", content: "- Web on 4321." });
+	assert.equal(set.isError, undefined);
+	assert.match(text(set), /Added section "Ports"/);
+	assert.equal((await server.call("memory_write", { action: "replace", old_text: "4321", new_text: "4322" })).isError, undefined);
+	assert.match(text(await server.call("memory_read", { path: projectDir })), /Web on 4322/);
+	const secret = await server.call("memory_write", { action: "set_section", section: "Auth", content: "api_key = supersecret123" });
+	assert.equal(secret.isError, true);
+	assert.match(text(secret), /looks like a secret/);
+	assert.doesNotMatch(text(await server.call("memory_read")), /supersecret123/);
+});
+
+test("PI_SHARED_MCP_CWD takes precedence over PI_ANTIGRAVITY_CWD for the session project", () => {
+	assert.equal(tools.baseCwd({ PI_SHARED_MCP_CWD: "/a", PI_ANTIGRAVITY_CWD: "/b" }), "/a");
+	assert.equal(tools.baseCwd({ PI_ANTIGRAVITY_CWD: "/b" }), "/b");
+});
+
+test("ask_pi_model validation, recursion guard and Claude-bridge routing", (t) => {
+	const dir = tempDir(t, "pi-shared-mcp-ask-");
+	for (const blocked of ["antigravity", "ANTIGRAVITY", "antigravity/gemini-4-neon", "Antigravity/claude-opus-5-5", "antigravity:high"]) {
+		assert.throws(() => session.validateAskPiModelArgs({ model: blocked, prompt: "hi" }), /Refusing to invoke Antigravity model/, blocked);
+	}
+	assert.throws(() => session.validateAskPiModelArgs({ model: "--model", prompt: "hi" }), /Invalid model identifier/);
+	assert.throws(() => session.validateAskPiModelArgs({ model: "openai", prompt: "  " }), /non-empty `prompt`/);
+	assert.throws(() => session.validateAskPiModelArgs({ model: "openai", prompt: "x", thinking: "ultra" }), /Invalid thinking level/);
+
+	const bridgeDir = path.join(dir, "bridge-agent");
+	const plainDir = path.join(dir, "plain-agent");
+	fs.mkdirSync(bridgeDir);
+	fs.mkdirSync(plainDir);
+	fs.writeFileSync(path.join(bridgeDir, "settings.json"), JSON.stringify({ packages: [{ source: "npm:pi-claude-bridge@0.11.0" }] }));
+	const routed = session.resolvePiInvocation({ model: "anthropic/claude-opus-5-5", prompt: "p" }, { PI_CODING_AGENT_DIR: bridgeDir, PI_LAUNCHER_CONFIG: path.join(dir, "none.json") });
+	assert.equal(routed.resolvedModel, "claude-bridge/claude-opus-5-5");
+	assert.equal(routed.env.PI_ANTIGRAVITY_NO_NEST, "1");
+	assert.deepEqual(routed.argv, ["-p", "--no-session", "--no-tools", "--no-context-files", "--model", "claude-bridge/claude-opus-5-5", "p"]);
+
+	// Without a launcher config an alias still fails closed through --model.
+	const noLauncher = session.resolvePiInvocation({ model: "qwen", prompt: "p", thinking: "low" }, { PI_CODING_AGENT_DIR: plainDir, PI_LAUNCHER_CONFIG: path.join(dir, "none.json"), HOME: dir });
+	assert.deepEqual(noLauncher.argv, ["-p", "--no-session", "--no-tools", "--no-context-files", "--model", "qwen", "--thinking", "low", "p"]);
+});
+
+test("ask_pi_model runs headless Pi with PI_ANTIGRAVITY_NO_NEST=1 over stdio", posixOnly, async (t) => {
+	const dir = tempDir(t, "pi-shared-mcp-askpi-");
+	const projectDir = path.join(dir, "project");
+	const piAgent = path.join(dir, "agent");
+	fs.mkdirSync(projectDir);
+	fs.mkdirSync(piAgent);
+	fs.writeFileSync(path.join(piAgent, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
+	const launcherConfig = path.join(dir, "launcher.json");
+	fs.writeFileSync(launcherConfig, JSON.stringify({ version: 1, routes: { openai: { provider: "openai" }, antigravity: {} } }));
+	const record = path.join(dir, "calls.jsonl");
+	const fakePi = writeExecutable(dir, "fake-pi.mjs", `
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({ argv: process.argv.slice(2), noNest: process.env.PI_ANTIGRAVITY_NO_NEST, cwd: process.cwd() }) + "\\n");
+if (process.argv.includes("fail")) { process.stderr.write("boom"); process.exit(3); }
+process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
+`);
+	const server = startServer(t, {
+		profile: "session",
+		cwd: projectDir,
+		env: { PI_SHARED_MCP_CWD: projectDir, PI_SHARED_MCP_PI_BIN: fakePi, PI_CODING_AGENT_DIR: piAgent, PI_LAUNCHER_CONFIG: launcherConfig },
+	});
+
+	const blocked = await server.call("ask_pi_model", { model: "antigravity/gemini-4-neon", prompt: "hi" });
+	assert.equal(blocked.isError, true);
+	assert.match(text(blocked), /Refusing to invoke Antigravity model/);
+
+	const explicit = await server.call("ask_pi_model", { model: "openai/gpt-5.4", thinking: "high", prompt: "say hello" });
+	assert.equal(text(explicit), "answer:-p|--no-session|--no-tools|--no-context-files|--model|openai/gpt-5.4|--thinking|high|say hello");
+	const alias = await server.call("ask_pi_model", { model: "openai", prompt: "check alias" });
+	assert.equal(text(alias), "answer:openai|-p|--no-session|--no-tools|--no-context-files|check alias");
+	const claude = await server.call("ask_pi_model", { model: "claude", prompt: "check claude" });
+	assert.equal(text(claude), "answer:claude|-p|--no-session|--no-tools|--no-context-files|check claude");
+	const bridged = await server.call("ask_pi_model", { model: "anthropic/claude-opus-5-5", prompt: "check bridge" });
+	assert.equal(text(bridged), "answer:-p|--no-session|--no-tools|--no-context-files|--model|claude-bridge/claude-opus-5-5|check bridge");
+
+	const unknown = await server.call("ask_pi_model", { model: "opus55", prompt: "should not fall back" });
+	assert.equal(unknown.isError, true);
+	assert.match(text(unknown), /Unknown Pi alias "opus55"/);
+	assert.doesNotMatch(text(unknown), /antigravity,/, "the antigravity route is never suggested");
+
+	const failed = await server.call("ask_pi_model", { model: "openai", prompt: "fail" });
+	assert.equal(failed.isError, true);
+	assert.match(text(failed), /Pi \(openai\) failed \(exit code 3\): boom/);
+
+	const calls = readJsonLines(record);
+	assert.equal(calls.length, 5);
+	assert.ok(calls.every((call) => call.noNest === "1" && call.cwd === projectDir));
+});
+
+test("pi_peers lists peers, sends bounded notifications and fails closed for replies, responses and acks", needsSdk, async (t) => {
+	const state: any = await import("../extensions/_shared/coordinator-state.ts");
+	const repo = state.discoverRepository(project);
+	const peerRuntime = crypto.randomUUID();
+	const now = Date.now();
+	await state.writePresence({
+		version: 1, roomId: repo.roomId, runtimeId: peerRuntime, pid: process.pid, sessionId: "peer-session-1", sessionName: "Peer One",
+		cwd: project, worktreeRoot: repo.worktreeRoot, activity: "idle", status: "Reviewing", startedAt: now, heartbeatAt: now,
+		leaseExpiresAt: now + 60_000, capabilities: ["messages"], protocolVersion: 2, requestResponseVersion: 1, autoWakeVersion: 1,
+	});
+	t.after(() => state.removeRuntimeState(repo.roomId, peerRuntime).catch(() => undefined));
+
+	for (const scope of ["machine", "project"]) {
+		const listed = await tools.callTool("pi_peers", { action: "sessions", scope });
+		assert.equal(listed.isError, undefined, text(listed));
+		assert.match(text(listed), /Peer One/);
+		assert.match(text(listed), /Untrusted peer-session metadata/);
+	}
+
+	const sent = await tools.callTool("pi_peers", { action: "send", target: "Peer One", message: "Heads up: touching README", requestAcknowledgment: true });
+	assert.equal(sent.isError, undefined, text(sent));
+	assert.match(text(sent), /PEER MESSAGE QUEUED/);
+	const messageId = /Message ID: (\S+)/.exec(text(sent))?.[1];
+	assert.ok(messageId);
+	const inbox = state.readInbox(repo.roomId, peerRuntime);
+	assert.equal(inbox.length, 1);
+	assert.equal(inbox[0].envelope.message, "Heads up: touching README");
+	assert.equal(inbox[0].envelope.sender.sessionId, session.PEER_IDENTITY.sessionId);
+	assert.equal(inbox[0].envelope.requestAcknowledgment, true);
+	assert.equal(inbox[0].envelope.requestResponse, undefined);
+	assert.equal(inbox[0].envelope.untrusted, true);
+
+	const status = await tools.callTool("pi_peers", { action: "status", messageId });
+	assert.equal(status.isError, undefined, text(status));
+	assert.match(text(status), new RegExp(messageId!));
+	assert.match(text(status), /queued/i);
+
+	const response = await tools.callTool("pi_peers", { action: "send", target: "Peer One", message: "answer me", requestResponse: true });
+	assert.equal(response.isError, true);
+	assert.match(text(response), /cannot request automatic responses/);
+	const reply = await tools.callTool("pi_peers", { action: "send", target: "Peer One", message: "re", inReplyTo: crypto.randomUUID() });
+	assert.equal(reply.isError, true);
+	assert.match(text(reply), /inReplyTo must reference a peer message received by this exact Pi session/);
+	const ack = await tools.callTool("pi_peers", { action: "ack", messageId });
+	assert.equal(ack.isError, true);
+	assert.match(text(ack), /only the Pi session that received a message can acknowledge it/);
+	const missing = await tools.callTool("pi_peers", { action: "send", target: "Nobody", message: "x" });
+	assert.equal(missing.isError, true);
+	assert.equal(state.readInbox(repo.roomId, peerRuntime).length, 1, "rejected sends never enqueue");
+
+	// The same 5-per-minute send rate limit as the session-coordinator extension.
+	for (let i = 0; i < 4; i++) {
+		assert.equal((await tools.callTool("pi_peers", { action: "send", target: peerRuntime, message: `n${i}` })).isError, undefined);
+	}
+	const limited = await tools.callTool("pi_peers", { action: "send", target: peerRuntime, message: "one too many" });
+	assert.equal(limited.isError, true);
+	assert.match(text(limited), /rate limit/);
+});
+
+// ---------------------------------------------------------------------------
+// Global profile
+// ---------------------------------------------------------------------------
+
+test("pi_jobs is read-only over MCP and never reaches the server for mutating actions", { ...posixOnly, ...needsSdk }, async (t) => {
+	const requests: Array<{ method: string; url: string; auth?: string }> = [];
+	const run = { id: 7, jobId: 3, trigger: "manual", status: "succeeded", agent: "pi", mode: "change", branch: "pi-jobs/7", commits: 1, checkStatus: "passed", pushedTo: null, error: null, createdAt: "2026-12-01T00:00:00Z", startedAt: null, finishedAt: null };
+	const job = { id: 3, name: "Nightly check", repoPath: "/repo", baseRef: "main", prompt: "Check things", agent: null, effectiveAgent: "pi", schedule: "0 6 * * *", nextRunAt: null, webhookToken: null, webhookPath: "/hooks/3", timeoutMinutes: 30, checkCommand: "npm test", pushBranch: false, enabled: true, lastRun: run };
+	const url = await listen(t, (req, res) => {
+		requests.push({ method: req.method!, url: req.url!, auth: req.headers.authorization });
+		const reply = (status: number, value: unknown) => {
+			res.writeHead(status, { "content-type": "application/json" });
+			res.end(JSON.stringify(value));
+		};
+		if (req.method !== "GET") return reply(500, { error: "mutation reached the server" });
+		if (req.url === "/api/health") return reply(200, { apiVersion: 1 });
+		if (req.url === "/api/jobs") return reply(200, [job]);
+		if (req.url === "/api/jobs/3") return reply(200, job);
+		if (req.url === "/api/pi-models") return reply(200, { models: [{ alias: "claude" }] });
+		if (req.url?.startsWith("/api/runs?")) return reply(200, [run]);
+		if (req.url === "/api/runs/7") return reply(200, run);
+		if (req.url?.startsWith("/api/runs/7/log")) return reply(200, { text: "log tail line" });
+		return reply(404, { error: "not found" });
+	});
+	const home = tempDir(t, "pi-shared-mcp-jobs-home-");
+	const server = startServer(t, { profile: "global", env: { HOME: home, PI_JOBS_URL: url, PI_JOBS_TOKEN: "test-token-value" } });
+
+	for (const action of ["create", "update", "run", "approve", "ship"]) {
+		const refused = await server.call("pi_jobs", { action, jobId: 3, runId: 7 });
+		assert.equal(refused.isError, true, action);
+		assert.match(text(refused), new RegExp(`pi_jobs ${action} is not available over MCP: .*interactive confirmation`));
+	}
+	assert.equal(requests.length, 0, "mutating actions never contact pi-jobs");
+
+	const list = await server.call("pi_jobs", { action: "list" });
+	assert.equal(list.isError, undefined, text(list));
+	assert.match(text(list), /#3 Nightly check/);
+	assert.match(text(list), /untrusted job settings/);
+	assert.match(text(list), /pi:<alias>"\): claude/);
+	const detail = await server.call("pi_jobs", { action: "list", jobId: 3 });
+	assert.match(text(detail), /Instructions:\nCheck things/);
+	const runs = await server.call("pi_jobs", { action: "runs", limit: 5, jobId: 3 });
+	assert.match(text(runs), /Run #7 of job #3/);
+	const one = await server.call("pi_jobs", { action: "runs", runId: 7, logChars: 100 });
+	assert.match(text(one), /log tail line/);
+	const invalid = await server.call("pi_jobs", { action: "runs", limit: 500 });
+	assert.equal(invalid.isError, true, "Pi's schema validation still applies");
+
+	assert.ok(requests.every((request) => request.method === "GET"));
+	assert.ok(requests.every((request) => request.auth === "Bearer test-token-value"));
+	assert.ok(requests.some((request) => request.url === "/api/runs?limit=5&jobId=3"));
+	assert.ok(requests.some((request) => request.url === "/api/runs/7/log?tail=100"));
+	assert.doesNotMatch(JSON.stringify(server.messages), /test-token-value/, "the token never appears in tool output");
+});
+
+test("unconfigured optional services return actionable errors instead of crashing", { ...posixOnly, ...needsSdk }, async (t) => {
+	const home = tempDir(t, "pi-shared-mcp-unconfigured-");
+	fs.mkdirSync(path.join(home, ".pi", "research"), { recursive: true });
+	fs.writeFileSync(path.join(home, ".pi", "research", "config.json"), JSON.stringify({ webSearchEnabled: false }));
+	const server = startServer(t, {
+		profile: "global",
+		env: { HOME: home, BROWSER_WORKER_MCP_URL: "http://127.0.0.1:9/mcp", BROWSER_WORKER_MCP_TOKEN_FILE: path.join(home, "missing-token") },
+	});
+
+	const jobs = await server.call("pi_jobs", { action: "list" });
+	assert.equal(jobs.isError, true);
+	assert.match(text(jobs), /pi-jobs is not configured.*pi-jobs client-config/);
+	for (const [name, args] of [["web_search", { query: "x" }], ["web_fetch", { url: "https://example.com" }], ["deep_research", { question: "x" }]] as const) {
+		const result = await server.call(name, args);
+		assert.equal(result.isError, true, name);
+		assert.match(text(result), new RegExp(`${name} is disabled \\(webSearchEnabled is false`));
+	}
+	const browser = await server.call("browser_fetch", { url: "https://example.com" });
+	assert.equal(browser.isError, true);
+	assert.match(text(browser), /browser-worker token file is missing or unreadable/);
+	assert.match(text(browser), /pi-browser-check/);
+	assert.deepEqual((await server.rpc("ping")).result, {}, "server keeps serving after failures");
+});
+
+test("web_search and web_fetch reuse the websearch extension against the local-search broker", { ...posixOnly, ...needsSdk }, async (t) => {
+	const calls: any[] = [];
+	const url = await listen(t, async (req, res) => {
+		const payload = JSON.parse(await body(req));
+		calls.push(payload.params);
+		const { name, arguments: args } = payload.params;
+		const textValue = name === "web_search"
+			? JSON.stringify({ query: args.query, results: [{ rank: 1, title: "Node module hooks", url: "https://nodejs.org/api/module.html", domain: "nodejs.org", snippet: "registerHooks", engine: null }] })
+			: `Fetched ${args.url} (${args.max_chars} chars max)`;
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: { content: [{ type: "text", text: textValue }] } }));
+	});
+	const home = tempDir(t, "pi-shared-mcp-search-home-");
+	const server = startServer(t, { profile: "global", env: { HOME: home, PI_WEBSEARCH_MCP_URL: `${url}/mcp` } });
+
+	const search = await server.call("web_search", { query: "node hooks", objective: "find the registerHooks docs", num_results: 3 });
+	assert.equal(search.isError, undefined, text(search));
+	assert.equal(text(search), "1. Node module hooks\nhttps://nodejs.org/api/module.html\nregisterHooks");
+	assert.deepEqual(calls[0], { name: "web_search", arguments: { query: "node hooks", num_results: 3, objective: "find the registerHooks docs" } });
+	const fetched = await server.call("web_fetch", { url: "https://example.com", max_chars: 5000 });
+	assert.equal(text(fetched), "Fetched https://example.com (5000 chars max)");
+});
+
+test("pi_verify: list/result are read-only; run fails closed without project trust and the exact approved digest", { ...posixOnly, ...needsSdk }, async (t) => {
+	const dir = tempDir(t, "pi-shared-mcp-verify-");
+	const home = path.join(dir, "home");
+	const verifyProject = path.join(dir, "project");
+	const verifyAgent = path.join(dir, "agent");
+	fs.mkdirSync(path.join(verifyProject, ".pi"), { recursive: true });
+	fs.mkdirSync(path.join(verifyProject, "src"), { recursive: true });
+	fs.mkdirSync(verifyAgent, { recursive: true });
+	fs.mkdirSync(home, { recursive: true });
+	fs.writeFileSync(path.join(verifyProject, "src", "a.txt"), "a");
+	const marker = path.join(dir, "ran.txt");
+	fs.writeFileSync(path.join(verifyProject, ".pi", "verification.json"), JSON.stringify({
+		version: 1,
+		checks: [{
+			id: "smoke",
+			command: process.execPath,
+			args: ["-e", `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "ran\\n")`],
+			cwd: ".",
+			timeoutSeconds: 30,
+			inputs: { paths: ["src"], exclude: [], untracked: "include" },
+			report: { format: "exit" },
+		}],
+	}));
+	const baseEnv = { HOME: home, PI_CODING_AGENT_DIR: verifyAgent, PI_COMMAND_STATE_DIR: path.join(dir, "jobs") };
+
+	const untrusted = startServer(t, { profile: "global", env: baseEnv });
+	const list = await untrusted.call("pi_verify", { action: "list", cwd: verifyProject });
+	assert.equal(list.isError, undefined, text(list));
+	const digest = /config SHA256 ([a-f0-9]{64})/.exec(text(list))?.[1];
+	assert.ok(digest, text(list));
+	const noProjectTrust = await untrusted.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject });
+	assert.equal(noProjectTrust.isError, true);
+	assert.match(text(noProjectTrust), /Trust this Pi project before running verification commands/);
+	const argTrust = await untrusted.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject, sha256: digest } as any);
+	assert.equal(argTrust.isError, true, "tool arguments can never grant trust");
+	await untrusted.close();
+
+	fs.writeFileSync(path.join(verifyAgent, "trust.json"), JSON.stringify({ [verifyProject]: true }));
+	for (const approved of [undefined, "0".repeat(64)]) {
+		const server = startServer(t, { profile: "global", env: { ...baseEnv, PI_SHARED_MCP_VERIFICATION_TRUST: approved } });
+		const refused = await server.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject });
+		assert.equal(refused.isError, true);
+		assert.match(text(refused), /not trusted at this exact digest/);
+		await server.close();
+	}
+	assert.equal(fs.existsSync(marker), false, "no unapproved command ever ran");
+
+	const approved = startServer(t, { profile: "global", env: { ...baseEnv, PI_SHARED_MCP_VERIFICATION_TRUST: digest } });
+	const ran = await approved.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject });
+	assert.equal(ran.isError, undefined, text(ran));
+	assert.match(text(ran), /^smoke: passed \(/);
+	assert.equal(fs.readFileSync(marker, "utf8"), "ran\n");
+	const id = /\(([^)]+)\)/.exec(text(ran))?.[1];
+	const result = await approved.call("pi_verify", { action: "result", id, cwd: verifyProject });
+	assert.equal(result.isError, undefined, text(result));
+	assert.match(text(result), /^smoke: passed/);
+	assert.equal(fs.readFileSync(marker, "utf8"), "ran\n", "result never re-runs the check");
+});
+
+test("pi_kb searches, reads and lists the software KB through the extension", needsSdk, async () => {
+	const sources = await tools.callTool("pi_kb", { action: "sources" });
+	assert.equal(sources.isError, undefined, text(sources));
+	assert.match(text(sources), /refactoring/i);
+	const search = await tools.callTool("pi_kb", { action: "search", query: "refactoring", limit: 3 });
+	assert.equal(search.isError, undefined, text(search));
+	assert.match(text(search), /source_id: refactoring/);
+	const missing = await tools.callTool("pi_kb", { action: "read", source_id: "no-such-book", page: 1 });
+	assert.equal(missing.isError, true);
+	assert.match(text(missing), /No current indexed copy for this source/);
+	const invalid = await tools.callTool("pi_kb", { action: "search" });
+	assert.equal(invalid.isError, true, "Pi's schema validation rejects a missing query");
+});
+
+test("pi_panel lists and selects models from profiles and agy without a Pi session", { ...posixOnly, ...needsSdk }, async (t) => {
+	const home = tempDir(t, "pi-shared-mcp-panel-");
+	const agy = writeExecutable(home, "agy", `
+if (process.argv[2] === "models") process.stdout.write("gemini-4-neon-high\\tGemini 4 Neon (High)\\nclaude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n");
+`);
+	const server = startServer(t, { profile: "global", env: { HOME: home, PI_ANTIGRAVITY_BIN: agy, PI_CODING_AGENT_DIR: path.join(home, "agent") } });
+
+	const models = await server.call("pi_panel", { action: "models" });
+	assert.equal(models.isError, undefined, text(models));
+	assert.match(text(models), /Available panel models: 2/);
+	assert.match(text(models), /antigravity\/gemini-4-neon-high \(gemini/);
+	assert.match(text(await server.call("pi_panel", { action: "models", search: "claude" })), /Available panel models: 1/);
+
+	const compare = await server.call("pi_panel", { action: "select", mode: "compare", count: 2 });
+	assert.match(text(compare), /Panel mode: compare/);
+	assert.match(text(compare), /antigravity\/claude-opus-5-5-high/);
+	assert.match(text(compare), /antigravity\/gemini-4-neon-high/);
+	const explicit = await server.call("pi_panel", { action: "select", models: ["claude-opus-5-5-high"] });
+	assert.match(text(explicit), /Selected model\(s\):\n- antigravity\/claude-opus-5-5-high/);
+	const vision = await server.call("pi_panel", { action: "select", requiresImages: true });
+	assert.match(text(vision), /No available models matched the panel selection criteria with vision capability/);
+});
+
+test("unattended-unsafe options and malformed arguments are refused", needsSdk, async () => {
+	const doctor = await tools.callTool("pi_dev_doctor", { probeImports: true });
+	assert.equal(doctor.isError, true);
+	assert.match(text(doctor), /probeImports runs profile extension code/);
+	const appParams = await tools.callTool("pi_app", { action: "test", params: ["create"] });
+	assert.equal(appParams.isError, true);
+	assert.match(text(appParams), /params must be an object/);
+	const appInvalid = await tools.callTool("pi_app", { action: "test", params: { action: "explode" } });
+	assert.equal(appInvalid.isError, true, "app_test schema validation still applies");
+	const pptx = await tools.callTool("pi_pptx", { action: "preview", path: "missing.pptx" });
+	assert.equal(pptx.isError, true);
+	assert.match(text(pptx), new RegExp(`File not found: ${path.join(project, "missing.pptx").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+	const codeIntel = await tools.callTool("pi_code_intel", { action: "definition", path: "a.ts", line: 1, column: 1 });
+	assert.equal(codeIntel.isError, true, "code intelligence fails closed for an untrusted, unconfigured project");
+});

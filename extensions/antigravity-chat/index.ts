@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
 	createAssistantMessageEventStream,
@@ -31,12 +32,14 @@ import {
 import {
 	AcpClient,
 	type AcpContentBlock,
+	type AcpMcpServer,
 	type AcpMcpServerStdio,
 	type AcpPermissionOutcome,
 	type AcpPermissionRequest,
 	type AcpSessionUpdate,
 	type AcpUsage,
 } from "./acp-client.ts";
+import { resolveProjectMcpServers, type ProjectMcpOptions } from "./project-mcp.ts";
 
 export const ANTIGRAVITY_ACP_API = "antigravity-acp" as Api;
 export const ANTIGRAVITY_SESSION_ENTRY = "antigravity-session";
@@ -60,11 +63,40 @@ const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i;
 
 // Lean session-only appendix: explains the pi-session MCP tools without ever
 // sending Pi's own system prompt, tool schemas, or chat history.
-const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
+export const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
 	"This session is hosted inside Pi with a `pi-session` MCP server.",
-	"- Use `memory_read` and `memory_write` to read and maintain the user's curated machine-local Pi project memory for this repository (durable, non-derivable facts only; never secrets).",
-	"- When the user asks to call or consult another Pi model (for example `pi openai`, `pi qwen`, or `provider/model` such as `claude-bridge/claude-opus-5-5` or `openai/gpt-5.4`), use `ask_pi_model`.",
+	"- `memory_read` / `memory_write`: the user's curated machine-local Pi project memory for this repository (durable, non-derivable facts only; never secrets).",
+	"- `ask_pi_model`: when the user asks to consult another Pi model (for example `pi openai`, `pi qwen`, or `provider/model` such as `claude-bridge/claude-opus-5-5`).",
+	"- `pi_peers` (when listed): other live Pi sessions on this machine.",
+	"- pi-shared tools and the user's shared preferences come from the `pi-shared` Antigravity customizations when installed.",
 ].join("\n");
+
+/** pi-shared's consolidated MCP server; `--profile=session` serves the pi-session tools. */
+const SHARED_MCP_SERVER_PATH = fileURLToPath(new URL("../../tools/pi-shared-mcp/server.mjs", import.meta.url));
+/** Standalone pi-session server, used when `tools/pi-shared-mcp` is absent. */
+const LEGACY_MCP_SERVER_PATH = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url));
+const PI_SESSION_PASSTHROUGH_ENV = ["PI_MEMORY_DIR", "PI_ANTIGRAVITY_PI_BIN", "PI_CODING_AGENT_DIR", "PI_SESSION_COORDINATOR_DIR"] as const;
+
+/**
+ * pi-session/pi-shared MCP tools auto-mode approves without prompting.
+ * `memory_write` only edits the curated memory file, and `ask_pi_model`
+ * runs a tool-less, session-less Pi call.
+ */
+export const AUTO_APPROVED_PI_MCP_TOOLS = [
+	"memory_read",
+	"memory_write",
+	"ask_pi_model",
+	"pi_peers",
+	"web_search",
+	"web_fetch",
+	"deep_research",
+	"browser_fetch",
+	"pi_kb",
+	"pi_jobs",
+	"pi_panel",
+	"pi_code_intel",
+	"pi_dev_doctor",
+] as const;
 
 export interface AntigravitySessionEntryData {
 	sessionId: string;
@@ -401,30 +433,72 @@ function findPersistedSession(ctx: ExtensionContext): AntigravitySessionEntryDat
 	return undefined;
 }
 
-function buildMcpServers(cwd: string): AcpMcpServerStdio[] {
-	const serverScript = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url));
-	const env: Array<{ name: string; value: string }> = [{ name: "PI_ANTIGRAVITY_CWD", value: cwd }];
-	if (process.env.PI_MEMORY_DIR) {
-		env.push({ name: "PI_MEMORY_DIR", value: process.env.PI_MEMORY_DIR });
+/** Pi's trust decision for the session cwd; undefined when the runtime cannot say. */
+function isCtxProjectTrusted(ctx: ExtensionContext | undefined): boolean | undefined {
+	try {
+		return typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : undefined;
+	} catch {
+		return undefined;
 	}
-	if (process.env.PI_ANTIGRAVITY_PI_BIN) {
-		env.push({ name: "PI_ANTIGRAVITY_PI_BIN", value: process.env.PI_ANTIGRAVITY_PI_BIN });
-	}
-	return [{
-		name: "pi-session",
-		command: process.execPath,
-		args: ["--no-warnings", serverScript],
-		env,
-	}];
 }
 
-const PI_SESSION_MCP_TOOL_RE = /^mcp_pi-session_(?:memory_read|memory_write|ask_pi_model)$/;
+export interface PiSessionMcpOptions {
+	cwd: string;
+	/** Host Pi session identity, passed as `PI_SESSION_ID` / `PI_SESSION_FILE`. */
+	sessionId?: string;
+	sessionFile?: string;
+	/** Host Pi session name; `pi_peers` uses it as the sender name. */
+	sessionName?: string;
+	env?: NodeJS.ProcessEnv;
+	/** Override for tests; defaults to `tools/pi-shared-mcp/server.mjs`. */
+	sharedServerPath?: string;
+}
 
-function isPiSessionMcpPermission(request: AcpPermissionRequest): boolean {
-	const name = request.toolCall?.name?.trim() ?? "";
-	if (PI_SESSION_MCP_TOOL_RE.test(name)) return true;
-	const title = request.toolCall?.title?.trim() ?? "";
-	return /^Run mcp_pi-session_(?:memory_read|memory_write|ask_pi_model)$/.test(title);
+/**
+ * The per-session `pi-session` MCP server: pi-shared's MCP server with
+ * `--profile=session` when present, else the standalone `mcp-server.mjs`.
+ */
+export function buildPiSessionMcpServer(options: PiSessionMcpOptions): AcpMcpServerStdio {
+	const sourceEnv = options.env ?? process.env;
+	const sharedServerPath = options.sharedServerPath ?? SHARED_MCP_SERVER_PATH;
+	const args = existsSync(sharedServerPath)
+		? ["--no-warnings", sharedServerPath, "--profile=session"]
+		: ["--no-warnings", LEGACY_MCP_SERVER_PATH];
+	const env = [
+		{ name: "PI_ANTIGRAVITY_CWD", value: options.cwd },
+		{ name: "PI_SHARED_MCP_CWD", value: options.cwd },
+	];
+	if (options.sessionId) env.push({ name: "PI_SESSION_ID", value: options.sessionId });
+	if (options.sessionFile) env.push({ name: "PI_SESSION_FILE", value: options.sessionFile });
+	if (options.sessionName) env.push({ name: "PI_SHARED_MCP_SESSION_NAME", value: options.sessionName });
+	for (const name of PI_SESSION_PASSTHROUGH_ENV) {
+		const value = sourceEnv[name];
+		if (value) env.push({ name, value });
+	}
+	return { name: "pi-session", command: process.execPath, args, env };
+}
+
+export interface AntigravityMcpServersResult {
+	servers: AcpMcpServer[];
+	/** Project servers that were enabled but could not be forwarded, with reasons. */
+	skipped: string[];
+}
+
+/** All ACP `mcpServers` for a session: `pi-session` first, then the project's `.pi/mcp.json` servers. */
+export function buildAntigravityMcpServers(
+	options: PiSessionMcpOptions & { project?: ProjectMcpOptions },
+): AntigravityMcpServersResult {
+	const project = resolveProjectMcpServers(options.cwd, { env: options.env, ...options.project });
+	return { servers: [buildPiSessionMcpServer(options), ...project.servers], skipped: project.skipped };
+}
+
+const PI_MCP_TOOL_PATTERN = `mcp_(?:pi-session|pi-shared(?:_pi-shared)?)_(?:${AUTO_APPROVED_PI_MCP_TOOLS.join("|")})`;
+const PI_MCP_TOOL_NAME_RE = new RegExp(`^${PI_MCP_TOOL_PATTERN}$`);
+const PI_MCP_TOOL_TITLE_RE = new RegExp(`^Run ${PI_MCP_TOOL_PATTERN}$`);
+
+function isPiMcpPermission(request: AcpPermissionRequest): boolean {
+	return PI_MCP_TOOL_NAME_RE.test(request.toolCall?.name?.trim() ?? "")
+		|| PI_MCP_TOOL_TITLE_RE.test(request.toolCall?.title?.trim() ?? "");
 }
 
 // A single `pi` invocation (a Pi subagent/worker) with no shell operators,
@@ -440,6 +514,11 @@ function isPiSubagentCommandPermission(request: AcpPermissionRequest): boolean {
 	const rawInput = request.toolCall?.rawInput;
 	const command = rawInput?.CommandLine ?? rawInput?.command;
 	return typeof command === "string" && PI_SUBAGENT_COMMAND_RE.test(command.trim());
+}
+
+/** Permissions `auto` mode approves without prompting: Pi's own MCP tools and plain `pi …` subagent commands. */
+export function shouldAutoApproveInAutoMode(request: AcpPermissionRequest): boolean {
+	return isPiMcpPermission(request) || isPiSubagentCommandPermission(request);
 }
 
 function pickAllowOnceOutcome(request: AcpPermissionRequest): AcpPermissionOutcome {
@@ -662,7 +741,17 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			return { client, sessionId: activeSessionId };
 		}
 
-		const mcpServers = buildMcpServers(cwd);
+		const sessionManager = currentCtx?.sessionManager;
+		const { servers: mcpServers, skipped } = buildAntigravityMcpServers({
+			cwd,
+			sessionId: sessionManager?.getSessionId?.(),
+			sessionFile: sessionManager?.getSessionFile?.(),
+			sessionName: sessionManager?.getSessionName?.(),
+			project: { projectTrusted: isCtxProjectTrusted(currentCtx) },
+		});
+		if (skipped.length > 0 && currentCtx?.hasUI) {
+			currentCtx.ui.notify(`Antigravity: project MCP servers not forwarded:\n- ${skipped.join("\n- ")}`, "warning");
+		}
 
 		if (pendingResume && antigravityCwd(pendingResume.cwd) === cwd) {
 			const candidate = pendingResume;
@@ -886,7 +975,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 						if (currentMode === "bypass") {
 							return pickAllowOnceOutcome(request);
 						}
-						if (currentMode === "auto" && (isPiSessionMcpPermission(request) || isPiSubagentCommandPermission(request))) {
+						if (currentMode === "auto" && shouldAutoApproveInAutoMode(request)) {
 							return pickAllowOnceOutcome(request);
 						}
 						if (!currentCtx?.hasUI) {

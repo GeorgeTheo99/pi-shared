@@ -2,6 +2,8 @@
 // Zero-dependency stdio JSON-RPC MCP server spawned per session by `agy acp`.
 // Exposes Pi project memory (`memory_read`, `memory_write`) and one-shot
 // consultation of other Pi models (`ask_pi_model`) with recursion prevention.
+// index.ts prefers `tools/pi-shared-mcp/server.mjs --profile=session` and uses
+// this standalone server only when that is absent.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -93,7 +95,7 @@ function toolText(text, isError = false) {
 }
 
 function baseCwd() {
-	return process.env.PI_ANTIGRAVITY_CWD?.trim() || process.cwd();
+	return process.env.PI_ANTIGRAVITY_CWD?.trim() || process.env.PI_SHARED_MCP_CWD?.trim() || process.cwd();
 }
 
 function askTimeoutMs() {

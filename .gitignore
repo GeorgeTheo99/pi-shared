@@ -40,6 +40,7 @@ bin/*
 !bin/pi-profile-check
 !bin/pi-browser-check
 !bin/pi-doctor
+!bin/pi-agy-sync
 
 # Per-project Pi config (e.g. .pi/enterprise-tools.json) is local-only;
 # pi-shared travels by git and should not carry per-machine activation state.

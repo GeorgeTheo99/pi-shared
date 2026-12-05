@@ -5,19 +5,34 @@ Uses Google's unmodified Antigravity CLI (`agy acp`) as an interactive chat prov
 ## Compliance and boundaries
 
 - Pi spawns `agy acp` unmodified over stdio JSON-RPC 2.0 and lets Antigravity own its own authentication, system prompt, tools, permissions, compaction, and agent loop.
-- Pi never sends Pi's system prompt, tool definitions, or conversation history to `agy`, and never executes tool calls on `agy`'s behalf. Each turn forwards only the latest user message (text and images).
+- Pi never sends Pi's system prompt, tool definitions, or conversation history to `agy`, and never executes tool calls on `agy`'s behalf. Each turn forwards only the latest user message (text and images); `session/new` adds only a short note naming the `pi-session` tools.
 - When an `antigravity/*` model is active, Pi hides its own active tools (`pi.setActiveTools([])`) and cancels Pi-side compaction (`session_before_compact`), restoring Pi tools when you switch to another provider.
 
 ## Features
 
 - **Provider models**: Discovers models from `agy models` (collapsed to base slugs, preferring `gemini-4-neon` first, with a fallback entry if `agy models` is slow or unavailable at startup).
-- **Approval modes**: Defaults to `bypass`, which spawns `agy acp --dangerously-skip-permissions` and auto-approves any residual permission requests without prompting. Switch with `/agy-mode [bypass|auto|default|accept-edits|plan]` (toggling `bypass` restarts `agy acp` with or without `--dangerously-skip-permissions` and resumes the session). In `auto`, Pi still auto-approves the pi-session MCP tools and plain `pi …` subagent commands (no shell operators, redirection or substitution) without prompting.
+- **Approval modes**: Defaults to `bypass`, which spawns `agy acp --dangerously-skip-permissions` and auto-approves any residual permission requests without prompting. Switch with `/agy-mode [bypass|auto|default|accept-edits|plan]` (toggling `bypass` restarts `agy acp` with or without `--dangerously-skip-permissions` and resumes the session). In `auto`, Pi still auto-approves its own `pi-session`/`pi-shared` MCP tools (`memory_read`, `memory_write`, `ask_pi_model`, `pi_peers`, `web_search`, `web_fetch`, `deep_research`, `browser_fetch`, `pi_kb`, `pi_jobs`, `pi_panel`, `pi_code_intel`, `pi_dev_doctor`) and plain `pi …` subagent commands (no shell operators, redirection or substitution) without prompting.
 - **Context usage**: Pi's context % comes from `agy`'s `usage_update.used` (current context size); `agy`'s token counts are summed over every model call in a turn, so they are kept for stats only.
 - **Live activity & history**: Shows `agy` step checklists and tool calls in an above-editor widget while streaming, then persists a compact `antigravity-activity` entry expandable with `Ctrl+O`.
 - **Session resume**: Persists the ACP session ID in a custom `antigravity-session` entry so `/resume` calls `session/resume` and re-applies model, `thought_level`, and mode.
-- **Session MCP server (`mcp-server.mjs`)**: Attached per session over stdio to give `agy` access to:
+
+## MCP integration layers
+
+| Layer | Scope | Source |
+|---|---|---|
+| `pi-shared` Antigravity plugin | Every `agy` session (also outside Pi) | `pi-agy-sync` writes `~/.gemini/config/plugins/pi-shared/` (shared tools, preferences and globally enabled MCP servers) |
+| `pi-session` MCP server | Each ACP session Pi starts | `tools/pi-shared-mcp/server.mjs --profile=session`, falling back to `mcp-server.mjs` when that is absent |
+| Project servers | ACP sessions in that repository | The nearest `.pi/mcp.json` (`project-mcp.ts`) |
+
+- **`pi-session`** is attached over stdio to every `session/new` and `session/resume` with `PI_ANTIGRAVITY_CWD`/`PI_SHARED_MCP_CWD` set to the session cwd and `PI_SESSION_ID`/`PI_SESSION_FILE` naming the host Pi session. It provides:
   - `memory_read` / `memory_write` — shared machine-local Pi project memory (`extensions/_shared/project-memory.ts`).
   - `ask_pi_model` — one-shot consultation of another Pi model or launcher alias (`pi -p --no-session --no-tools --no-context-files`), with `PI_ANTIGRAVITY_NO_NEST=1` and explicit rejection of `antigravity*` models to prevent recursion.
+  - `pi_peers` — other live Pi sessions (shared server only).
+- **Project servers** follow Pi's `mcp.json` rules ([toolchain](../../docs/toolchain.md#provider-mcp-servers)). Pi searches from the session cwd up to the repository root (never above `$HOME`, and only the cwd outside a repository) and forwards each server the project enables, as stdio or streamable HTTP (`{ type: "http", name, url, headers }`):
+  - `{ "enabled": true }` enables a server defined in `~/.pi/agent/mcp.json`; its command or URL comes from the user's file, so no project trust is needed.
+  - Entries with their own `command`/`url`/`type` are forwarded only when Pi trusts the project (`/trust`, or `~/.pi/agent/trust.json`); otherwise they are skipped with a warning.
+  - `$VAR`/`${VAR}` in `env` and `headers` are resolved from Pi's environment (note: resolved values are sent in the `session/new` / `session/resume` ACP payload to the `agy` process); `!command` values and custom stdio `cwd` are not forwarded.
+  - Names the `pi-shared` plugin already provides are skipped, and `pi-session`/`pi-shared` are reserved.
 
 ## Usage
 

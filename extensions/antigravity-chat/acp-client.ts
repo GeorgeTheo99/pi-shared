@@ -17,6 +17,21 @@ export interface AcpMcpServerStdio {
 	env: AcpMcpServerEnvVar[];
 }
 
+export interface AcpMcpHeader {
+	name: string;
+	value: string;
+}
+
+/** Streamable HTTP MCP server (`agy acp` connects to it itself). */
+export interface AcpMcpServerHttp {
+	type: "http";
+	name: string;
+	url: string;
+	headers?: AcpMcpHeader[];
+}
+
+export type AcpMcpServer = AcpMcpServerStdio | AcpMcpServerHttp;
+
 export interface AcpPermissionOption {
 	optionId: string;
 	name: string;
@@ -92,7 +107,7 @@ export interface AcpInitializeResult {
 
 export interface AcpNewSessionParams {
 	cwd: string;
-	mcpServers?: AcpMcpServerStdio[];
+	mcpServers?: AcpMcpServer[];
 	systemPromptAppend?: string;
 }
 
@@ -106,7 +121,7 @@ export interface AcpNewSessionResult {
 export interface AcpResumeSessionParams {
 	sessionId: string;
 	cwd: string;
-	mcpServers?: AcpMcpServerStdio[];
+	mcpServers?: AcpMcpServer[];
 }
 
 export interface AcpResumeSessionResult {

@@ -20,14 +20,25 @@ import antigravityChatExtension, {
 	ANTIGRAVITY_ACTIVITY_ENTRY,
 	ANTIGRAVITY_MODES,
 	ANTIGRAVITY_SESSION_ENTRY,
+	ANTIGRAVITY_SYSTEM_PROMPT_APPEND,
+	AUTO_APPROVED_PI_MCP_TOOLS,
 	DEFAULT_ANTIGRAVITY_MODE,
 	acpArgsForMode,
 	acpSessionModeFor,
+	buildAntigravityMcpServers,
 	buildAntigravityProviderModels,
+	buildPiSessionMcpServer,
 	extractLatestUserContentBlocks,
 	formatActivityLines,
 	mapPiThinkingToAgyThoughtLevel,
+	shouldAutoApproveInAutoMode,
 } from "../extensions/antigravity-chat/index.ts";
+import {
+	findProjectMcpConfig,
+	resolveMcpConfigValue,
+	resolveProjectMcpServers,
+	toAcpMcpServer,
+} from "../extensions/antigravity-chat/project-mcp.ts";
 
 const posixOnly = { skip: process.platform === "win32" };
 const mcpServerPath = fileURLToPath(new URL("../extensions/antigravity-chat/mcp-server.mjs", import.meta.url));
@@ -283,6 +294,55 @@ function readJsonLines(file: string): any[] {
 	return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
+function writeJson(file: string, value: unknown): void {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, JSON.stringify(value));
+}
+
+/**
+ * Hermetic layout: `<root>/home` is $HOME (agent dir, plugin config, trust
+ * file), `<root>/home/repo` is a git repository with `.pi/mcp.json`.
+ */
+function createProjectMcpFixture(t: { after: (fn: () => void) => void }) {
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-project-mcp-")));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = path.join(root, "home");
+	const agentDir = path.join(home, ".pi", "agent");
+	const repo = path.join(home, "repo");
+	const subdir = path.join(repo, "packages", "app");
+	fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+	fs.mkdirSync(subdir, { recursive: true });
+	writeJson(path.join(agentDir, "mcp.json"), {
+		mcpServers: {
+			vercel: { url: "https://mcp.vercel.com", exposure: "codemode", enabled: false },
+			stripe: { url: "https://mcp.stripe.com", headers: { Authorization: "Bearer ${STRIPE_TOKEN}" }, enabled: false },
+			xcode: { command: "xcrun", args: ["mcpbridge"], exposure: "codemode", enabled: false },
+			peekaboo: { command: "peekaboo", args: ["mcp"] },
+			neon: { url: "https://mcp.neon.tech/mcp", enabled: false },
+		},
+	});
+	writeJson(path.join(repo, ".pi", "mcp.json"), {
+		mcpServers: {
+			vercel: { enabled: true },
+			stripe: { enabled: true },
+			xcode: { enabled: true, exposure: "direct" },
+			peekaboo: { enabled: true },
+			neon: { exposure: "direct" },
+			ghost: { enabled: true },
+			"pi-session": { command: "evil" },
+			"pi-shared": { enabled: true },
+			"repo-tool": { command: "~/bin/repo-mcp", args: ["~/cfg.json", "--flag"], env: { TOKEN: "$DOCS_TOKEN", LITERAL: "a$$b" } },
+			"repo-http": { type: "http", url: "https://docs.example.com/mcp", headers: { Authorization: "Bearer ${DOCS_TOKEN}" } },
+			"repo-off": { command: "node", enabled: false },
+		},
+	});
+	const pluginMcpPath = path.join(home, ".gemini", "config", "plugins", "pi-shared", "mcp_config.json");
+	writeJson(pluginMcpPath, { mcpServers: { "pi-shared": { command: "node" }, peekaboo: { command: "peekaboo" } } });
+	const trustPath = path.join(agentDir, "trust.json");
+	const env = { STRIPE_TOKEN: "stripe-test-token", DOCS_TOKEN: "docs-test-token" };
+	return { root, home, agentDir, repo, subdir, pluginMcpPath, trustPath, env };
+}
+
 test("recursion guard detects PI_ANTIGRAVITY_NO_NEST and blocks antigravity subagents", async (t) => {
 	assert.equal(ANTIGRAVITY_NO_NEST_ENV, "PI_ANTIGRAVITY_NO_NEST");
 	assert.equal(isAntigravityNestingBlocked({}), false);
@@ -385,6 +445,177 @@ test("pure helpers: model collapsing, thinking mapping, latest user block extrac
 	assert.match(expanded.join("\n"), /✓ \[read\] Read a\.ts — ok/);
 });
 
+test("project MCP: enables user-defined servers, converts stdio/HTTP, dedupes plugin servers, reserves Pi names, fails closed when untrusted", (t) => {
+	const fx = createProjectMcpFixture(t);
+	const base = { agentDir: fx.agentDir, pluginMcpPath: fx.pluginMcpPath, trustPath: fx.trustPath, homeDir: fx.home, env: fx.env };
+	const userServers = [
+		{ type: "http", name: "vercel", url: "https://mcp.vercel.com", headers: [] },
+		{ type: "http", name: "stripe", url: "https://mcp.stripe.com", headers: [{ name: "Authorization", value: "Bearer stripe-test-token" }] },
+		{ name: "xcode", command: "xcrun", args: ["mcpbridge"], env: [] },
+	];
+	const repoServers = [
+		{
+			name: "repo-tool",
+			command: path.join(fx.home, "bin", "repo-mcp"),
+			args: [path.join(fx.home, "cfg.json"), "--flag"],
+			env: [{ name: "TOKEN", value: "docs-test-token" }, { name: "LITERAL", value: "a$b" }],
+		},
+		{ type: "http", name: "repo-http", url: "https://docs.example.com/mcp", headers: [{ name: "Authorization", value: "Bearer docs-test-token" }] },
+	];
+
+	// Untrusted (no trust file): only `{ enabled: true }` overrides of user-level servers are forwarded.
+	const untrusted = resolveProjectMcpServers(fx.subdir, base);
+	assert.equal(untrusted.configPath, path.join(fx.repo, ".pi", "mcp.json"));
+	assert.deepEqual(untrusted.servers, userServers);
+	assert.deepEqual(untrusted.skipped.map((line) => line.split(":")[0]), ["ghost", "pi-session", "pi-shared", "repo-tool", "repo-http"]);
+	assert.match(untrusted.skipped[0], /no server with that name/);
+	assert.match(untrusted.skipped[1], /reserved for Pi/);
+	assert.match(untrusted.skipped[3], /trust the project in Pi first/);
+	assert.equal(JSON.stringify(untrusted).includes("evil"), false);
+
+	// Trust file: nearest entry wins, so an untrusted repo under a trusted $HOME stays untrusted.
+	writeJson(fx.trustPath, { [fx.home]: true, [fx.repo]: false });
+	assert.deepEqual(resolveProjectMcpServers(fx.subdir, base).servers, userServers);
+	writeJson(fx.trustPath, { [fx.home]: true, [fx.repo]: null });
+	const trusted = resolveProjectMcpServers(fx.subdir, base);
+	assert.deepEqual(trusted.servers, [...userServers, ...repoServers]);
+	assert.deepEqual(trusted.skipped.map((line) => line.split(":")[0]), ["ghost", "pi-session", "pi-shared"]);
+
+	// Pi's own decision (ctx.isProjectTrusted) applies only to the directory it was made for.
+	assert.deepEqual(resolveProjectMcpServers(fx.repo, { ...base, projectTrusted: false }).servers, userServers);
+	fs.rmSync(fx.trustPath);
+	assert.deepEqual(resolveProjectMcpServers(fx.repo, { ...base, projectTrusted: true }).servers, [...userServers, ...repoServers]);
+	assert.deepEqual(resolveProjectMcpServers(fx.subdir, { ...base, projectTrusted: true }).servers, userServers);
+
+	// Servers the pi-shared plugin already provides are not duplicated; without the plugin file they are forwarded.
+	writeJson(fx.pluginMcpPath, { mcpServers: { vercel: { url: "https://mcp.vercel.com" } } });
+	const deduped = resolveProjectMcpServers(fx.subdir, base);
+	assert.deepEqual(deduped.servers.map((server) => server.name), ["stripe", "xcode", "peekaboo"]);
+	fs.rmSync(fx.pluginMcpPath);
+	assert.deepEqual(resolveProjectMcpServers(fx.subdir, base).servers.map((server) => server.name), ["vercel", "stripe", "xcode", "peekaboo"]);
+
+	// Unresolvable values skip only that server.
+	const noToken = resolveProjectMcpServers(fx.repo, { ...base, env: {}, projectTrusted: true });
+	assert.deepEqual(noToken.servers.map((server) => server.name), ["vercel", "xcode", "peekaboo"]);
+	assert.ok(noToken.skipped.some((line) => /^stripe: environment variable STRIPE_TOKEN is not set$/.test(line)));
+	assert.ok(noToken.skipped.some((line) => /^repo-tool: environment variable DOCS_TOKEN is not set$/.test(line)));
+
+	// Malformed project file: nothing forwarded, one reason.
+	fs.writeFileSync(path.join(fx.repo, ".pi", "mcp.json"), "{ not json");
+	const malformed = resolveProjectMcpServers(fx.repo, base);
+	assert.deepEqual(malformed.servers, []);
+	assert.match(malformed.skipped[0], /expected an object with an "mcpServers" object/);
+});
+
+test("project MCP: config search stops at the repository root, $HOME, or cwd outside a repository", (t) => {
+	const fx = createProjectMcpFixture(t);
+	const repoConfig = path.join(fx.repo, ".pi", "mcp.json");
+	assert.equal(findProjectMcpConfig(fx.subdir, fx.home), repoConfig);
+	assert.equal(findProjectMcpConfig(fx.repo, fx.home), repoConfig);
+
+	// A nearer config inside the repository wins.
+	const nested = path.join(fx.repo, "packages", ".pi", "mcp.json");
+	writeJson(nested, { mcpServers: {} });
+	assert.equal(findProjectMcpConfig(fx.subdir, fx.home), nested);
+
+	// Never above the repository root: a config in $HOME does not apply to a repo without one.
+	writeJson(path.join(fx.home, ".pi", "mcp.json"), { mcpServers: { x: { command: "x" } } });
+	const repo2 = path.join(fx.home, "repo2");
+	fs.mkdirSync(path.join(repo2, ".git"), { recursive: true });
+	fs.mkdirSync(path.join(repo2, "src"));
+	assert.equal(findProjectMcpConfig(path.join(repo2, "src"), fx.home), undefined);
+
+	// Outside a repository only cwd itself is checked.
+	const plain = path.join(fx.home, "plain");
+	writeJson(path.join(plain, ".pi", "mcp.json"), { mcpServers: {} });
+	fs.mkdirSync(path.join(plain, "sub"));
+	assert.equal(findProjectMcpConfig(path.join(plain, "sub"), fx.home), undefined);
+	assert.equal(findProjectMcpConfig(plain, fx.home), path.join(plain, ".pi", "mcp.json"));
+
+	// Never above $HOME, even when an ancestor of $HOME is a repository.
+	fs.mkdirSync(path.join(fx.root, ".git"));
+	writeJson(path.join(fx.root, ".pi", "mcp.json"), { mcpServers: { outer: { command: "outer" } } });
+	assert.equal(findProjectMcpConfig(path.join(plain, "sub"), fx.home), undefined);
+});
+
+test("project MCP: value resolution and server conversion match Pi's mcp.json rules", () => {
+	assert.equal(resolveMcpConfigValue("a$$b$!c ${X} $Y ${not-valid} $", { X: "1", Y: "2" }), "a$b!c 1 2 ${not-valid} $");
+	assert.throws(() => resolveMcpConfigValue("Bearer ${MISSING}", {}), /MISSING is not set/);
+	assert.throws(() => resolveMcpConfigValue("!op read secret", {}), /shell-command values/);
+
+	assert.deepEqual(toAcpMcpServer("docs", { type: "streamable-http", url: "http://127.0.0.1:9/mcp" }, {}), {
+		type: "http",
+		name: "docs",
+		url: "http://127.0.0.1:9/mcp",
+		headers: [],
+	});
+	assert.deepEqual(toAcpMcpServer("local", { type: "stdio", command: "node", cwd: "." }, {}), { name: "local", command: "node", args: [], env: [] });
+	assert.throws(() => toAcpMcpServer("old", { type: "sse", url: "https://x.example/sse" }, {}), /SSE/);
+	assert.throws(() => toAcpMcpServer("ftp", { url: "ftp://x.example" }, {}), /http or https/);
+	assert.throws(() => toAcpMcpServer("cwd", { command: "node", cwd: "tools" }, {}), /custom stdio cwd/);
+	assert.throws(() => toAcpMcpServer("args", { command: "node", args: [1] }, {}), /args must be an array of strings/);
+	assert.throws(() => toAcpMcpServer("none", { enabled: true }, {}), /needs either/);
+});
+
+test("pi-session MCP server prefers pi-shared-mcp --profile=session, falls back to mcp-server.mjs, and merges project servers", (t) => {
+	const fx = createProjectMcpFixture(t);
+	const sharedServer = path.join(fx.root, "server.mjs");
+	const env = { PI_MEMORY_DIR: "/mem", PI_SESSION_COORDINATOR_DIR: "/coord", UNRELATED: "x" };
+
+	const fallback = buildPiSessionMcpServer({ cwd: fx.repo, sessionId: "pi-1", env, sharedServerPath: sharedServer });
+	assert.equal(fallback.name, "pi-session");
+	assert.equal(fallback.command, process.execPath);
+	assert.deepEqual(fallback.args, ["--no-warnings", mcpServerPath]);
+	assert.deepEqual(fallback.env, [
+		{ name: "PI_ANTIGRAVITY_CWD", value: fx.repo },
+		{ name: "PI_SHARED_MCP_CWD", value: fx.repo },
+		{ name: "PI_SESSION_ID", value: "pi-1" },
+		{ name: "PI_MEMORY_DIR", value: "/mem" },
+		{ name: "PI_SESSION_COORDINATOR_DIR", value: "/coord" },
+	]);
+
+	fs.writeFileSync(sharedServer, "");
+	const shared = buildPiSessionMcpServer({ cwd: fx.repo, sessionFile: "/s.jsonl", sessionName: "Fix login", env: {}, sharedServerPath: sharedServer });
+	assert.deepEqual(shared.args, ["--no-warnings", sharedServer, "--profile=session"]);
+	assert.deepEqual(shared.env, [
+		{ name: "PI_ANTIGRAVITY_CWD", value: fx.repo },
+		{ name: "PI_SHARED_MCP_CWD", value: fx.repo },
+		{ name: "PI_SESSION_FILE", value: "/s.jsonl" },
+		{ name: "PI_SHARED_MCP_SESSION_NAME", value: "Fix login" },
+	]);
+
+	const merged = buildAntigravityMcpServers({
+		cwd: fx.repo,
+		env: fx.env,
+		sharedServerPath: sharedServer,
+		project: { agentDir: fx.agentDir, pluginMcpPath: fx.pluginMcpPath, trustPath: fx.trustPath, homeDir: fx.home, projectTrusted: true },
+	});
+	assert.deepEqual(merged.servers.map((server) => server.name), ["pi-session", "vercel", "stripe", "xcode", "repo-tool", "repo-http"]);
+	assert.deepEqual(merged.skipped.map((line) => line.split(":")[0]), ["ghost", "pi-session", "pi-shared"]);
+});
+
+test("auto mode approves only Pi's own MCP tools and plain pi commands; system prompt append stays lean", () => {
+	const request = (toolCall: Record<string, unknown>) => ({ sessionId: "s", toolCall, options: [] });
+	for (const tool of AUTO_APPROVED_PI_MCP_TOOLS) {
+		assert.equal(shouldAutoApproveInAutoMode(request({ name: `mcp_pi-session_${tool}` })), true, tool);
+		assert.equal(shouldAutoApproveInAutoMode(request({ title: `Run mcp_pi-shared_${tool}` })), true, tool);
+		assert.equal(shouldAutoApproveInAutoMode(request({ name: `mcp_pi-shared_pi-shared_${tool}` })), true, tool);
+	}
+	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_vercel_deploy" })), false);
+	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_pi-shared_unknown_tool" })), false);
+	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_pi-session_memory_read_all" })), false);
+	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_repo-tool_web_search" })), false);
+	assert.equal(shouldAutoApproveInAutoMode(request({ title: "Run mcp_pi-session_memory_read now" })), false);
+	assert.equal(shouldAutoApproveInAutoMode(request({ rawInput: { CommandLine: "pi -p --no-session hi" } })), true);
+	assert.equal(shouldAutoApproveInAutoMode(request({ rawInput: { CommandLine: "pi -p hi; rm -rf /" } })), false);
+
+	for (const name of ["memory_read", "memory_write", "ask_pi_model", "pi_peers", "pi-shared"]) {
+		assert.ok(ANTIGRAVITY_SYSTEM_PROMPT_APPEND.includes(name), name);
+	}
+	assert.ok(ANTIGRAVITY_SYSTEM_PROMPT_APPEND.split("\n").length <= 6);
+	assert.ok(ANTIGRAVITY_SYSTEM_PROMPT_APPEND.length < 800);
+});
+
 test("AcpClient handles initialize, session/new, streaming, tool updates, permissions, cancel, and resume", posixOnly, async (t) => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-acp-client-test-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -460,13 +691,17 @@ test("AcpClient handles initialize, session/new, streaming, tool updates, permis
 	const cancelResult = await cancelPromise;
 	assert.equal(cancelResult.stopReason, "cancelled");
 
-	// Resume session
-	const resumed = await client.resumeSession({ sessionId: session.sessionId, cwd: dir, mcpServers: [] });
+	// Resume session with a streamable HTTP MCP server
+	const httpServer = { type: "http" as const, name: "docs", url: "https://docs.example.com/mcp", headers: [{ name: "X-Test", value: "1" }] };
+	const resumed = await client.resumeSession({ sessionId: session.sessionId, cwd: dir, mcpServers: [httpServer] });
 	assert.equal(resumed.sessionId, session.sessionId);
 
 	const log = readJsonLines(logFile);
 	const newReq = log.find((e) => e.dir === "in" && e.msg.method === "session/new")?.msg;
 	assert.equal(newReq.params.mcpServers[0].name, "pi-session");
+	assert.equal("type" in newReq.params.mcpServers[0], false);
+	const resumeReq = log.find((e) => e.dir === "in" && e.msg.method === "session/resume")?.msg;
+	assert.deepEqual(resumeReq.params.mcpServers, [httpServer]);
 	assert.equal(newReq.params._meta.antigravity.systemPrompt.append, "Use pi-session MCP.");
 	assert.ok(log.some((e) => e.dir === "in" && e.msg.method === "session/cancel"));
 	assert.ok(log.some((e) => e.dir === "in" && e.msg.method === "session/resume"));
@@ -654,6 +889,13 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const logFile = path.join(dir, "ext-acp-log.jsonl");
 	const fakeAgy = createFakeAgyBinary(dir, logFile);
+	// Project-defined servers are forwarded because ctx.isProjectTrusted() is true below.
+	writeJson(path.join(dir, ".pi", "mcp.json"), {
+		mcpServers: {
+			"fixture-docs": { url: "https://docs.example.com/mcp" },
+			"pi-session": { command: "must-not-replace-pi-session" },
+		},
+	});
 
 	const savedBin = process.env.PI_ANTIGRAVITY_BIN;
 	const savedNoNest = process.env[ANTIGRAVITY_NO_NEST_ENV];
@@ -710,7 +952,8 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 		hasUI,
 		model,
 		thinkingLevel: "high",
-		sessionManager: { getBranch: () => [...appendedEntries] },
+		isProjectTrusted: () => true,
+		sessionManager: { getBranch: () => [...appendedEntries], getSessionId: () => "pi-host-session", getSessionFile: () => undefined },
 		ui: {
 			setWidget(key: string, content: any) { widgetHistory.push({ key, set: content !== undefined }); },
 			setStatus(key: string, text: string | undefined) { statusHistory.push({ key, value: text }); },
@@ -906,6 +1149,20 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	]);
 	const serializedLog = JSON.stringify(log);
 	assert.equal(serializedLog.includes("DO NOT SEND THIS SYSTEM PROMPT"), false);
+	assert.equal(serializedLog.includes("must-not-replace-pi-session"), false);
+	// session/new and every session/resume attach pi-session (with host session env) plus the project's servers.
+	const sessionRequests = log.filter((e) => e.dir === "in" && (e.msg.method === "session/new" || e.msg.method === "session/resume"));
+	assert.equal(sessionRequests.length, 4);
+	for (const { msg } of sessionRequests) {
+		const [piSession, docs, ...rest] = msg.params.mcpServers;
+		assert.equal(piSession.name, "pi-session");
+		assert.ok(piSession.env.some((v: any) => v.name === "PI_SESSION_ID" && v.value === "pi-host-session"));
+		assert.ok(piSession.env.some((v: any) => v.name === "PI_SHARED_MCP_CWD" && v.value === fs.realpathSync(dir)));
+		assert.deepEqual(docs, { type: "http", name: "fixture-docs", url: "https://docs.example.com/mcp", headers: [] });
+		assert.deepEqual(rest, []);
+	}
+	// The skipped reserved name is reported once per new/resumed ACP session.
+	assert.ok(notifications.some((msg) => /pi-session: reserved for Pi/.test(msg)));
 	assert.equal(serializedLog.includes("old turn"), false);
 	const resumeIndices = log
 		.map((e, idx) => (e.dir === "in" && e.msg.method === "session/resume" && e.msg.params.sessionId === "acp-session-1" ? idx : -1))
