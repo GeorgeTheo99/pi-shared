@@ -306,9 +306,13 @@ Neither helper signs in or copies credentials.
 subscription through claude-bridge: it omits the direct `anthropic` route and every
 catalog model that is Anthropic-hosted or Claude-family (`claude-*` model ids, as
 subagent routing uses) from both the launcher routes and the generated `models.json`
-provider. A removed shortcut such as `pi anthropic` fails with a pointer to
-`pi --model claude-bridge/<model>` instead of starting Pi with the word as a prompt
-(`pi -- <word>` still sends it literally). The flag is stored in the launcher's generation args, so
+provider. Invoking a removed Claude model alias (such as `pi fable52`) auto-routes
+through `claude-bridge/<model>` when a profile loads `pi-claude-bridge` (`~/.pi/agent`
+or `~/.pi-claude/agent`, stripping `ANTHROPIC_*` API env vars so Claude Code uses the
+subscription), and never falls back to Pi's native `anthropic` provider. When
+`pi-claude-bridge` is not loaded — or for the removed `pi anthropic` preset — it fails
+with a pointer to `pi --model claude-bridge/<model>` instead of starting Pi with the
+word as a prompt (`pi -- <word>` still sends it literally). The flag is stored in the launcher's generation args, so
 `--launcher-refresh` and `pi-shared update` keep it. Enable it on an existing
 installation by re-rendering with the saved arguments (`--no-claude-bridge-only`
 turns it off):

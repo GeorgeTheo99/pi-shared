@@ -179,10 +179,51 @@ def routes_for(aliases, provider, profile, direct, claude_bridge_only=False):
     return dict(sorted(routes.items()))
 
 
+def loads_claude_bridge(profile):
+    """True when the profile's settings.json loads the pi-claude-bridge package."""
+    try:
+        settings = json.loads((Path(profile).expanduser() / "settings.json").read_text())
+    except (OSError, ValueError):
+        return False
+    packages = settings.get("packages") if isinstance(settings, dict) else None
+    if not isinstance(packages, list):
+        return False
+    for entry in packages:
+        if isinstance(entry, dict) and entry.get("extensions") == []:
+            continue
+        source = entry.get("source") if isinstance(entry, dict) else entry
+        if isinstance(source, str) and "pi-claude-bridge" in source:
+            return True
+    return False
+
+
+def claude_shortcut_route(model, env=None):
+    """Auto-route a removed Claude model shortcut through claude-bridge when loaded.
+
+    Never falls back to Pi's native anthropic provider under --claude-bridge-only.
+    """
+    if not model:
+        return None
+    source = os.environ if env is None else env
+    home = Path(source["HOME"]).expanduser() if source.get("HOME") else Path.home()
+    explicit = (source.get("PI_CODING_AGENT_DIR") or "").strip()
+    if explicit:
+        if loads_claude_bridge(explicit):
+            return {"provider": "claude-bridge", "model": model, "profile": None, "gateway": False}
+        return None
+    default_profile = home / ".pi/agent"
+    if loads_claude_bridge(default_profile):
+        return {"provider": "claude-bridge", "model": model, "profile": None, "gateway": False}
+    bridge_profile = home / ".pi-claude/agent"
+    if loads_claude_bridge(bridge_profile):
+        return {"provider": "claude-bridge", "model": model, "profile": str(bridge_profile), "gateway": False}
+    return None
+
+
 def removed_claude_shortcut(config, alias):
     """Claude model id behind a shortcut that --claude-bridge-only removed ("" for the
-    direct Anthropic preset), else None. Lets the launcher refuse it instead of
-    passing the alias to Pi as a prompt."""
+    direct Anthropic preset), else None. Lets the launcher auto-route or refuse it
+    instead of passing the alias to Pi as a prompt."""
     from pi_catalog import _CLAUDE_ID_RE, _is_claude, _model_id_for, _pi_hints
     values = generation_values(config["generation"]["args"])
     if "--claude-bridge-only" not in values:
@@ -843,8 +884,10 @@ def main(argv=None):
                         raise ValueError("pi antigravity requires the Antigravity CLI (agy). Install it or set "
                                          "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- antigravity")
                 if route is None and (model := removed_claude_shortcut(config, argv[0])) is not None:
-                    raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
-                                     f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
+                    route = claude_shortcut_route(model, env)
+                    if route is None:
+                        raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
+                                         f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
         if direct_shortcut and route is None:
             raise ValueError(f"pi {argv[0]} is unavailable; check pi models --direct or run "
                              f"pi-shared setup to enable direct shortcuts. For a literal prompt, use pi -- {argv[0]}")
@@ -903,6 +946,10 @@ def main(argv=None):
             if not route["gateway"]:
                 for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
                     env.pop(key, None)
+                if route["provider"] == "claude-bridge":
+                    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                                "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+                        env.pop(key, None)
         elif not utility and "--provider" in opts and "--model" not in opts:
             # Stock Pi rejects --provider without --model: use its own default for that provider.
             # (It reads only the space form, last one wins; --provider=x is not its option.)

@@ -62,7 +62,11 @@ def machine(tmp_path):
         "for k in ('PI_CODING_AGENT_DIR', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY')}}))\n"
     )
     upstream.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PI_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("PI_") and k not in {
+               "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+               "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+           }}
     env.update(HOME=str(home), PI_LAUNCHER_CONFIG=str(config), PI_UPSTREAM_BIN=str(upstream),
                PI_ANTIGRAVITY_BIN="", CODEX_HOME=str(home / ".codex"))
     return {"home": home, "aliases": aliases, "config": config, "upstream": str(upstream), "env": env}
@@ -1123,6 +1127,65 @@ def test_claude_bridge_only_ignores_malformed_removed_claude_entries(machine):
     machine["aliases"].write_text(json.dumps(aliases))
     assert render(machine, "--direct-launchers", "--claude-bridge-only").returncode == 0
     assert invocation(launch(machine, "hello"))["argv"] == ["hello"]
+
+
+def test_claude_bridge_only_auto_routes_via_claude_bridge_in_default_profile(machine):
+    machine["aliases"].write_text(json.dumps(CLAUDE_ALIASES))
+    assert render(machine, "--direct-launchers", "--claude-bridge-only").returncode == 0
+    agent = machine["home"] / ".pi/agent"
+    agent.mkdir(parents=True)
+    # Disabled extensions do not count as loading claude-bridge.
+    (agent / "settings.json").write_text(json.dumps({
+        "packages": [{"source": "npm:pi-claude-bridge@0.12.0", "extensions": []}],
+    }))
+    assert launch(machine, "native").returncode == 1
+    # Loaded bridge auto-routes removed Claude aliases and scrubs ANTHROPIC_API_KEY.
+    (agent / "settings.json").write_text(json.dumps({"packages": ["../../local_code/pi-claude-bridge"]}))
+    inv = invocation(launch(machine, "native", env_extra={"ANTHROPIC_API_KEY": "sk-test"}))
+    assert inv["argv"] == ["--provider", "claude-bridge", "--model", "claude-x-1"]
+    assert inv["env"]["PI_CODING_AGENT_DIR"] is None
+    assert inv["env"]["ANTHROPIC_API_KEY"] is None
+    assert invocation(launch(machine, "routed", "-p", "hi"))["argv"] == [
+        "--provider", "claude-bridge", "--model", "claude-y", "-p", "hi",
+    ]
+    # Direct `pi anthropic` remains refused under --claude-bridge-only; `--` stays literal.
+    assert launch(machine, "anthropic").returncode == 1
+    assert invocation(launch(machine, "--", "native"))["argv"] == ["--", "native"]
+    # Saving as default records claude-bridge in the active profile.
+    saved = launch(machine, "native", "--default")
+    assert saved.returncode == 0, saved.stderr
+    settings = json.loads((agent / "settings.json").read_text())
+    assert settings["defaultProvider"] == "claude-bridge" and settings["defaultModel"] == "claude-x-1"
+
+
+def test_claude_bridge_only_auto_routes_via_homebrew_claude_profile(machine):
+    machine["aliases"].write_text(json.dumps(CLAUDE_ALIASES))
+    assert render(machine, "--direct-launchers", "--claude-bridge-only").returncode == 0
+    bridge = machine["home"] / ".pi-claude/agent"
+    bridge.mkdir(parents=True)
+    (bridge / "settings.json").write_text(json.dumps({"packages": ["npm:pi-claude-bridge@0.12.0"]}))
+    inv = invocation(launch(machine, "native", env_extra={"ANTHROPIC_API_KEY": "sk-test"}))
+    assert inv["argv"] == ["--provider", "claude-bridge", "--model", "claude-x-1"]
+    assert inv["env"]["PI_CODING_AGENT_DIR"] == str(bridge)
+    assert inv["env"]["ANTHROPIC_API_KEY"] is None
+    # An explicit caller profile without claude-bridge or anthropic auth is never overridden.
+    custom = machine["home"] / "custom-agent"
+    custom.mkdir()
+    assert launch(machine, "native", env_extra={"PI_CODING_AGENT_DIR": str(custom)}).returncode == 1
+
+
+def test_claude_bridge_only_never_falls_back_to_native_anthropic(machine):
+    machine["aliases"].write_text(json.dumps(CLAUDE_ALIASES))
+    assert render(machine, "--direct-launchers", "--claude-bridge-only").returncode == 0
+    # Even with ANTHROPIC_API_KEY and native auth.json configured, --claude-bridge-only
+    # refuses instead of falling back to Pi's native anthropic provider.
+    agent = machine["home"] / ".pi/agent"
+    agent.mkdir(parents=True)
+    (agent / "auth.json").write_text(json.dumps({"anthropic": {"type": "oauth"}}))
+    for alias in ("native", "routed", "anthropic"):
+        result = launch(machine, alias, env_extra={"ANTHROPIC_API_KEY": "sk-test"})
+        assert result.returncode == 1 and not result.stdout
+        assert "only through claude-bridge" in result.stderr
 
 
 def test_antigravity_shortcut_requires_direct_and_agy_binary(machine, tmp_path):
