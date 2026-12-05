@@ -18,6 +18,12 @@ import {
 import { ProcessGroupLedger } from "./process-group-ledger.ts";
 import { truncateUtf8Head } from "./text-bounds.ts";
 import {
+	type ActivityToolKind,
+	classifyToolKind,
+	extractThinkingHeadline,
+	formatToolTitle,
+} from "./activity-format.ts";
+import {
 	ANTIGRAVITY_PROVIDER,
 	antigravityArgs,
 	antigravityBinary,
@@ -85,7 +91,11 @@ export interface PiAgentResult {
 	updatedAt: string;
 	completedAt?: string;
 	activeTool?: string;
+	activeToolKind?: ActivityToolKind;
+	activeToolTitle?: string;
 	activeToolCallId?: string;
+	toolCount?: number;
+	thinkingSummary?: string;
 	lastEvent?: string;
 	lastText?: string;
 	pid?: number;
@@ -124,6 +134,15 @@ function extractMessageText(message: Message | undefined): string {
 		.map((part: any) => (part?.type === "text" && typeof part.text === "string" ? part.text : ""))
 		.filter(Boolean)
 		.join("\n");
+}
+
+function extractMessageThinking(message: Message | undefined): string {
+	if (!message) return "";
+	const parts = Array.isArray(message.content) ? message.content : [];
+	return parts
+		.map((part: any) => (part?.type === "thinking" && typeof part.thinking === "string" ? part.thinking : ""))
+		.filter(Boolean)
+		.join("\n\n");
 }
 
 function extractToolResultText(result: any): string {
@@ -296,23 +315,41 @@ function applyPiAgentEvent(
 	event: any,
 	config: SubagentConfig,
 	emit: () => void,
+	cwd?: string,
 ): void {
 	const boundedLiveText = (text: string) => truncateUtf8Head(text, config.maxCaptureBytes, "live output");
 	if (event.type === "message_update" && event.message) {
-		const text = extractMessageText(event.message as Message);
+		const message = event.message as Message;
+		const text = extractMessageText(message);
+		const thinking = text ? "" : extractMessageThinking(message);
+		const thinkingSummary = thinking ? extractThinkingHeadline(thinking, 80, { latest: true }) : undefined;
 		updateProgress(result, {
 			status: "running",
-			lastEvent: "streaming assistant response",
+			thinkingSummary: text ? undefined : (thinkingSummary || result.thinkingSummary),
+			lastEvent: text
+				? "streaming assistant response"
+				: thinkingSummary
+					? `thinking: ${thinkingSummary}`
+					: thinking
+						? "thinking"
+						: result.lastEvent ?? "streaming assistant response",
 			lastText: text ? boundedLiveText(text) : result.lastText,
 		});
 		emit();
 	}
 	if (event.type === "tool_execution_start") {
+		const toolName = String(event.toolName ?? "unknown");
+		const toolKind = classifyToolKind(toolName);
+		const toolTitle = formatToolTitle(toolName, event.args, cwd);
 		updateProgress(result, {
 			status: "running",
-			activeTool: String(event.toolName ?? "unknown"),
+			activeTool: toolName,
+			activeToolKind: toolKind,
+			activeToolTitle: toolTitle,
 			activeToolCallId: typeof event.toolCallId === "string" ? event.toolCallId : undefined,
-			lastEvent: `running tool ${String(event.toolName ?? "unknown")}`,
+			toolCount: (result.toolCount ?? 0) + 1,
+			thinkingSummary: undefined,
+			lastEvent: `[${toolKind}] ${toolTitle}`,
 		});
 		emit();
 	}
@@ -330,6 +367,8 @@ function applyPiAgentEvent(
 		updateProgress(result, {
 			status: "running",
 			activeTool: undefined,
+			activeToolKind: undefined,
+			activeToolTitle: undefined,
 			activeToolCallId: undefined,
 			lastEvent: `tool ${String(event.toolName ?? "unknown")} ${event.isError ? "failed" : "completed"}`,
 			lastText: text ? boundedLiveText(text) : result.lastText,
@@ -363,6 +402,7 @@ function applyPiAgentEvent(
 			}
 			updateProgress(result, {
 				status: "running",
+				thinkingSummary: undefined,
 				lastEvent: "assistant turn completed",
 				lastText: text ? boundedLiveText(text) : result.lastText,
 			});
@@ -382,6 +422,7 @@ function applyPiAgentEvent(
 
 /** Streaming text per run, for live previews of agy's agent_response steps. */
 const antigravityStreams = new WeakMap<PiAgentResult, { step: unknown; text: string }>();
+const antigravityThoughtStreams = new WeakMap<PiAgentResult, { step: unknown; text: string }>();
 
 function antigravityTokens(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
@@ -393,6 +434,7 @@ function applyAntigravityEvent(
 	event: any,
 	config: SubagentConfig,
 	emit: () => void,
+	cwd?: string,
 ): void {
 	const boundedLiveText = (text: string) => truncateUtf8Head(text, config.maxCaptureBytes, "live output");
 	if (event?.event === "init") {
@@ -405,14 +447,27 @@ function applyAntigravityEvent(
 		const step = event.step_update ?? {};
 		if (step.step_type === "tool") {
 			const name = String(step.tool_name ?? step.tool_info?.name ?? "tool");
+			const kind = classifyToolKind(name);
+			const rawArgs = step.tool_info?.args ?? step.tool_info?.input ?? step.tool_args ?? step.args;
+			const title = formatToolTitle(name, rawArgs, cwd);
 			if (step.state === "ACTIVE") {
-				updateProgress(result, { status: "running", activeTool: name, lastEvent: `running tool ${name}` });
+				updateProgress(result, {
+					status: "running",
+					activeTool: name,
+					activeToolKind: kind,
+					activeToolTitle: title,
+					toolCount: (result.toolCount ?? 0) + 1,
+					thinkingSummary: undefined,
+					lastEvent: `[${kind}] ${title}`,
+				});
 			} else {
 				const failure = step.tool_info?.error?.message;
 				const output = typeof failure === "string" ? failure : step.tool_info?.output;
 				updateProgress(result, {
 					status: "running",
 					activeTool: undefined,
+					activeToolKind: undefined,
+					activeToolTitle: undefined,
 					lastEvent: `tool ${name} ${step.state === "DONE" ? "completed" : "failed"}`,
 					lastText: typeof output === "string" && output ? boundedLiveText(output) : result.lastText,
 				});
@@ -422,8 +477,30 @@ function applyAntigravityEvent(
 			const previous = antigravityStreams.get(result);
 			const text = previous && previous.step === step.step_index ? previous.text + step.text_delta : step.text_delta;
 			antigravityStreams.set(result, { step: step.step_index, text });
-			updateProgress(result, { status: "running", lastEvent: "streaming assistant response", lastText: boundedLiveText(text) });
+			updateProgress(result, {
+				status: "running",
+				thinkingSummary: undefined,
+				lastEvent: "streaming assistant response",
+				lastText: boundedLiveText(text),
+			});
 			emit();
+		} else if (
+			(step.step_type === "thought" || step.step_type === "thinking") &&
+			typeof (step.text_delta ?? step.thought_delta) === "string"
+		) {
+			const delta = String(step.text_delta ?? step.thought_delta ?? "");
+			if (delta) {
+				const previous = antigravityThoughtStreams.get(result);
+				const text = previous && previous.step === step.step_index ? previous.text + delta : delta;
+				antigravityThoughtStreams.set(result, { step: step.step_index, text });
+				const summary = extractThinkingHeadline(text, 80, { latest: true });
+				updateProgress(result, {
+					status: "running",
+					thinkingSummary: summary || result.thinkingSummary,
+					lastEvent: summary ? `thinking: ${summary}` : "thinking",
+				});
+				emit();
+			}
 		}
 		return;
 	}
@@ -1067,7 +1144,7 @@ export async function createInteractivePiAgent(
 			else cancelUnrelatedDialog(event);
 			return;
 		}
-		applyPiAgentEvent(result, event, options.config, emit);
+		applyPiAgentEvent(result, event, options.config, emit, cwd);
 		settlement.onEvent(event);
 		if (event?.type === "agent_settled" && !sawAgentSettled) {
 			sawAgentSettled = true;
@@ -1415,10 +1492,10 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 							return; // One-shot JSON mode historically ignores non-JSON stdout.
 						}
 						if (antigravityTask !== undefined) {
-							applyAntigravityEvent(result, event, options.config, emit);
+							applyAntigravityEvent(result, event, options.config, emit, cwd);
 							return;
 						}
-						applyPiAgentEvent(result, event, options.config, emit);
+						applyPiAgentEvent(result, event, options.config, emit, cwd);
 						settlement.onEvent(event);
 					},
 				});

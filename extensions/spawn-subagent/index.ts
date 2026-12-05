@@ -67,6 +67,16 @@ import {
 	buildUntrustedHandoffTask,
 	parseAndValidateStructuredOutput,
 } from "../_shared/structured-output.ts";
+import {
+	type ActivityToolKind,
+	formatElapsedCompact,
+	shortModelLabel,
+} from "../_shared/activity-format.ts";
+import {
+	type ActivityBackgroundSubagentJob,
+	type ActivitySubagentChild,
+	publishBackgroundSubagentJobs,
+} from "../_shared/activity-state.ts";
 
 const MAX_RETURN_CHARS = 24000;
 const MAX_PERSISTED_JOBS = 100;
@@ -102,7 +112,11 @@ interface SingleResult {
   updatedAt?: string;
   completedAt?: string;
   activeTool?: string;
+  activeToolKind?: ActivityToolKind;
+  activeToolTitle?: string;
   activeToolCallId?: string;
+  toolCount?: number;
+  thinkingSummary?: string;
   lastEvent?: string;
   lastText?: string;
   structuredOutput?: unknown;
@@ -155,6 +169,8 @@ interface BackgroundSubagentJob {
   stateRevision?: number;
   /** Launch preference; undefined means the background default (on). */
   notifyOnComplete?: boolean;
+  /** Whether this job was launched/resumed in the background (for live widget display). */
+  isBackground?: boolean;
   /** Owner-session waker armed only while the job runs in the background. */
   wake?: JobWaker;
 }
@@ -176,7 +192,11 @@ interface PersistedSingleResult {
   updatedAt?: string;
   completedAt?: string;
   activeTool?: string;
+  activeToolKind?: ActivityToolKind;
+  activeToolTitle?: string;
   activeToolCallId?: string;
+  toolCount?: number;
+  thinkingSummary?: string;
   lastEvent?: string;
   lastText?: string;
   structuredOutput?: unknown;
@@ -294,11 +314,24 @@ function formatResultProgressLine(result: SingleResult, index?: number): string 
   const status = resultStatus(result);
   const prefix = index === undefined ? "" : `${index + 1}. `;
   const step = result.step ? ` step ${result.step}` : "";
-  const active = result.activeTool ? ` tool:${result.activeTool}` : "";
-  const model = result.model ? ` model:${compactLine(result.model, 60)}` : "";
-  const event = result.lastEvent ? ` — ${compactLine(result.lastEvent, 90)}` : "";
+  const active = result.activeToolTitle
+    ? ` [${result.activeToolKind ?? "tool"}] ${compactLine(result.activeToolTitle, 70)}`
+    : result.activeTool
+      ? ` tool:${result.activeTool}`
+      : result.thinkingSummary
+        ? ` thinking: ${compactLine(result.thinkingSummary, 70)}`
+        : "";
+  const model = result.model ? ` (${compactLine(shortModelLabel(result.model), 40)})` : "";
+  const elapsed = formatElapsedCompact(result.startedAt, result.completedAt);
+  const metaParts = [
+    result.usage?.turns ? `${result.usage.turns}t` : "",
+    result.toolCount ? `${result.toolCount} tools` : "",
+    elapsed,
+  ].filter(Boolean);
+  const meta = metaParts.length > 0 ? ` [${metaParts.join(" · ")}]` : "";
+  const event = !active && result.lastEvent ? ` — ${compactLine(result.lastEvent, 90)}` : "";
   const task = result.task ? ` — ${compactLine(result.task, 90)}` : "";
-  return `${prefix}${statusIcon(status)} ${result.agent}${step} — ${status}${active}${model}${event}${task}`;
+  return `${prefix}${statusIcon(status)} ${result.agent}${step}${model} — ${status}${active}${meta}${event}${task}`;
 }
 
 function formatProgressContent(mode: SpawnSubagentDetails["mode"], results: SingleResult[]): string {
@@ -1104,6 +1137,36 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
       (job) => job.owner?.id === BACKGROUND_OWNER_ID && !TERMINAL_JOB_STATUS.has(job.status),
     );
 
+  const publishLiveBackgroundSubagents = () => {
+    const snapshots: ActivityBackgroundSubagentJob[] = localActiveJobs()
+      .filter((job) => job.isBackground)
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+      .map((job) => ({
+        id: job.id,
+        mode: job.mode,
+        status: job.status,
+        label: sanitizePersistedText(job.label, 120),
+        startedAt: job.startedAt,
+        children: (job.result?.details?.results ?? []).map((item): ActivitySubagentChild => ({
+          agent: item.agent,
+          status: resultStatus(item),
+          model: item.model,
+          task: item.task,
+          step: item.step,
+          activeTool: item.activeTool,
+          activeToolKind: item.activeToolKind,
+          activeToolTitle: item.activeToolTitle,
+          thinkingSummary: item.thinkingSummary,
+          lastEvent: item.lastEvent,
+          turns: item.usage?.turns,
+          toolCount: item.toolCount,
+          startedAt: item.startedAt,
+          completedAt: item.completedAt,
+        })),
+      }));
+    publishBackgroundSubagentJobs(snapshots);
+  };
+
   const stopBackgroundHeartbeatIfIdle = () => {
     if (localActiveJobs().length > 0 || !backgroundHeartbeat) return;
     clearInterval(backgroundHeartbeat);
@@ -1166,6 +1229,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
         maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
       });
       notifyJobAwaitingAnswer(job, notify);
+      publishLiveBackgroundSubagents();
       return;
     }
 
@@ -1179,6 +1243,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
       maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
     });
     notifyJobFinished(job, notify);
+    publishLiveBackgroundSubagents();
     stopBackgroundHeartbeatIfIdle();
   };
 
@@ -1205,6 +1270,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
           maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
         }).catch(() => undefined);
         notifyJobFinished(job, notify);
+        publishLiveBackgroundSubagents();
         stopBackgroundHeartbeatIfIdle();
       });
     job.completion = completion;
@@ -1214,6 +1280,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     // Owned jobs are canceled during teardown; that is not news for the next session.
     waker.stop();
+    publishBackgroundSubagentJobs([]);
     lifecycleAbort.abort(new Error("Pi session is shutting down."));
     const active = localActiveJobs();
     for (const job of active) {
@@ -1503,10 +1570,12 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
           markJobObserved(job.id);
           job.wake = waker.enabled && params.background && (params.notifyOnComplete ?? job.notifyOnComplete) !== false ? waker : undefined;
           job.lastAnsweredQuestionId = questionId;
+          job.isBackground = Boolean(params.background);
           job.status = "running";
           job.question = undefined;
           job.stateRevision = claim.job.stateRevision;
           job.updatedAt = claim.job.updatedAt ?? new Date().toISOString();
+          publishLiveBackgroundSubagents();
           const interactiveDetails = (results: SingleResult[]): SpawnSubagentDetails => ({
             ...(existingDetails ? { ...existingDetails, results } : makeDetails(results)),
             jobId: job.id,
@@ -1763,7 +1832,9 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
         }
 
         backgroundJobs.set(job.id, job);
+        job.isBackground = Boolean(params.background);
         ensureBackgroundHeartbeat();
+        publishLiveBackgroundSubagents();
         let lastInteractiveProgressSaveMs = 0;
         const interactiveDetails = (results: SingleResult[]) => ({
           ...makeDetails(results),
@@ -1798,6 +1869,11 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
               }
               job.updatedAt = new Date().toISOString();
               job.result = interactiveToolResult(job, partial, interactiveDetails);
+              if (job.isBackground) {
+                publishLiveBackgroundSubagents();
+              } else {
+                onUpdate?.(job.result);
+              }
               const nowMs = Date.now();
               if (nowMs - lastInteractiveProgressSaveMs >= config.heartbeatMs) {
                 lastInteractiveProgressSaveMs = nowMs;
@@ -1815,6 +1891,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
             maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
           }).catch(() => undefined);
           notifyJobFinished(job, completionNotify);
+          publishLiveBackgroundSubagents();
           stopBackgroundHeartbeatIfIdle();
           return {
             content: [{ type: "text", text: `Interactive subagent could not start: ${job.error}` }],
@@ -2074,6 +2151,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
           abortController: new AbortController(),
           stateRevision: 1,
           notifyOnComplete: params.notifyOnComplete,
+          isBackground: true,
           wake: waker.enabled && params.notifyOnComplete !== false ? waker : undefined,
           owner: {
             id: BACKGROUND_OWNER_ID,
@@ -2108,10 +2186,12 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
 
         backgroundJobs.set(job.id, job);
         ensureBackgroundHeartbeat();
+        publishLiveBackgroundSubagents();
         let lastBackgroundProgressSaveMs = 0;
         const updateBackgroundProgress = (partial: SpawnSubagentResult) => {
           job.result = partial;
           job.updatedAt = new Date().toISOString();
+          publishLiveBackgroundSubagents();
           const nowMs = Date.now();
           if (nowMs - lastBackgroundProgressSaveMs >= config.heartbeatMs) {
             lastBackgroundProgressSaveMs = nowMs;
@@ -2153,6 +2233,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
             notifyJobFinished(job, completionNotify);
           })
           .finally(() => {
+            publishLiveBackgroundSubagents();
             stopBackgroundHeartbeatIfIdle();
           });
         job.completion = completion;

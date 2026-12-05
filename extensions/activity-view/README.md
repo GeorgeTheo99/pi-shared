@@ -7,10 +7,14 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
 ## What it does
 
 - **Unified live widget above the editor**:
-  - Accent header showing the currently running tool or active `work_plan` step.
+  - Accent header showing the currently running tool, live thinking headline, or active `work_plan` step.
   - Compact `work_plan` checklist (up to 6 visible lines, condensing earlier completed steps so the active step stays visible) without duplicating `work-plan`'s standalone widget.
   - Rolling tail of the last 6 tool calls (`… N earlier tools`, `✓`/`✗`/`⋯`, `[kind]` tag, concise single-line title), updated in place without tearing down the widget on every event.
-  - Updates Pi's working bar (`setWorkingMessage`) with the active tool or step.
+  - **Live subagent visibility**: expands active `subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, and background subagent jobs into nested per-child status rows showing model, active tool + args (or child thinking headline), turn/tool counts, and elapsed time.
+  - Updates Pi's working bar (`setWorkingMessage`) with the active tool, subagent progress, thinking headline, or step.
+- **Compact 1-line thought headlines**:
+  - Condenses visible `assistant-thinking` blocks in the transcript into a single line (`Thinking: <headline>`) using Gemini bold headings when present or the first sentence otherwise, updating live while streaming.
+  - Requires Pi's `hideThinkingBlock` setting to be `false` (when `true`, Pi bypasses markdown transformers and prints its static `Thinking...` label).
 - **Clean transcript with full drill-down**:
   - Built-in and extension tool calls render as 0 lines when collapsed so previous conversation turns stay visible.
   - Interactive Q&A (`ask_user`) stays inline, and inline images returned by tools still display.
@@ -23,5 +27,8 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
 ## Controls
 
 - `/activity` — toggle between `compact` and `verbose` (inline tool cards).
-- `/activity compact` | `/activity verbose` | `/activity status` — set or inspect the mode.
+- `/activity compact` | `/activity verbose` | `/activity status` — set or inspect the activity mode.
+- `/thinking` — toggle between `compact` (1-line thought headlines) and `full` (uncondensed thinking blocks).
+- `/thinking compact` | `/thinking full` | `/thinking status` — set or inspect thinking display mode.
 - `PI_ACTIVITY_VIEW=verbose` (or `0` / `off`) — start sessions in stock verbose inline tool mode.
+- `PI_THINKING_VIEW=full` (or `verbose` / `0` / `off`) — start sessions with full uncondensed thinking blocks.

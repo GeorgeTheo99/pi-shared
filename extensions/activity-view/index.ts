@@ -1,4 +1,3 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -7,30 +6,47 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import {
+	type ActivityToolKind,
+	classifyToolKind,
+	collapseLine,
+	extractThinkingHeadline,
+	formatElapsedCompact,
+	formatToolTitle,
+	shortModelLabel,
+} from "../_shared/activity-format.ts";
+import {
+	type ActivityBackgroundSubagentJob,
 	type ActivityPlanSnapshot,
 	type ActivityPlanStep,
+	type ActivitySubagentChild,
+	type ActivitySubagentStatus,
+	getBackgroundSubagentJobs,
 	getWorkPlanSnapshot,
 	setUnifiedActivityWidgetActive,
+	subscribeBackgroundSubagentJobs,
 	subscribeWorkPlanSnapshot,
 } from "../_shared/activity-state.ts";
 import { ANTIGRAVITY_PROVIDER } from "../_shared/antigravity.ts";
+
+export { classifyToolKind, formatToolTitle, type ActivityToolKind };
 
 export const ACTIVITY_WIDGET_KEY = "activity-view";
 export const ACTIVITY_ENTRY_TYPE = "compact-activity";
 export const MAX_WIDGET_STEP_LINES = 6;
 export const MAX_WIDGET_TOOL_LINES = 6;
+export const MAX_WIDGET_SUBAGENT_LINES = 6;
 
 const WORK_PLAN_ENTRY_TYPE = "pi-work-plan-state";
-const MAX_TOOL_TITLE_CHARS = 100;
 const MAX_WORKING_MESSAGE_CHARS = 72;
 const MAX_FAILED_PREVIEW_LINES = 2;
 const MAX_TRACKED_INVALIDATORS = 500;
 const FALLBACK_PREVIEW_LINES = 10;
+const SUBAGENT_TICK_MS = 1_000;
 
 const PASSTHROUGH_TOOLS = new Set(["ask_user"]);
 
 export type ActivityViewMode = "compact" | "verbose";
-export type ActivityToolKind = "execute" | "read" | "edit" | "search" | "agent" | "browser" | "plan" | "tool";
+export type ThinkingViewMode = "compact" | "full";
 export type ActivityToolStatus = "in_progress" | "completed" | "error";
 
 export interface ActivityToolItem {
@@ -39,6 +55,8 @@ export interface ActivityToolItem {
 	kind: ActivityToolKind;
 	title: string;
 	status: ActivityToolStatus;
+	startedAt?: number;
+	subagents?: ActivitySubagentChild[];
 }
 
 export interface CompactActivityEntryData {
@@ -51,6 +69,8 @@ export interface ActivityWidgetState {
 	steps: ActivityPlanStep[];
 	activeStepId?: number;
 	tools: ActivityToolItem[];
+	backgroundJobs?: ActivityBackgroundSubagentJob[];
+	liveThinking?: string;
 }
 
 type VisibleStepRow =
@@ -72,207 +92,137 @@ export function parseInitialActivityMode(env: NodeJS.ProcessEnv = process.env): 
 	return "compact";
 }
 
+export function parseInitialThinkingMode(env: NodeJS.ProcessEnv = process.env): ThinkingViewMode {
+	const raw = env.PI_THINKING_VIEW?.trim().toLowerCase();
+	if (raw === "full" || raw === "verbose" || raw === "off" || raw === "0" || raw === "false") {
+		return "full";
+	}
+	return "compact";
+}
+
 function isSubagentProcess(env: NodeJS.ProcessEnv = process.env): boolean {
 	return Number(env.PI_SUBAGENT_DEPTH ?? 0) > 0;
 }
 
-function collapseLine(value: string, maxChars = MAX_TOOL_TITLE_CHARS): string {
-	const cleaned = value.replace(/\s+/g, " ").trim();
-	if (cleaned.length <= maxChars) return cleaned;
-	return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+function isTerminalSubagentStatus(status: ActivitySubagentStatus): boolean {
+	return status === "completed" || status === "failed" || status === "canceled";
 }
 
-function firstMeaningfulLine(value: string): string {
-	for (const line of value.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed || trimmed.startsWith("#")) continue;
-		return trimmed;
+function normalizeSubagentStatus(raw: Record<string, unknown>): ActivitySubagentStatus {
+	const status = raw.status;
+	if (
+		status === "queued" ||
+		status === "starting" ||
+		status === "running" ||
+		status === "awaiting_answer" ||
+		status === "completed" ||
+		status === "failed" ||
+		status === "canceled"
+	) {
+		return status;
 	}
-	return value.split(/\r?\n/)[0]?.trim() ?? "";
+	if (raw.exitCode === -1) return "queued";
+	if (raw.stopReason === "aborted") return "canceled";
+	if (typeof raw.exitCode === "number" && raw.exitCode !== 0) return "failed";
+	if (raw.stopReason === "error") return "failed";
+	return "completed";
 }
 
-function formatRelativePath(rawPath: string, cwd?: string): string {
-	const trimmed = rawPath.trim();
-	if (!trimmed) return "";
-	if (!cwd || !isAbsolute(trimmed)) return trimmed;
-	const rel = relative(resolve(cwd), resolve(trimmed));
-	if (!rel) return ".";
-	if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
-		return rel;
+export function extractSubagentChildren(details: unknown): ActivitySubagentChild[] | undefined {
+	if (!details || typeof details !== "object") return undefined;
+	const results = (details as { results?: unknown }).results;
+	if (!Array.isArray(results) || results.length === 0) return undefined;
+
+	const children: ActivitySubagentChild[] = [];
+	for (const entry of results) {
+		if (!entry || typeof entry !== "object") continue;
+		const item = entry as Record<string, unknown>;
+		if (typeof item.agent !== "string" || !item.agent.trim()) continue;
+		const usage = item.usage && typeof item.usage === "object"
+			? (item.usage as Record<string, unknown>)
+			: undefined;
+		children.push({
+			agent: item.agent.trim(),
+			status: normalizeSubagentStatus(item),
+			model: typeof item.model === "string" && item.model.trim() ? item.model.trim() : undefined,
+			task: typeof item.task === "string" && item.task.trim() ? item.task.trim() : undefined,
+			step: typeof item.step === "number" && Number.isFinite(item.step) ? item.step : undefined,
+			activeTool: typeof item.activeTool === "string" && item.activeTool.trim() ? item.activeTool.trim() : undefined,
+			activeToolKind: typeof item.activeToolKind === "string"
+				? (item.activeToolKind as ActivityToolKind)
+				: undefined,
+			activeToolTitle: typeof item.activeToolTitle === "string" && item.activeToolTitle.trim()
+				? item.activeToolTitle.trim()
+				: undefined,
+			thinkingSummary: typeof item.thinkingSummary === "string" && item.thinkingSummary.trim()
+				? item.thinkingSummary.trim()
+				: undefined,
+			lastEvent: typeof item.lastEvent === "string" && item.lastEvent.trim() ? item.lastEvent.trim() : undefined,
+			turns: typeof usage?.turns === "number" && Number.isFinite(usage.turns) ? usage.turns : undefined,
+			toolCount: typeof item.toolCount === "number" && Number.isFinite(item.toolCount) ? item.toolCount : undefined,
+			startedAt: typeof item.startedAt === "string" ? item.startedAt : undefined,
+			completedAt: typeof item.completedAt === "string" ? item.completedAt : undefined,
+		});
 	}
-	return trimmed;
+	return children.length > 0 ? children : undefined;
 }
 
-function stringArg(args: Record<string, unknown>, ...keys: string[]): string | undefined {
-	for (const key of keys) {
-		const value = args[key];
-		if (typeof value === "string" && value.trim()) return value.trim();
-	}
-	return undefined;
-}
-
-function numberArg(args: Record<string, unknown>, key: string): number | undefined {
-	const value = args[key];
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-export function classifyToolKind(toolName: string): ActivityToolKind {
+export function formatSubagentToolTitle(
+	toolName: string,
+	fallbackTitle: string,
+	children: ActivitySubagentChild[],
+): string {
+	if (children.length === 0) return fallbackTitle;
 	const name = toolName.trim().toLowerCase();
-	if (name === "work_plan") return "plan";
-	if (
-		name === "bash" ||
-		name === "powershell" ||
-		name.startsWith("command_") ||
-		name === "jobs_run" ||
-		name === "jobs_ship" ||
-		name === "verify" ||
-		name.startsWith("verify_")
-	) {
-		return "execute";
+	const done = children.filter((child) => isTerminalSubagentStatus(child.status)).length;
+	const failed = children.filter((child) => child.status === "failed" || child.status === "canceled").length;
+	const failedSuffix = failed > 0 ? `, ${failed} failed` : "";
+
+	if (name === "subagent_parallel") {
+		return `subagent_parallel (${done}/${children.length} done${failedSuffix})`;
 	}
-	if (
-		name === "read" ||
-		name === "ls" ||
-		name === "memory_read" ||
-		name === "tool_result_recall" ||
-		name === "jobs_list" ||
-		name === "jobs_get"
-	) {
-		return "read";
+	if (name === "subagent_chain") {
+		const activeIdx = children.findIndex((child) => !isTerminalSubagentStatus(child.status));
+		const currentStep = activeIdx >= 0 ? activeIdx + 1 : children.length;
+		return `subagent_chain (step ${currentStep}/${children.length}${failedSuffix})`;
 	}
-	if (
-		name === "edit" ||
-		name === "write" ||
-		name === "memory_write" ||
-		name === "jobs_create" ||
-		name === "jobs_update"
-	) {
-		return "edit";
-	}
-	if (
-		name === "grep" ||
-		name === "find" ||
-		name === "web_search" ||
-		name === "deep_research" ||
-		name === "tool_search" ||
-		name.startsWith("software_kb") ||
-		name.startsWith("code_intel")
-	) {
-		return "search";
-	}
-	if (
-		name.startsWith("subagent_") ||
-		name.startsWith("panel_") ||
-		name.startsWith("workflow") ||
-		name === "send_to_session" ||
-		name === "list_sessions" ||
-		name.startsWith("wait_for")
-	) {
-		return "agent";
-	}
-	if (name.startsWith("browser_") || name.startsWith("app_") || name.startsWith("peekaboo")) {
-		return "browser";
-	}
-	return "tool";
+	return fallbackTitle;
 }
 
-export function formatToolTitle(toolName: string, rawArgs: unknown, cwd?: string): string {
-	const name = toolName.trim() || "tool";
-	const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
-		? (rawArgs as Record<string, unknown>)
-		: {};
+export function formatCompactThinkingMarkdown(
+	markdown: string,
+	isStreaming: boolean,
+	availableWidth?: number,
+): string {
+	const maxChars = typeof availableWidth === "number" && Number.isFinite(availableWidth)
+		? Math.max(24, Math.min(120, availableWidth - 14))
+		: 100;
+	const headline = extractThinkingHeadline(markdown, maxChars, { latest: isStreaming });
+	if (!headline) return markdown;
+	return isStreaming ? `Thinking: ${headline}…` : `Thinking: ${headline}`;
+}
 
-	switch (name.toLowerCase()) {
-		case "bash":
-		case "powershell": {
-			const cmd = stringArg(args, "command", "CommandLine");
-			return cmd ? collapseLine(firstMeaningfulLine(cmd)) : name;
-		}
-		case "read": {
-			const rawPath = stringArg(args, "path", "file_path", "file");
-			if (!rawPath) return "read";
-			const displayPath = formatRelativePath(rawPath, cwd);
-			const offset = numberArg(args, "offset");
-			const limit = numberArg(args, "limit");
-			if (offset !== undefined && limit !== undefined) {
-				return collapseLine(`${displayPath}:${offset}-${offset + Math.max(0, limit - 1)}`);
-			}
-			if (offset !== undefined) return collapseLine(`${displayPath}:${offset}+`);
-			return collapseLine(displayPath);
-		}
-		case "edit":
-		case "write": {
-			const rawPath = stringArg(args, "path", "file_path", "file");
-			return rawPath ? collapseLine(formatRelativePath(rawPath, cwd)) : name;
-		}
-		case "ls": {
-			const rawPath = stringArg(args, "path");
-			return rawPath ? collapseLine(formatRelativePath(rawPath, cwd)) : ".";
-		}
-		case "grep": {
-			const pattern = stringArg(args, "pattern", "query");
-			const rawPath = stringArg(args, "path");
-			const scope = rawPath ? ` in ${formatRelativePath(rawPath, cwd)}` : "";
-			return pattern ? collapseLine(`/${pattern}/${scope}`) : collapseLine(`grep${scope}`);
-		}
-		case "find": {
-			const pattern = stringArg(args, "pattern");
-			const rawPath = stringArg(args, "path");
-			const scope = rawPath ? ` in ${formatRelativePath(rawPath, cwd)}` : "";
-			return pattern ? collapseLine(`${pattern}${scope}`) : collapseLine(`find${scope}`);
-		}
-		case "web_search":
-		case "deep_research": {
-			const query = stringArg(args, "query", "question", "objective");
-			return query ? collapseLine(query) : name;
-		}
-		case "subagent_run":
-		case "subagent_interactive": {
-			const role = stringArg(args, "agent", "role", "panelist");
-			const task = stringArg(args, "task", "prompt");
-			if (role && task) return collapseLine(`${role}: ${firstMeaningfulLine(task)}`);
-			if (task) return collapseLine(firstMeaningfulLine(task));
-			return role ? collapseLine(`${name} (${role})`) : name;
-		}
-		case "subagent_parallel":
-		case "subagent_chain": {
-			const list = Array.isArray(args.tasks) ? args.tasks : Array.isArray(args.steps) ? args.steps : undefined;
-			if (list && list.length > 0) return `${name} (${list.length} tasks)`;
-			return name;
-		}
-		case "memory_read":
-		case "memory_write": {
-			const action = stringArg(args, "action");
-			const section = stringArg(args, "section");
-			const detail = [action, section].filter(Boolean).join(" ");
-			return detail ? collapseLine(`${name}: ${detail}`) : name;
-		}
-		case "work_plan": {
-			const action = stringArg(args, "action");
-			return action ? `work_plan ${action}` : "work_plan";
-		}
-		default: {
-			const detail = stringArg(
-				args,
-				"toolSummary",
-				"title",
-				"command",
-				"path",
-				"file_path",
-				"url",
-				"query",
-				"action",
-				"name",
-				"task",
-				"id",
-			);
-			if (!detail) return collapseLine(name);
-			const formattedDetail = detail.includes("/") && isAbsolute(detail)
-				? formatRelativePath(detail, cwd)
-				: firstMeaningfulLine(detail);
-			return collapseLine(`${name}: ${formattedDetail}`);
+export function extractLiveThinkingFromMessage(message: unknown): string | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	const msg = message as { role?: unknown; content?: unknown };
+	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return undefined;
+
+	let latestThinking = "";
+	for (const part of msg.content) {
+		if (!part || typeof part !== "object") continue;
+		const block = part as { type?: unknown; text?: unknown; thinking?: unknown };
+		if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+			latestThinking = block.thinking;
+		} else if (
+			(block.type === "text" && typeof block.text === "string" && block.text.trim()) ||
+			block.type === "toolCall"
+		) {
+			// Once text or a tool call follows thinking, thinking is no longer the active phase.
+			latestThinking = "";
 		}
 	}
+	if (!latestThinking) return undefined;
+	return extractThinkingHeadline(latestThinking, 80, { latest: true }) || undefined;
 }
 
 export function buildVisibleStepRows(
@@ -340,11 +290,92 @@ function toolIcon(status: ActivityToolStatus): { icon: string; color: "success" 
 	return { icon: "⋯", color: "warning" };
 }
 
+function subagentIcon(status: ActivitySubagentStatus): { icon: string; color: "success" | "error" | "warning" | "muted" } {
+	if (status === "completed") return { icon: "✓", color: "success" };
+	if (status === "failed" || status === "canceled") return { icon: "✗", color: "error" };
+	if (status === "awaiting_answer") return { icon: "?", color: "warning" };
+	if (status === "running" || status === "starting") return { icon: "⋯", color: "warning" };
+	return { icon: "○", color: "muted" };
+}
+
+function formatSubagentActivity(child: ActivitySubagentChild): string {
+	if (child.status === "completed") return "done";
+	if (child.status === "failed") return "failed";
+	if (child.status === "canceled") return "canceled";
+	if (child.status === "awaiting_answer") return "awaiting answer";
+	if (child.status === "queued") return "queued";
+	if (child.activeToolTitle) {
+		const kind = child.activeToolKind ?? (child.activeTool ? classifyToolKind(child.activeTool) : "tool");
+		return `[${kind}] ${collapseLine(child.activeToolTitle, 64)}`;
+	}
+	if (child.activeTool) {
+		return `[${classifyToolKind(child.activeTool)}] ${child.activeTool}`;
+	}
+	if (child.thinkingSummary) {
+		return `thinking: ${collapseLine(child.thinkingSummary, 60)}`;
+	}
+	if (child.lastEvent && child.lastEvent !== "queued" && child.lastEvent !== "starting") {
+		return collapseLine(child.lastEvent, 64);
+	}
+	return child.status;
+}
+
+export function formatSubagentChildLine(
+	child: ActivitySubagentChild,
+	index: number | undefined,
+	theme: Pick<Theme, "fg">,
+	width: number,
+	nowMs = Date.now(),
+): string {
+	const { icon, color } = subagentIcon(child.status);
+	const prefix = index === undefined ? "" : `${index + 1}. `;
+	const model = shortModelLabel(child.model);
+	const modelTag = model ? ` · ${collapseLine(model, 28)}` : "";
+	const activity = formatSubagentActivity(child);
+
+	const elapsed = formatElapsedCompact(child.startedAt, child.completedAt, nowMs);
+	const metaParts: string[] = [];
+	if (child.turns && child.turns > 0) metaParts.push(`${child.turns}t`);
+	if (child.toolCount && child.toolCount > 0) metaParts.push(`${child.toolCount} tools`);
+	if (elapsed) metaParts.push(elapsed);
+	const meta = metaParts.length > 0 ? theme.fg("dim", ` (${metaParts.join(" · ")})`) : "";
+
+	return truncateToWidth(
+		`    ${theme.fg(color, icon)} ${prefix}${child.agent}${theme.fg("dim", modelTag)} — ${activity}${meta}`,
+		width,
+	);
+}
+
+function selectVisibleSubagentChildren(
+	children: ActivitySubagentChild[],
+	maxLines = MAX_WIDGET_SUBAGENT_LINES,
+): { items: Array<{ child: ActivitySubagentChild; index: number }>; hiddenCount: number } {
+	const indexed = children.map((child, index) => ({ child, index }));
+	if (indexed.length <= maxLines) {
+		return { items: indexed, hiddenCount: 0 };
+	}
+	const rank = (status: ActivitySubagentStatus): number => {
+		if (status === "awaiting_answer") return 0;
+		if (status === "running" || status === "starting") return 1;
+		if (status === "failed" || status === "canceled") return 2;
+		if (status === "queued") return 3;
+		return 4;
+	};
+	const picked = [...indexed]
+		.sort((a, b) => rank(a.child.status) - rank(b.child.status) || a.index - b.index)
+		.slice(0, maxLines)
+		.sort((a, b) => a.index - b.index);
+	return { items: picked, hiddenCount: indexed.length - picked.length };
+}
+
 export function formatWorkingMessage(state: ActivityWidgetState): string | undefined {
 	if (!state.running) return undefined;
 	const activeTool = [...state.tools].reverse().find((tool) => tool.status === "in_progress");
 	if (activeTool) {
 		return `${collapseLine(`[${activeTool.kind}] ${activeTool.title}`, MAX_WORKING_MESSAGE_CHARS)}…`;
+	}
+	if (state.liveThinking) {
+		return `${collapseLine(`Thinking: ${state.liveThinking}`, MAX_WORKING_MESSAGE_CHARS)}…`;
 	}
 	const activeStep = state.steps.find((step) => state.activeStepId === step.id || step.status === "active");
 	if (activeStep) {
@@ -357,8 +388,10 @@ export function renderActivityWidgetLines(
 	state: ActivityWidgetState,
 	theme: Pick<Theme, "fg">,
 	width: number,
+	nowMs = Date.now(),
 ): string[] {
-	if (state.steps.length === 0 && state.tools.length === 0) {
+	const bgJobs = state.backgroundJobs ?? [];
+	if (state.steps.length === 0 && state.tools.length === 0 && bgJobs.length === 0 && !state.liveThinking) {
 		return [];
 	}
 
@@ -368,11 +401,15 @@ export function renderActivityWidgetLines(
 
 	const header = activeTool
 		? `Activity: ${activeTool.title}`
-		: activeStep
-			? `Work plan: ${activeStep.title}`
-			: state.tools.length > 0
-				? "Activity"
-				: "Work plan";
+		: state.liveThinking
+			? `Activity: Thinking — ${state.liveThinking}`
+			: activeStep
+				? `Work plan: ${activeStep.title}`
+				: state.tools.length > 0
+					? "Activity"
+					: bgJobs.length > 0
+						? `Background subagents (${bgJobs.length})`
+						: "Work plan";
 	lines.push(truncateToWidth(theme.fg("accent", header), width));
 
 	if (state.steps.length > 0) {
@@ -403,6 +440,46 @@ export function renderActivityWidgetLines(
 		for (const tool of visibleTools) {
 			const { icon, color } = toolIcon(tool.status);
 			lines.push(truncateToWidth(`  ${theme.fg(color, icon)} [${tool.kind}] ${tool.title}`, width));
+			if (tool.subagents && tool.subagents.length > 0 && (tool.status === "in_progress" || tool.status === "error")) {
+				const showIndex = tool.subagents.length > 1;
+				const { items, hiddenCount } = selectVisibleSubagentChildren(tool.subagents, MAX_WIDGET_SUBAGENT_LINES);
+				for (const { child, index } of items) {
+					lines.push(formatSubagentChildLine(child, showIndex ? index : undefined, theme, width, nowMs));
+				}
+				if (hiddenCount > 0) {
+					lines.push(truncateToWidth(theme.fg("dim", `    … +${hiddenCount} more subagents`), width));
+				}
+			}
+		}
+	}
+
+	if (bgJobs.length > 0) {
+		for (const job of bgJobs.slice(0, 3)) {
+			const elapsed = formatElapsedCompact(job.startedAt, undefined, nowMs);
+			const elapsedSuffix = elapsed ? theme.fg("dim", ` (${elapsed})`) : "";
+			const icon = job.status === "awaiting_answer" ? "?" : "⋯";
+			const label = job.children.length > 1
+				? `${job.mode} (${job.children.filter((c) => isTerminalSubagentStatus(c.status)).length}/${job.children.length} done)`
+				: collapseLine(job.label, 64);
+			lines.push(
+				truncateToWidth(
+					`  ${theme.fg("warning", icon)} [bg] ${label}${elapsedSuffix}`,
+					width,
+				),
+			);
+			if (job.children.length > 0) {
+				const showIndex = job.children.length > 1;
+				const { items, hiddenCount } = selectVisibleSubagentChildren(job.children, MAX_WIDGET_SUBAGENT_LINES);
+				for (const { child, index } of items) {
+					lines.push(formatSubagentChildLine(child, showIndex ? index : undefined, theme, width, nowMs));
+				}
+				if (hiddenCount > 0) {
+					lines.push(truncateToWidth(theme.fg("dim", `    … +${hiddenCount} more subagents`), width));
+				}
+			}
+		}
+		if (bgJobs.length > 3) {
+			lines.push(truncateToWidth(theme.fg("dim", `  … +${bgJobs.length - 3} more background jobs`), width));
 		}
 	}
 
@@ -625,14 +702,18 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	}
 
 	let mode: ActivityViewMode = parseInitialActivityMode();
+	let thinkingMode: ThinkingViewMode = parseInitialThinkingMode();
 	let currentCtx: ExtensionContext | undefined;
 	let activeProvider: string | undefined;
 	let running = false;
+	let liveThinking: string | undefined;
 	let planSnapshot: ActivityPlanSnapshot = getWorkPlanSnapshot();
+	let backgroundJobs: ActivityBackgroundSubagentJob[] = getBackgroundSubagentJobs();
 	const runTools = new Map<string, ActivityToolItem>();
 	const toolInvalidators = new Map<string, () => void>();
 	let widgetMounted = false;
 	let widgetRequestRender: (() => void) | undefined;
+	let subagentTickTimer: NodeJS.Timeout | undefined;
 
 	const isAntigravityActive = (ctx: ExtensionContext | undefined): boolean =>
 		(activeProvider ?? ctx?.model?.provider) === ANTIGRAVITY_PROVIDER;
@@ -642,6 +723,43 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	const shouldCollapseTools = (): boolean =>
 		mode === "compact" && !isAntigravityActive(currentCtx);
+
+	const shouldCompactThinking = (): boolean =>
+		thinkingMode === "compact" && !isAntigravityActive(currentCtx) && !isSubagentProcess();
+
+	const hasActiveSubagents = (): boolean => {
+		if (backgroundJobs.length > 0) return true;
+		for (const tool of runTools.values()) {
+			if (tool.status === "in_progress" && tool.subagents && tool.subagents.length > 0) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const stopSubagentTicker = () => {
+		if (subagentTickTimer) {
+			clearInterval(subagentTickTimer);
+			subagentTickTimer = undefined;
+		}
+	};
+
+	const syncSubagentTicker = () => {
+		if (widgetMounted && hasActiveSubagents()) {
+			if (!subagentTickTimer) {
+				subagentTickTimer = setInterval(() => {
+					if (!widgetMounted || !hasActiveSubagents()) {
+						stopSubagentTicker();
+						return;
+					}
+					widgetRequestRender?.();
+				}, SUBAGENT_TICK_MS);
+				subagentTickTimer.unref?.();
+			}
+		} else {
+			stopSubagentTicker();
+		}
+	};
 
 	const trackInvalidator = (toolCallId: string, invalidate: () => void) => {
 		if (!toolCallId) return;
@@ -667,6 +785,8 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		steps: planSnapshot.items,
 		activeStepId: planSnapshot.activeId,
 		tools: [...runTools.values()],
+		backgroundJobs,
+		liveThinking,
 	});
 
 	const unmountWidget = (ctx: ExtensionContext | undefined) => {
@@ -675,6 +795,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		}
 		widgetMounted = false;
 		widgetRequestRender = undefined;
+		stopSubagentTicker();
 	};
 
 	const syncUi = (ctx: ExtensionContext | undefined, options?: { touchWorkingMessage?: boolean }) => {
@@ -695,7 +816,12 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			ctx.ui.setWorkingMessage(formatWorkingMessage(state));
 		}
 
-		if (state.steps.length === 0 && state.tools.length === 0) {
+		if (
+			state.steps.length === 0 &&
+			state.tools.length === 0 &&
+			(state.backgroundJobs?.length ?? 0) === 0 &&
+			!state.liveThinking
+		) {
 			unmountWidget(ctx);
 			return;
 		}
@@ -714,14 +840,17 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 						dispose() {
 							widgetMounted = false;
 							widgetRequestRender = undefined;
+							stopSubagentTicker();
 						},
 					};
 				},
 				{ placement: "aboveEditor" },
 			);
+			syncSubagentTicker();
 			return;
 		}
 
+		syncSubagentTicker();
 		widgetRequestRender?.();
 	};
 
@@ -734,12 +863,25 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		syncUi(currentCtx, { touchWorkingMessage: running });
 	});
 
+	const unsubscribeBackgroundJobs = subscribeBackgroundSubagentJobs((jobs) => {
+		backgroundJobs = jobs;
+		syncUi(currentCtx, { touchWorkingMessage: running });
+	});
+
 	pi.registerToolRenderer((toolName, next) => {
 		if (PASSTHROUGH_TOOLS.has(toolName)) {
 			return next();
 		}
 		return createCompactToolRenderer(toolName, next(), shouldCollapseTools, trackInvalidator);
 	});
+
+	if (typeof pi.registerMarkdownTransformer === "function") {
+		pi.registerMarkdownTransformer((markdown, context) => {
+			if (context.messageType !== "assistant-thinking") return markdown;
+			if (!shouldCompactThinking()) return markdown;
+			return formatCompactThinkingMarkdown(markdown, context.isStreaming, context.availableWidth);
+		});
+	}
 
 	pi.registerEntryRenderer<CompactActivityEntryData>(
 		ACTIVITY_ENTRY_TYPE,
@@ -764,7 +906,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			currentCtx = ctx;
 			const arg = args.trim().toLowerCase();
 			if (arg === "status") {
-				ctx.ui.notify(`Activity view: ${mode}`, "info");
+				ctx.ui.notify(`Activity view: ${mode} (thinking: ${thinkingMode})`, "info");
 				return;
 			}
 			let nextMode: ActivityViewMode;
@@ -793,15 +935,61 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerCommand("thinking", {
+		description: "Toggle thinking block display (compact headlines | full | status). Default: compact.",
+		getArgumentCompletions: (prefix) => {
+			const clean = prefix.trim().toLowerCase();
+			return ["compact", "full", "status"]
+				.filter((value) => value.startsWith(clean))
+				.map((value) => ({ value, label: value }));
+		},
+		handler: async (args, ctx) => {
+			currentCtx = ctx;
+			const arg = args.trim().toLowerCase();
+			if (arg === "status") {
+				ctx.ui.notify(`Thinking view: ${thinkingMode}`, "info");
+				return;
+			}
+			let nextMode: ThinkingViewMode;
+			if (!arg) {
+				nextMode = thinkingMode === "compact" ? "full" : "compact";
+			} else if (arg === "compact" || arg === "on" || arg === "headline" || arg === "headlines") {
+				nextMode = "compact";
+			} else if (arg === "full" || arg === "verbose" || arg === "off") {
+				nextMode = "full";
+			} else {
+				ctx.ui.notify(`Unknown option "${arg}". Usage: /thinking [compact | full | status]`, "error");
+				return;
+			}
+
+			if (nextMode !== thinkingMode) {
+				thinkingMode = nextMode;
+				if (ctx.hasUI) {
+					// Re-renders existing AssistantMessageComponents so markdown transformers re-run immediately.
+					ctx.ui.setHiddenThinkingLabel();
+				}
+			}
+			ctx.ui.notify(
+				thinkingMode === "compact"
+					? "Thinking view: compact (1-line thought headlines; /thinking full to expand)"
+					: "Thinking view: full (uncondensed thinking blocks)",
+				"info",
+			);
+		},
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
 		activeProvider = ctx.model?.provider;
 		running = false;
+		liveThinking = undefined;
 		runTools.clear();
 		toolInvalidators.clear();
 		widgetMounted = false;
 		widgetRequestRender = undefined;
+		stopSubagentTicker();
 		syncPlanFromSession(ctx);
+		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
 
@@ -809,8 +997,10 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		currentCtx = ctx;
 		activeProvider = ctx.model?.provider;
 		running = false;
+		liveThinking = undefined;
 		runTools.clear();
 		syncPlanFromSession(ctx);
+		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
 
@@ -819,13 +1009,35 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		activeProvider = event.model?.provider;
 		syncUi(ctx, { touchWorkingMessage: true });
 		invalidateTrackedTools();
+		if (ctx.hasUI) {
+			ctx.ui.setHiddenThinkingLabel();
+		}
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
 		currentCtx = ctx;
 		running = true;
+		liveThinking = undefined;
 		runTools.clear();
 		syncUi(ctx, { touchWorkingMessage: true });
+	});
+
+	pi.on("message_update", async (event, ctx) => {
+		currentCtx = ctx;
+		if (!shouldOwnUi(ctx)) return;
+		const nextThinking = extractLiveThinkingFromMessage(event.message);
+		if (nextThinking !== liveThinking) {
+			liveThinking = nextThinking;
+			syncUi(ctx, { touchWorkingMessage: true });
+		}
+	});
+
+	pi.on("message_end", async (_event, ctx) => {
+		currentCtx = ctx;
+		if (liveThinking !== undefined) {
+			liveThinking = undefined;
+			syncUi(ctx, { touchWorkingMessage: running });
+		}
 	});
 
 	pi.on("tool_execution_start", async (event, ctx) => {
@@ -835,13 +1047,41 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		if (event.toolName === "work_plan" || PASSTHROUGH_TOOLS.has(event.toolName)) return;
 
 		running = true;
+		liveThinking = undefined;
 		runTools.set(event.toolCallId, {
 			id: event.toolCallId,
 			name: event.toolName,
 			kind: classifyToolKind(event.toolName),
 			title: formatToolTitle(event.toolName, event.args, ctx.cwd),
 			status: "in_progress",
+			startedAt: Date.now(),
 		});
+		syncUi(ctx, { touchWorkingMessage: true });
+	});
+
+	pi.on("tool_execution_update", async (event, ctx) => {
+		currentCtx = ctx;
+		if (event.parentToolCallId) return;
+		if (!shouldOwnUi(ctx)) return;
+		if (event.toolName === "work_plan" || PASSTHROUGH_TOOLS.has(event.toolName)) return;
+
+		const children = extractSubagentChildren(event.partialResult?.details);
+		if (!children) return;
+
+		let item = runTools.get(event.toolCallId);
+		if (!item) {
+			item = {
+				id: event.toolCallId,
+				name: event.toolName,
+				kind: classifyToolKind(event.toolName),
+				title: formatToolTitle(event.toolName, event.args, ctx.cwd),
+				status: "in_progress",
+				startedAt: Date.now(),
+			};
+			runTools.set(event.toolCallId, item);
+		}
+		item.subagents = children;
+		item.title = formatSubagentToolTitle(event.toolName, item.title, children);
 		syncUi(ctx, { touchWorkingMessage: true });
 	});
 
@@ -855,17 +1095,24 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
+		const children = extractSubagentChildren(event.result?.details);
 		const existing = runTools.get(event.toolCallId);
 		const status: ActivityToolStatus = event.isError ? "error" : "completed";
 		if (existing) {
 			existing.status = status;
+			if (children) {
+				existing.subagents = children;
+				existing.title = formatSubagentToolTitle(event.toolName, existing.title, children);
+			}
 		} else {
+			const baseTitle = formatToolTitle(event.toolName, undefined, ctx.cwd);
 			runTools.set(event.toolCallId, {
 				id: event.toolCallId,
 				name: event.toolName,
 				kind: classifyToolKind(event.toolName),
-				title: formatToolTitle(event.toolName, undefined, ctx.cwd),
+				title: children ? formatSubagentToolTitle(event.toolName, baseTitle, children) : baseTitle,
 				status,
+				subagents: children,
 			});
 		}
 		syncUi(ctx, { touchWorkingMessage: true });
@@ -877,8 +1124,11 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		const stopReason = lastAssistant && "stopReason" in lastAssistant ? lastAssistant.stopReason : undefined;
 		const unfinishedStatus: ActivityToolStatus =
 			stopReason === "aborted" || stopReason === "error" ? "error" : "completed";
-		const finishedTools = [...runTools.values()].map((tool) => ({
-			...tool,
+		const finishedTools: ActivityToolItem[] = [...runTools.values()].map((tool) => ({
+			id: tool.id,
+			name: tool.name,
+			kind: tool.kind,
+			title: tool.title,
 			status: tool.status === "in_progress" ? unfinishedStatus : tool.status,
 		}));
 		const finishedSteps = planSnapshot.items.map((step) => ({
@@ -887,6 +1137,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		}));
 
 		running = false;
+		liveThinking = undefined;
 		runTools.clear();
 		const own = shouldOwnUi(ctx);
 		syncUi(ctx, { touchWorkingMessage: true });
@@ -901,9 +1152,11 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		unsubscribePlan();
+		unsubscribeBackgroundJobs();
 		setUnifiedActivityWidgetActive(false);
 		unmountWidget(currentCtx);
 		running = false;
+		liveThinking = undefined;
 		runTools.clear();
 		toolInvalidators.clear();
 		currentCtx = undefined;
