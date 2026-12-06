@@ -519,13 +519,21 @@ Python/Poppler, with optional macOS OCR. Indexing does not verify edition or
 completeness. [KB storage and ingestion](knowledge/software-engineering/README.md)
 · [KB tools](extensions/software-kb/index.ts).
 
-### Frontend design guidance
+### Frontend design and website copy
 
 [frontend-design](skills/frontend-design/SKILL.md) guides distinctive interface
 implementation; [impeccable](skills/impeccable/SKILL.md) covers design critique,
 accessibility, layout, motion, and polish. They are agent instructions and
 references, not a running frontend builder; implementation and visual checks
 still need the target app's tools.
+
+[website-copy](skills/website-copy/SKILL.md) covers the words on a marketing page:
+positioning, headline and lede options with a recommendation, editing passes, and an
+AI-phrasing blacklist. It reads the same `PRODUCT.md` / `DESIGN.md` context, keeps
+every surface that repeats a line (heading, title, description, social image) in
+sync, and is adapted from the MIT-licensed
+[marketingskills](skills/website-copy/third_party/marketingskills/NOTICE.md) library.
+Unsupported claims are flagged instead of written.
 
 ### PowerPoint creation and previews
 

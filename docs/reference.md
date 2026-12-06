@@ -513,6 +513,7 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
 - `skills/handoff` — writes a structured continuation handoff for a fresh Pi session
 - `skills/panel` — orchestrates `/panel` second-opinion, image-capable delegation, and multi-model compare workflows using `panel_select` plus `subagent_run` / `subagent_parallel` with the `panelist` agent
 - `skills/resume-handoff` — resumes from the most recent handoff file and verifies current repo state before continuing
+- `skills/website-copy` — workshops and edits marketing-page copy (positioning, headlines, ledes, CTAs, metadata) from the project's `PRODUCT.md`, keeps repeated surfaces in sync, and checks for AI-sounding phrasing
 
 ## Shared vs local-only setup
 
