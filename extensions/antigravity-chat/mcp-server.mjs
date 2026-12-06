@@ -20,6 +20,9 @@ const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhig
 const ANTIGRAVITY_MODEL_RE = /^antigravity(?:[:/]|$)/i;
 const ANTHROPIC_CLAUDE_RE = /^anthropic\/(claude-.+)$/i;
 const CLAUDE_BRIDGE_RE = /^claude-bridge\//i;
+// Launcher shortcuts that are not launcher.json routes: `pi claude` and `pi fable|opus|sonnet|haiku`
+// (newest claude-bridge model of that family). The launcher resolves or rejects them itself.
+const CLAUDE_SHORTCUTS = new Set(["claude", "fable", "opus", "sonnet", "haiku"]);
 
 const TOOLS = [
 	{
@@ -59,13 +62,13 @@ const TOOLS = [
 	},
 	{
 		name: "ask_pi_model",
-		description: "Run a one-shot prompt against another Pi model or launcher alias (such as `openai`, `qwen`, `claude-bridge/claude-opus-5-5`, or `openai/gpt-5.4`) via headless Pi with no tools or session history. Antigravity models are rejected to prevent recursion.",
+		description: "Run a one-shot prompt against another Pi model or launcher alias (such as `openai`, `qwen`, `fable`, `claude-bridge/claude-opus-5-5`, or `openai/gpt-5.4`) via headless Pi with no tools or session history. Antigravity models are rejected to prevent recursion.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				model: {
 					type: "string",
-					description: "Model ID containing `/` (passed to `--model`) or a Pi launcher alias without `/` (for example `openai`, `qwen`). Antigravity models are blocked.",
+					description: "Model ID containing `/` (passed to `--model`) or a Pi launcher alias without `/` (for example `openai`, `qwen`, or `fable`/`opus`/`sonnet`/`haiku` for the newest claude-bridge model of that family). Antigravity models are blocked.",
 				},
 				prompt: {
 					type: "string",
@@ -194,10 +197,11 @@ function resolvePiInvocation({ model, prompt, thinking }, env = process.env) {
 		};
 	}
 
-	if (resolvedModel.toLowerCase() === "claude") {
+	const shortcut = resolvedModel.toLowerCase();
+	if (CLAUDE_SHORTCUTS.has(shortcut)) {
 		return {
-			resolvedModel: "claude",
-			argv: ["claude", ...common, ...thinkingArgs, prompt],
+			resolvedModel: shortcut,
+			argv: [shortcut, ...common, ...thinkingArgs, prompt],
 			env: childEnv,
 		};
 	}
@@ -205,7 +209,7 @@ function resolvePiInvocation({ model, prompt, thinking }, env = process.env) {
 	const routes = readLauncherRoutes(env);
 	if (routes !== undefined) {
 		if (!routes.includes(resolvedModel)) {
-			const sample = ["claude", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
+			const sample = ["claude", "fable", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
 			throw new Error(
 				`Unknown Pi alias ${JSON.stringify(resolvedModel)}. Use a configured alias (${sample}) or an explicit provider/model (for example \`claude-bridge/claude-opus-5-5\` or \`openai/gpt-5.4\`).`,
 			);

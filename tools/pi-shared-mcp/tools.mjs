@@ -60,9 +60,9 @@ export const TOOL_DEFINITIONS = [
 	{
 		name: "ask_pi_model",
 		profile: "session",
-		description: "One-shot prompt to another Pi model or launcher alias (e.g. `openai`, `claude-bridge/claude-opus-5-5`) via headless Pi with no tools or history. Antigravity models are rejected.",
+		description: "One-shot prompt to another Pi model or launcher alias (e.g. `openai`, `fable`, `claude-bridge/claude-opus-5-5`) via headless Pi with no tools or history. Antigravity models are rejected.",
 		inputSchema: object({
-			model: str("provider/model (passed to --model) or a Pi launcher alias."),
+			model: str("provider/model (passed to --model), a Pi launcher alias, or claude/fable/opus/sonnet/haiku."),
 			prompt: str(),
 			thinking: oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
 		}, ["model", "prompt"]),

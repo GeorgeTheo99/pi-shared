@@ -66,7 +66,7 @@ const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i;
 export const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
 	"This session is hosted inside Pi with a `pi-session` MCP server.",
 	"- `memory_read` / `memory_write`: the user's curated machine-local Pi project memory for this repository (durable, non-derivable facts only; never secrets).",
-	"- `ask_pi_model`: when the user asks to consult another Pi model (for example `pi openai`, `pi qwen`, or `provider/model` such as `claude-bridge/claude-opus-5-5`).",
+	"- `ask_pi_model`: when the user asks to consult another Pi model (for example `pi openai`, `pi qwen`, `pi fable`, or `provider/model` such as `claude-bridge/claude-opus-5-5`).",
 	"- `pi_peers` (when listed): other live Pi sessions on this machine.",
 	"- pi-shared tools and the user's shared preferences come from the `pi-shared` Antigravity customizations when installed.",
 ].join("\n");

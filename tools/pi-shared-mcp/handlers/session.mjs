@@ -18,6 +18,9 @@ export const VALID_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh
 const ANTIGRAVITY_MODEL_RE = /^antigravity(?:[:/]|$)/i;
 const ANTHROPIC_CLAUDE_RE = /^anthropic\/(claude-.+)$/i;
 const CLAUDE_BRIDGE_RE = /^claude-bridge\//i;
+// Launcher shortcuts that are not launcher.json routes: `pi claude` and `pi fable|opus|sonnet|haiku`
+// (newest claude-bridge model of that family). The launcher resolves or rejects them itself.
+const CLAUDE_SHORTCUTS = new Set(["claude", "fable", "opus", "sonnet", "haiku"]);
 
 const optionalString = (value) => (typeof value === "string" ? value : undefined);
 
@@ -131,14 +134,15 @@ export function resolvePiInvocation({ model, prompt, thinking }, env = process.e
 		return { resolvedModel, argv: [...common, "--model", resolvedModel, ...thinkingArgs, prompt], env: childEnv };
 	}
 
-	if (resolvedModel.toLowerCase() === "claude") {
-		return { resolvedModel: "claude", argv: ["claude", ...common, ...thinkingArgs, prompt], env: childEnv };
+	const shortcut = resolvedModel.toLowerCase();
+	if (CLAUDE_SHORTCUTS.has(shortcut)) {
+		return { resolvedModel: shortcut, argv: [shortcut, ...common, ...thinkingArgs, prompt], env: childEnv };
 	}
 
 	const routes = readLauncherRoutes(env);
 	if (routes !== undefined) {
 		if (!routes.includes(resolvedModel)) {
-			const sample = ["claude", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
+			const sample = ["claude", "fable", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
 			throw new Error(
 				`Unknown Pi alias ${JSON.stringify(resolvedModel)}. Use a configured alias (${sample}) or an explicit provider/model (for example \`claude-bridge/claude-opus-5-5\` or \`openai/gpt-5.4\`).`,
 			);

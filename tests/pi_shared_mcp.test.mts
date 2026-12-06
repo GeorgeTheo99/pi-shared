@@ -325,6 +325,8 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 	assert.equal(text(alias), "answer:openai|-p|--no-session|--no-tools|--no-context-files|check alias");
 	const claude = await server.call("ask_pi_model", { model: "claude", prompt: "check claude" });
 	assert.equal(text(claude), "answer:claude|-p|--no-session|--no-tools|--no-context-files|check claude");
+	const fable = await server.call("ask_pi_model", { model: "Fable", prompt: "check family" });
+	assert.equal(text(fable), "answer:fable|-p|--no-session|--no-tools|--no-context-files|check family");
 	const bridged = await server.call("ask_pi_model", { model: "anthropic/claude-opus-5-5", prompt: "check bridge" });
 	assert.equal(text(bridged), "answer:-p|--no-session|--no-tools|--no-context-files|--model|claude-bridge/claude-opus-5-5|check bridge");
 
@@ -338,7 +340,7 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 	assert.match(text(failed), /Pi \(openai\) failed \(exit code 3\): boom/);
 
 	const calls = readJsonLines(record);
-	assert.equal(calls.length, 5);
+	assert.equal(calls.length, 6);
 	assert.ok(calls.every((call) => call.noNest === "1" && call.cwd === projectDir));
 });
 
