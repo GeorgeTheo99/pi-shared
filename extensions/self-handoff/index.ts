@@ -20,6 +20,7 @@ import {
 	inspectChildHandoffOrientation,
 	inspectOrientationOutcome,
 	inspectSelfHandoffRecords,
+	isHandoffThinkingLevel,
 	isOrientationKickoff,
 	latestCustomEntryData,
 	latestGoalState,
@@ -737,6 +738,113 @@ function notify(
 	if (ctx.hasUI) ctx.ui.notify(message, level);
 }
 
+function captureOriginModel(ctx: ExtensionContext) {
+	if (
+		typeof ctx.model?.provider === "string" &&
+		ctx.model.provider.length > 0 &&
+		typeof ctx.model?.id === "string" &&
+		ctx.model.id.length > 0
+	) {
+		return { provider: ctx.model.provider, id: ctx.model.id };
+	}
+	return undefined;
+}
+
+function captureOriginThinkingLevel(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+) {
+	const raw =
+		ctx.thinkingLevel ??
+		(typeof pi.getThinkingLevel === "function"
+			? pi.getThinkingLevel()
+			: undefined);
+	return isHandoffThinkingLevel(raw) ? raw : undefined;
+}
+
+async function restoreHandoffModelSelection(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+) {
+	const orientation = inspectChildHandoffOrientation(
+		ctx.sessionManager.getEntries(),
+		ctx.sessionManager.getBranch(),
+		ctx.sessionManager.getSessionId(),
+		ctx.sessionManager.getSessionFile(),
+	);
+	if (orientation.status !== "pending" || orientation.phase !== "orienting") {
+		return;
+	}
+	const { originModel, originThinkingLevel } = orientation.record.request;
+	if (!originModel && !originThinkingLevel) return;
+
+	let modelRestored = true;
+	if (
+		originModel &&
+		(!ctx.model ||
+			ctx.model.provider !== originModel.provider ||
+			ctx.model.id !== originModel.id)
+	) {
+		const targetModel =
+			typeof ctx.modelRegistry?.find === "function"
+				? ctx.modelRegistry.find(originModel.provider, originModel.id)
+				: undefined;
+		const fallbackLabel = ctx.model
+			? `${ctx.model.provider}/${ctx.model.id}`
+			: "the default model";
+		if (!targetModel) {
+			modelRestored = false;
+			if (ctx.hasUI) {
+				ctx.ui.notify(
+					`Could not restore model ${originModel.provider}/${originModel.id} in the handoff session; staying on ${fallbackLabel}.`,
+					"warning",
+				);
+			}
+		} else if (typeof pi.setModel === "function") {
+			try {
+				const applied = await pi.setModel(targetModel);
+				if (!applied) {
+					modelRestored = false;
+					if (ctx.hasUI) {
+						ctx.ui.notify(
+							`Could not restore model ${originModel.provider}/${originModel.id} in the handoff session (provider auth unavailable); staying on ${fallbackLabel}.`,
+							"warning",
+						);
+					}
+				}
+			} catch (error) {
+				modelRestored = false;
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Could not restore model ${originModel.provider}/${originModel.id} in the handoff session: ${errorMessage(error)}.`,
+						"warning",
+					);
+				}
+			}
+		}
+	}
+
+	if (
+		modelRestored &&
+		originThinkingLevel &&
+		typeof pi.setThinkingLevel === "function"
+	) {
+		const currentThinkingLevel = captureOriginThinkingLevel(pi, ctx);
+		if (currentThinkingLevel !== originThinkingLevel) {
+			try {
+				pi.setThinkingLevel(originThinkingLevel);
+			} catch (error) {
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Could not restore thinking level "${originThinkingLevel}" in the handoff session: ${errorMessage(error)}.`,
+						"warning",
+					);
+				}
+			}
+		}
+	}
+}
+
 export default function selfHandoffExtension(pi: ExtensionAPI) {
 	let commandRunning = false;
 	let activeAttemptId: string | undefined;
@@ -744,6 +852,9 @@ export default function selfHandoffExtension(pi: ExtensionAPI) {
 	let parentInvalidated = false;
 
 	pi.on("session_start", async (event, ctx) => {
+		if (event.reason === "new") {
+			await restoreHandoffModelSelection(pi, ctx);
+		}
 		// A fresh child is rebound after setup and before withSession. Its "new"
 		// event is not an interrupted-session recovery and must not mutate the
 		// single received record that the ownership check validates.
@@ -1434,12 +1545,16 @@ export default function selfHandoffExtension(pi: ExtensionAPI) {
 				}
 
 				const parentSession = originSessionFile;
+				const originModel = captureOriginModel(ctx);
+				const originThinkingLevel = captureOriginThinkingLevel(pi, ctx);
 				request = {
 					version: 1,
 					id: attemptId,
 					createdAt: Date.now(),
 					originSessionId: sessionId,
 					originSessionFile: parentSession,
+					...(originModel ? { originModel } : {}),
+					...(originThinkingLevel ? { originThinkingLevel } : {}),
 					contextNonce: randomUUID(),
 					goalTransferred: transfer.goal !== undefined,
 					goalId: transfer.goal?.id,

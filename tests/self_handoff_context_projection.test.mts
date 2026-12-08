@@ -137,6 +137,7 @@ test("handoff and summary status use canonical context, with stock old-SDK fallb
 		const aiEntry = [join(sdkDir, "node_modules/@earendil-works/pi-ai/dist/index.js"), join(sdkDir, "../pi-ai/dist/index.js")].find(file => existsSync(file));
 		assert.ok(aiEntry, "installed SDK dependency missing: @earendil-works/pi-ai");
 		const ai = await import(pathToFileURL(aiEntry).href);
+		sdk.initTheme?.();
 		const runtime = await sdk.ModelRuntime.create({ credentials: new ai.InMemoryCredentialStore(),
 			modelsPath: join(directory, "models.json"), modelsStorePath: join(directory, "models-store.json"), allowModelNetwork: false });
 		runtime.registerProvider("claude-bridge", {
@@ -253,5 +254,232 @@ test("handoff and summary status use canonical context, with stock old-SDK fallb
 		assert.equal(session.getEntry(id).message.content[0].text, raw.content[0].text);
 		session.branch(beforeEdits);
 		assert.match(await (await summaryHarness(session)).status(), /summaries: 1;/);
+	});
+
+	await t.test(`stock ${manifest.version}: real AgentSessionRuntime.newSession preserves mid-session model and thinking level`, async (t) => {
+		if (
+			typeof sdk.createAgentSessionRuntime !== "function" ||
+			typeof sdk.createAgentSessionServices !== "function" ||
+			typeof sdk.createAgentSessionFromServices !== "function"
+		) {
+			return t.skip("Selected old SDK lacks AgentSessionRuntime");
+		}
+		const aiEntry = [
+			join(sdkDir, "node_modules/@earendil-works/pi-ai/dist/index.js"),
+			join(sdkDir, "../pi-ai/dist/index.js"),
+		].find((file) => existsSync(file));
+		assert.ok(aiEntry, "installed SDK dependency missing: @earendil-works/pi-ai");
+		const ai = await import(pathToFileURL(aiEntry).href);
+		sdk.initTheme?.();
+
+		const runtimeDir = join(directory, "runtime-handoff");
+		const sessionsDir = join(runtimeDir, "sessions");
+		const agentDir = join(runtimeDir, "agent");
+		const streamedModels: Array<{ id: string; reasoning?: string }> = [];
+		const settingsManager = sdk.SettingsManager.inMemory({
+			packages: [],
+			defaultProvider: "handoff-fixture",
+			defaultModel: "model-a",
+			defaultThinkingLevel: "low",
+		});
+
+		const registerFixtureProvider = (modelRuntime: any) => {
+			modelRuntime.registerProvider("handoff-fixture", {
+				baseUrl: "handoff-fixture",
+				apiKey: "fixture-key",
+				api: "handoff-fixture",
+				models: [
+					{
+						id: "model-a",
+						name: "Model A",
+						reasoning: true,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 8_000,
+					},
+					{
+						id: "model-b",
+						name: "Model B",
+						reasoning: true,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 8_000,
+					},
+				],
+				streamSimple: (model: any, context: any, options: any) => {
+					const isGeneration = options?.cacheRetention === "none";
+					if (!isGeneration) {
+						streamedModels.push({ id: model.id, reasoning: options?.reasoning });
+					}
+					const text = isGeneration
+						? "## Exact next action\nContinue with model-b."
+						: "## Handoff summary\nReady on model-b.\n\n## Proposed next steps\n1. Continue work.\n\nReply Proceed or provide adjustments.";
+					const stream = ai.createAssistantMessageEventStream();
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							content: [{ type: "text", text }],
+							stopReason: "stop",
+							timestamp: Date.now(),
+							usage: {
+								input: 1,
+								output: 1,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 2,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+						},
+					});
+					stream.end();
+					return stream;
+				},
+			});
+		};
+
+		const createRuntime = async (opts: any) => {
+			const modelRuntime = await sdk.ModelRuntime.create({
+				credentials: new ai.InMemoryCredentialStore(),
+				modelsPath: join(agentDir, "models.json"),
+				modelsStorePath: join(agentDir, "models-store.json"),
+				allowModelNetwork: false,
+			});
+			registerFixtureProvider(modelRuntime);
+			await modelRuntime.refresh({ allowNetwork: false });
+			const services = await sdk.createAgentSessionServices({
+				cwd: opts.cwd,
+				agentDir: opts.agentDir,
+				settingsManager,
+				modelRuntime,
+				resourceLoaderOptions: {
+					additionalExtensionPaths: [resolve("extensions", "self-handoff", "index.ts")],
+					noContextFiles: true,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+				},
+			});
+			const startupModel = modelRuntime.getModel("handoff-fixture", "model-a");
+			assert.ok(startupModel);
+			const created = await sdk.createAgentSessionFromServices({
+				services,
+				sessionManager: opts.sessionManager,
+				sessionStartEvent: opts.sessionStartEvent,
+				model: startupModel,
+				thinkingLevel: "low",
+			});
+			return { ...created, services, diagnostics: [] };
+		};
+
+		const initialSessionManager = sdk.SessionManager.create(directory, sessionsDir);
+		initialSessionManager.appendMessage({ role: "user", content: "Initial turn", timestamp: 1 });
+		initialSessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Initial reply" }],
+			api: "handoff-fixture",
+			provider: "handoff-fixture",
+			model: "model-a",
+			stopReason: "stop",
+			timestamp: 2,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		});
+
+		const runtime = await sdk.createAgentSessionRuntime(createRuntime, {
+			cwd: directory,
+			agentDir,
+			sessionManager: initialSessionManager,
+		});
+		const notifications: string[] = [];
+		const bindSession = async (session: any) => {
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: {
+					notify: (msg: string) => notifications.push(msg),
+					custom: (render: any) =>
+						new Promise((resolveCustom) => {
+							let component: any;
+							let finished = false;
+							component = render(
+								{ requestRender: () => {} },
+								{ fg: (_color: string, text: string) => text },
+								{},
+								(result: unknown) => {
+									finished = true;
+									component?.dispose?.();
+									resolveCustom(result);
+								},
+							);
+							if (finished) component?.dispose?.();
+						}),
+					editor: async (_title: string, prefill: string) => prefill,
+					setEditorText: () => {},
+				},
+				commandContextActions: {
+					waitForIdle: () => session.waitForIdle(),
+					newSession: (options: any) => runtime.newSession(options),
+					fork: (entryId: string, options: any) => runtime.fork(entryId, options),
+					navigateTree: (targetId: string, options: any) => session.navigateTree(targetId, options),
+					switchSession: (path: string, options: any) => runtime.switchSession(path, options),
+					reload: () => session.reload(),
+				},
+			});
+		};
+		runtime.setRebindSession(bindSession);
+		await bindSession(runtime.session);
+
+		try {
+			assert.equal(runtime.session.model?.id, "model-a");
+			assert.equal(runtime.session.thinkingLevel, "low");
+
+			// Switch mid-session without persisting as global default.
+			const modelB = runtime.services.modelRuntime.getModel("handoff-fixture", "model-b");
+			assert.ok(modelB);
+			await runtime.session.setModel(modelB, { persist: false });
+			runtime.session.setThinkingLevel("high", { persist: false });
+			assert.equal(runtime.session.model?.id, "model-b");
+			assert.equal(runtime.session.thinkingLevel, "high");
+
+			const parentFile = runtime.session.sessionFile;
+			await runtime.session.prompt("/self-handoff Preserve switched model");
+			await runtime.session.waitForIdle();
+
+			assert.notEqual(
+				runtime.session.sessionFile,
+				parentFile,
+				`handoff should create a fresh child session (notifications: ${notifications.join("; ")})`,
+			);
+			assert.equal(runtime.session.model?.provider, "handoff-fixture");
+			assert.equal(runtime.session.model?.id, "model-b", `expected model-b; notifications: ${notifications.join("; ")}`);
+			assert.equal(runtime.session.thinkingLevel, "high");
+			assert.equal(streamedModels.length, 1, "orientation turn should have streamed once");
+			assert.equal(streamedModels[0].id, "model-b");
+			assert.equal(streamedModels[0].reasoning, "high");
+
+			const modelChanges = runtime.session.sessionManager
+				.getEntries()
+				.filter((entry: any) => entry.type === "model_change");
+			assert.equal(modelChanges.at(-1)?.modelId, "model-b");
+			const thinkingChanges = runtime.session.sessionManager
+				.getEntries()
+				.filter((entry: any) => entry.type === "thinking_level_change");
+			assert.equal(thinkingChanges.at(-1)?.thinkingLevel, "high");
+			assert.equal(settingsManager.getDefaultModel(), "model-a", "handoff must not mutate global default model");
+		} finally {
+			await runtime.dispose();
+		}
 	});
 });

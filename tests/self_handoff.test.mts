@@ -636,6 +636,60 @@ test("malformed handoff records are rejected before they can name a parent path"
 	);
 });
 
+test("origin model and thinking level round-trip, validate, and enforce request identity", () => {
+	const withModel = request({
+		originModel: { provider: "anthropic", id: "claude-sonnet-4-6" },
+		originThinkingLevel: "high",
+	});
+	const received = makeHandoffRecord(withModel, "received", {
+		targetSessionFile: "/tmp/child.jsonl",
+		targetSessionId: "child-session",
+	});
+	const parsed = latestSelfHandoffRecord([
+		custom(SELF_HANDOFF_STATE_TYPE, received),
+	]);
+	assert.deepEqual(parsed?.request.originModel, {
+		provider: "anthropic",
+		id: "claude-sonnet-4-6",
+	});
+	assert.equal(parsed?.request.originThinkingLevel, "high");
+
+	// Malformed model ref or unknown thinking level is rejected.
+	const badModel = makeHandoffRecord(withModel, "prepared");
+	(badModel.request as any).originModel = { provider: "", id: "claude-sonnet-4-6" };
+	assert.equal(
+		latestSelfHandoffRecord([custom(SELF_HANDOFF_STATE_TYPE, badModel)]),
+		undefined,
+	);
+
+	const badThinking = makeHandoffRecord(withModel, "prepared");
+	(badThinking.request as any).originThinkingLevel = "turbo";
+	assert.equal(
+		latestSelfHandoffRecord([custom(SELF_HANDOFF_STATE_TYPE, badThinking)]),
+		undefined,
+	);
+
+	// Changing originModel or originThinkingLevel for the same request ID conflicts.
+	const changedModel = request({
+		originModel: { provider: "openai", id: "gpt-5.4" },
+		originThinkingLevel: "high",
+	});
+	const conflict = reduceSelfHandoffRequest(
+		[
+			custom(SELF_HANDOFF_STATE_TYPE, received),
+			custom(
+				SELF_HANDOFF_STATE_TYPE,
+				makeHandoffRecord(changedModel, "awaiting_user", {
+					targetSessionFile: "/tmp/child.jsonl",
+					targetSessionId: "child-session",
+				}),
+			),
+		],
+		withModel,
+	);
+	assert.match(conflict.conflict ?? "", /request identity changed/);
+});
+
 test("ownership lock serializes parent finalization and reclaim", () => {
 	const directory = mkdtempSync(join(tmpdir(), "self-handoff-lock-"));
 	const sessionFile = join(directory, "parent.jsonl");

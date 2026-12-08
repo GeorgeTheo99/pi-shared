@@ -44,12 +44,47 @@ export type SelfHandoffStatus =
 	| "cancelled"
 	| "failed";
 
+export type SelfHandoffThinkingLevel =
+	| "off"
+	| "minimal"
+	| "low"
+	| "medium"
+	| "high"
+	| "xhigh"
+	| "max";
+
+const HANDOFF_THINKING_LEVELS = new Set<SelfHandoffThinkingLevel>([
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+]);
+
+export function isHandoffThinkingLevel(
+	value: unknown,
+): value is SelfHandoffThinkingLevel {
+	return (
+		typeof value === "string" &&
+		HANDOFF_THINKING_LEVELS.has(value as SelfHandoffThinkingLevel)
+	);
+}
+
+export type SelfHandoffModelRef = {
+	provider: string;
+	id: string;
+};
+
 export type SelfHandoffRequest = {
 	version: 1;
 	id: string;
 	createdAt: number;
 	originSessionId: string;
 	originSessionFile: string;
+	originModel?: SelfHandoffModelRef;
+	originThinkingLevel?: SelfHandoffThinkingLevel;
 	contextNonce: string;
 	kickoffHash?: string;
 	goalTransferred: boolean;
@@ -295,6 +330,16 @@ const HANDOFF_STATUSES = new Set<SelfHandoffStatus>([
 	"failed",
 ]);
 
+function validModelRef(value: unknown): value is SelfHandoffModelRef {
+	return (
+		isRecord(value) &&
+		typeof value.provider === "string" &&
+		value.provider.length > 0 &&
+		typeof value.id === "string" &&
+		value.id.length > 0
+	);
+}
+
 function parseSelfHandoffRecord(value: unknown): SelfHandoffRecord | undefined {
 	if (!isRecord(value) || value.version !== 1 || !isRecord(value.request))
 		return undefined;
@@ -308,6 +353,10 @@ function parseSelfHandoffRecord(value: unknown): SelfHandoffRecord | undefined {
 		request.originSessionId.length === 0 ||
 		typeof request.originSessionFile !== "string" ||
 		request.originSessionFile.length === 0 ||
+		(request.originModel !== undefined &&
+			!validModelRef(request.originModel)) ||
+		(request.originThinkingLevel !== undefined &&
+			!isHandoffThinkingLevel(request.originThinkingLevel)) ||
 		typeof request.contextNonce !== "string" ||
 		request.contextNonce.length < 16 ||
 		(request.kickoffHash !== undefined &&
@@ -394,6 +443,9 @@ export function sameSelfHandoffRequest(
 		left.createdAt === right.createdAt &&
 		left.originSessionId === right.originSessionId &&
 		left.originSessionFile === right.originSessionFile &&
+		left.originModel?.provider === right.originModel?.provider &&
+		left.originModel?.id === right.originModel?.id &&
+		left.originThinkingLevel === right.originThinkingLevel &&
 		left.contextNonce === right.contextNonce &&
 		left.kickoffHash === right.kickoffHash &&
 		left.goalTransferred === right.goalTransferred &&
