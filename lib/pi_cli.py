@@ -14,6 +14,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {"install", "remove", "uninstall", "update", "list", "config", "auth", "setup", "help", "version"}
+CLAUDE_FAMILIES = ("fable", "opus", "sonnet", "haiku")
+CLAUDE_SUBCOMMANDS = {"install", "remove", "uninstall", "list", "config", "auth", "mcp"}
+ANTHROPIC_ENV_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                      "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+OPENAI_ENV_KEYS = ("OPENAI_API_KEY", "OPENAI_BASE_URL")
 VALUES = {"--aliases", "--models-out", "--provider-name", "--gateway-url", "--gateway-api-key",
           "--pi-agent-dir", "--omlx-status", "--omlx-status-url", "--shared-dir"}
 FLAGS = {"--direct-launchers", "--no-direct-launchers", "--allow-empty-catalog", "--direct-only",
@@ -198,26 +203,81 @@ def loads_claude_bridge(profile):
 
 
 def claude_shortcut_route(model, env=None):
-    """Auto-route a removed Claude model shortcut through claude-bridge when loaded.
+    """Auto-route a removed Claude model shortcut through claude-bridge when loaded
+    in the active/unified profile (~/.pi/agent).
 
-    Never falls back to Pi's native anthropic provider under --claude-bridge-only.
+    Never falls back to Pi's native anthropic provider under --claude-bridge-only,
+    and never redirects into the retired isolated ~/.pi-claude/agent profile.
     """
     if not model:
         return None
     source = os.environ if env is None else env
     home = Path(source["HOME"]).expanduser() if source.get("HOME") else Path.home()
     explicit = (source.get("PI_CODING_AGENT_DIR") or "").strip()
-    if explicit:
-        if loads_claude_bridge(explicit):
-            return {"provider": "claude-bridge", "model": model, "profile": None, "gateway": False}
-        return None
-    default_profile = home / ".pi/agent"
-    if loads_claude_bridge(default_profile):
+    profile = Path(explicit).expanduser() if explicit else home / ".pi/agent"
+    if loads_claude_bridge(profile):
         return {"provider": "claude-bridge", "model": model, "profile": None, "gateway": False}
-    bridge_profile = home / ".pi-claude/agent"
-    if loads_claude_bridge(bridge_profile):
-        return {"provider": "claude-bridge", "model": model, "profile": str(bridge_profile), "gateway": False}
     return None
+
+
+def claude_bridge_models(executable, profile, env):
+    """List available claude-bridge model IDs from the active profile offline."""
+    probe_env = {**env, "PI_CODING_AGENT_DIR": str(Path(profile).expanduser())}
+    for key in ANTHROPIC_ENV_KEYS:
+        probe_env.pop(key, None)
+    try:
+        result = subprocess.run(
+            [executable, "--offline", "--no-approve", "--no-mcp", "--list-models", "claude-bridge"],
+            env=probe_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("pi claude: timed out listing claude-bridge models") from exc
+    if result.returncode != 0:
+        raise ValueError("pi claude: could not list models from the Pi runtime; check pi --version")
+    models = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "claude-bridge":
+            models.append(parts[1])
+    return models
+
+
+def pick_claude_model(models, *, family=None, saved_default=None):
+    """Select the newest model of `family`, or the saved/first claude-bridge model."""
+    if family:
+        pattern = re.compile(rf"^claude-{re.escape(family)}-(\d+)(?:-(\d+))?$")
+        matches = []
+        for model in models:
+            match = pattern.match(model)
+            if match:
+                matches.append(((int(match.group(1)), int(match.group(2) or 0)), model))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0])
+        return matches[-1][1]
+    if saved_default and saved_default.get("provider") == "claude-bridge" and saved_default.get("model") in models:
+        return saved_default["model"]
+    return models[0] if models else None
+
+
+def claude_missing_error(shortcut, profile, env):
+    home = Path(env["HOME"]).expanduser() if env.get("HOME") else Path.home()
+    legacy = home / ".pi-claude/agent"
+    legacy_hint = ""
+    if not env.get("PI_CODING_AGENT_DIR") and loads_claude_bridge(legacy):
+        legacy_hint = " (the isolated ~/.pi-claude/agent profile was retired so /model can switch across all providers)"
+    return (f"pi {shortcut}: pi-claude-bridge is not installed in {profile}{legacy_hint}. "
+            f"Run: pi claude install npm:pi-claude-bridge@0.11.0")
+
+
+def claude_route(config, env=None):
+    """Direct claude-bridge listing entry when the unified profile loads pi-claude-bridge."""
+    source = os.environ if env is None else env
+    home = Path(source["HOME"]).expanduser() if source.get("HOME") else Path.home()
+    profile = Path(source.get("PI_CODING_AGENT_DIR") or home / ".pi/agent").expanduser()
+    if "claude" in config["routes"] or not loads_claude_bridge(profile):
+        return None
+    return {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
 
 
 def removed_claude_shortcut(config, alias):
@@ -324,7 +384,8 @@ def initialize_direct(path, preference=None, check=False):
 
 def refresh(path, config, check=False, *, write=True):
     """Re-render both outputs in memory; models.json changes only in the generated provider."""
-    from pi_catalog import merge_models, render_models, resolve_gateway_api_key, _load_omlx_status
+    from pi_catalog import (merge_models, provider_digest, render_models,
+                            resolve_gateway_api_key, _load_omlx_status)
     gen = config["generation"]
     values = generation_values(gen["args"])
     if "--direct-only" in values:
@@ -363,7 +424,7 @@ def refresh(path, config, check=False, *, write=True):
                                    gateway_url=values["--gateway-url"], gateway_api_key=values["--gateway-api-key"],
                                    omlx_status=status, claude_bridge_only="--claude-bridge-only" in values),
                                    values["--provider-name"])
-            expected = digest(content.encode())
+            expected = provider_digest(content, values["--provider-name"]) or "unmanaged"
     updated = make_config(aliases, gen["args"], status, expected, digest(raw), config.get("defaultProfile"))
     changed = updated != config or (content is not None and content.encode() != old)
     if check:
@@ -403,8 +464,12 @@ def enable_gateway(path, args, *, check=False):
         if flag in target_values and Path(target_values[flag]).resolve() == path.resolve():
             raise ValueError("Launcher input/output paths overlap")
     models = Path(target_values["--models-out"])
-    if models.exists() or models.is_symlink():
-        raise ValueError("Refusing to adopt an existing models output while adding a gateway; select a new dedicated profile")
+    if models.is_symlink():
+        raise ValueError("Refusing to write gateway models through a symlinked models.json")
+    if models.exists():
+        existing = json.loads(read_owned(models) or b"{}")
+        if not isinstance(existing, dict) or not isinstance(existing.get("providers", {}), dict):
+            raise ValueError("Existing models.json must be a JSON object with a providers object")
     candidate = make_config({}, args, {}, "unmanaged", digest(b""))
     updated = refresh(path, candidate, write=not check)
     if not check:
@@ -425,6 +490,7 @@ def configure(path, overrides):
         initialize_direct(path, preference=overrides == ["--direct-launchers"])
         return
     original_models = values.get("--models-out")
+    original_agent_dir = values.get("--pi-agent-dir")
     i = 0
     while i < len(overrides):
         flag = overrides[i]
@@ -459,8 +525,12 @@ def configure(path, overrides):
     args = [part for flag, value in values.items() for part in ([flag] if value is True else [flag, value])]
     generation_values(args)
     output = values.get("--models-out")
+    if output and Path(output).is_symlink():
+        raise ValueError("Refusing to write gateway models through a symlinked models.json")
     if output and (not original_models or Path(output).resolve() != Path(original_models).resolve()) and Path(output).exists():
-        raise ValueError("Refusing to adopt an existing different models output; reconcile it with pi-catalog explicitly")
+        existing = json.loads(read_owned(Path(output)) or b"{}")
+        if not isinstance(existing, dict) or not isinstance(existing.get("providers", {}), dict):
+            raise ValueError("Existing models.json must be a JSON object with a providers object")
     with tempfile.TemporaryDirectory(prefix="pi-cli-configure-") as directory:
         cache = Path(directory) / "status.json"
         cache.write_text(json.dumps({"models": [{"id": key, **row} for key, row in config["generation"]["status"].items()]}))
@@ -469,6 +539,11 @@ def configure(path, overrides):
         result = render([*args, *bridge, "--cli-out", str(path), "--offline", "--status-cache", str(cache), "--quiet"])
     if result:
         raise ValueError("CLI configuration rendering failed")
+    new_agent_dir = values.get("--pi-agent-dir")
+    if original_agent_dir and new_agent_dir != original_agent_dir and config.get("defaultProfile") == original_agent_dir:
+        updated = load_config(path)
+        updated["defaultProfile"] = new_agent_dir
+        atomic_write(path, dump(updated))
 
 
 # Inspect only actual option tokens, not option values or literal prompts.
@@ -518,7 +593,8 @@ MODELS_USAGE = "Usage: pi models [--local | --cloud | --direct] [--verbose] [--j
 
 def saved_model_default(config, profile=None):
     """Read only the selected profile's saved default, not project overrides/auth."""
-    profile = Path(profile or os.environ.get("PI_CODING_AGENT_DIR") or config.get("defaultProfile")
+    default_profile = config.get("defaultProfile") if isinstance(config, dict) else None
+    profile = Path(profile or os.environ.get("PI_CODING_AGENT_DIR") or default_profile
                    or Path.home() / ".pi/agent").expanduser().resolve()
     try:
         raw = read_owned(profile / "settings.json", missing=True)
@@ -533,18 +609,25 @@ def saved_model_default(config, profile=None):
     return None
 
 
+def profile_auth_kinds(profile):
+    """Return {provider: credential_type} from a profile's auth.json without exposing values."""
+    try:
+        auth = json.loads((Path(profile).expanduser() / "auth.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(auth, dict):
+        return {}
+    return {name: entry.get("type") if isinstance(entry, dict) else entry
+            for name, entry in auth.items()}
+
+
 def subscription_provider(profile, *, require_login=False):
     """The provider `pi openai` uses: a ChatGPT plan login, never a stored OpenAI API key.
 
     Without a login it is openai, whose launches clear OPENAI_API_KEY; a saved
     default launches without that, so require_login refuses it.
     """
-    try:
-        auth = json.loads((Path(profile).expanduser() / "auth.json").read_text())
-    except (OSError, ValueError):
-        auth = {}
-    kinds = {name: entry.get("type") if isinstance(entry, dict) else entry
-             for name, entry in (auth.items() if isinstance(auth, dict) else ())}
+    kinds = profile_auth_kinds(profile)
     if kinds.get("openai") == "oauth":
         return "openai"
     if kinds.get("openai-codex") == "oauth":
@@ -555,6 +638,42 @@ def subscription_provider(profile, *, require_login=False):
     if require_login:
         raise ValueError("Sign in with /login openai (Sign in with ChatGPT) before saving the openai shortcut as the default")
     return "openai"
+
+
+def sanitize_provider_env(env, profile, config, *, route=None, alias=None, explicit_provider=None):
+    """Apply consistent, profile-driven env sanitization so mid-session /model
+    switching stays billing-safe regardless of which shortcut started Pi."""
+    kinds = profile_auth_kinds(profile)
+    # ChatGPT OAuth subscription profiles should never have ambient OPENAI_API_KEY
+    # override subscription auth when switching to OpenAI mid-session.
+    openai_shortcut = alias == "openai" or (
+        route is not None and not route["gateway"] and route["provider"] in ("openai", "openai-codex")
+    )
+    if openai_shortcut or kinds.get("openai") == "oauth" or kinds.get("openai-codex") == "oauth":
+        for key in OPENAI_ENV_KEYS:
+            env.pop(key, None)
+    # Claude-bridge sessions and --claude-bridge-only profiles must never leak
+    # ANTHROPIC_* API keys into Claude Code subprocesses (which would bill API).
+    claude_bridge_only = bool(
+        config and "--claude-bridge-only" in generation_values(config["generation"]["args"])
+    )
+    explicit_native_anthropic = (
+        not claude_bridge_only
+        and (
+            alias == "anthropic"
+            or (route is not None and not route["gateway"] and route["provider"] == "anthropic")
+            or explicit_provider == "anthropic"
+        )
+    )
+    claude_bridge_target = (
+        (route is not None and route["provider"] == "claude-bridge")
+        or (alias in ("claude", *CLAUDE_FAMILIES) and not explicit_native_anthropic)
+    )
+    if claude_bridge_only or claude_bridge_target or (
+        loads_claude_bridge(profile) and kinds.get("anthropic") is None and not explicit_native_anthropic
+    ):
+        for key in ANTHROPIC_ENV_KEYS:
+            env.pop(key, None)
 
 
 def pi_default_model(executable, provider):
@@ -604,21 +723,14 @@ def option_value(argv, name):
 
 
 def native_model_file(config, profile):
-    """Return the profile's native models.json, refusing a gateway-generated catalog."""
+    """Return the profile's models.json for per-provider native overrides.
+
+    Gateway models and native subscription overrides coexist in the same
+    models.json because each owns disjoint provider keys.
+    """
     model_file = Path(profile) / "models.json"
-    values = generation_values(config["generation"]["args"])
-    outputs = [Path(values["--models-out"])] if "--models-out" in values else []
-    for legacy in (Path.home() / ".pi/generated/pi-launchers.zsh",
-                   Path.home() / ".pi/model-gateway/pi-launchers.zsh"):
-        if legacy.exists() or legacy.is_symlink():
-            try:
-                legacy_values = generation_values(legacy_arguments(legacy))
-            except (OSError, ValueError, KeyError) as exc:
-                raise ValueError(f"Cannot verify legacy model output ownership: {legacy}") from exc
-            if "--models-out" in legacy_values:
-                outputs.append(Path(legacy_values["--models-out"]))
-    if any(model_file.resolve() == output.resolve() for output in outputs):
-        raise ValueError("Refusing to change a gateway-generated models.json")
+    if model_file.is_symlink():
+        raise ValueError(f"Refusing to modify symlinked models.json: {model_file}")
     return model_file
 
 
@@ -676,7 +788,10 @@ def model_listing(config):
     native_profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
     if (ag := antigravity_route(config)) is not None:
         routes["antigravity"] = ag
-    for alias, provider in (("openai", "openai"), ("anthropic", "anthropic"), ("antigravity", "antigravity")):
+    if (cl := claude_route(config)) is not None:
+        routes["claude"] = cl
+    for alias, provider in (("openai", "openai"), ("anthropic", "anthropic"),
+                            ("antigravity", "antigravity"), ("claude", "claude-bridge")):
         if alias in routes and routes[alias]["provider"] == provider and not routes[alias]["gateway"]:
             routes[alias] = native_default_route(routes[alias], config, native_profile)
     default = saved_model_default(config)
@@ -704,7 +819,7 @@ def model_listing(config):
     for alias, route in sorted(routes.items()):
         if alias not in covered:
             label = {"openai": " · ChatGPT subscription", "anthropic": " · Claude (OAuth or API key)",
-                     "antigravity": " · Google Antigravity (agy)"}
+                     "antigravity": " · Google Antigravity (agy)", "claude": " · Claude Code bridge (claude-bridge)"}
             add([alias], (route["model"] or "Pi default model") + (label.get(alias, "") if not route["gateway"] else ""),
                 "gateway" if route["gateway"] else "direct")
     order = list(MODEL_GROUPS)
@@ -774,8 +889,25 @@ def main(argv=None):
                 raise ValueError("Pi launcher CLI mode not configured; run pi-shared setup")
             print_models(refresh(path, load_config(path)), flags)
             return 0
+        if argv[:1] == ["claude"] and argv[1:] in (["--help"], ["-h"]):
+            print("Usage: pi claude [Pi options] [prompt...]\n"
+                  "       pi fable|opus|sonnet|haiku [Pi options] [prompt...]\n"
+                  "       pi claude --default | pi <family> --default\n"
+                  "       pi claude --list-models [search]\n"
+                  "       pi claude install|list|remove ...\n"
+                  "\n"
+                  "Launch Pi through the Claude Code bridge (pi-claude-bridge) in the unified\n"
+                  "Pi profile (~/.pi/agent), with /model unrestricted across all configured providers.\n"
+                  "\n"
+                  "First-time setup (requires Claude Code):\n"
+                  "  claude auth login\n"
+                  "  pi claude install npm:pi-claude-bridge@0.11.0\n"
+                  "  pi claude --list-models\n"
+                  "  pi claude")
+            return 0
         if argv == ["--launcher-help"]:
             print("pi <exact-alias> [Pi options] | pi <alias> --default (save and exit)\n"
+                  "pi claude | pi fable|opus|sonnet|haiku: Claude Code bridge (when pi-claude-bridge installed)\n"
                   "pi openai: ChatGPT subscription preset (when direct routes enabled)\n"
                   "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
@@ -828,8 +960,10 @@ def main(argv=None):
                 listed = dict(config["routes"])
                 if (ag := antigravity_route(config)) is not None:
                     listed["antigravity"] = ag
+                if (cl := claude_route(config)) is not None:
+                    listed["claude"] = cl
                 for alias, route in sorted(listed.items()):
-                    if alias in ("openai", "anthropic", "antigravity") and not route["gateway"]:
+                    if alias in ("openai", "anthropic", "antigravity", "claude") and not route["gateway"]:
                         profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
                         route = native_default_route(route, config, profile)
                     print(f"{alias}\t{route['provider']}/{route['model'] or '(Pi default)'}")
@@ -861,12 +995,30 @@ def main(argv=None):
         executable = upstream()
         env = dict(os.environ)
         opts = options(argv)
+        if argv[:1] == ["claude"] and len(argv) >= 2:
+            # Handle `pi claude install|list|...` and `pi claude --list-models [search]`
+            # in the unified profile (unless a gateway alias explicitly claims `claude`).
+            claude_is_alias = False
+            if path.exists():
+                try:
+                    claude_is_alias = "claude" in load_config(path)["routes"]
+                except (OSError, ValueError, KeyError):
+                    claude_is_alias = False
+            if not claude_is_alias:
+                if argv[1] in CLAUDE_SUBCOMMANDS or argv[1] in ("-v", "--version"):
+                    os.execve(executable, [executable, *argv[1:]], env)
+                if argv[1] == "--list-models":
+                    if len(argv) > 3:
+                        raise ValueError("Usage: pi claude --list-models [search]")
+                    search = argv[2] if len(argv) == 3 else "claude-bridge"
+                    os.execve(executable, [executable, "--list-models", search], env)
         direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic", "antigravity"))
         utility = not direct_shortcut and (bool(argv and argv[0] in COMMANDS)
                                            or bool(opts & {"--help", "-h", "--version", "-v", "--export", "--list-models"}))
         explicit_model = bool(opts & {"--provider", "--model"})
         config = None
         route = None
+        alias = None
         # Utilities and literal prompts must work even if launcher metadata is broken.
         literal = argv[:1] == ["--"]
         if not utility and not literal and argv[:1] == ["antigravity"] and antigravity_nesting_blocked(env):
@@ -883,11 +1035,29 @@ def main(argv=None):
                     if route is None and "--direct-launchers" in generation_values(config["generation"]["args"]):
                         raise ValueError("pi antigravity requires the Antigravity CLI (agy). Install it or set "
                                          "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- antigravity")
-                if route is None and (model := removed_claude_shortcut(config, argv[0])) is not None:
-                    route = claude_shortcut_route(model, env)
-                    if route is None:
-                        raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
-                                         f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
+        if not utility and not literal and route is None and argv and (
+                argv[0] == "claude" or argv[0] in CLAUDE_FAMILIES):
+            shortcut = argv[0]
+            profile = env.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi/agent")
+            if not loads_claude_bridge(profile):
+                raise ValueError(claude_missing_error(shortcut, profile, env))
+            if explicit_model:
+                route = {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
+            else:
+                models = claude_bridge_models(executable, profile, env)
+                family = None if shortcut == "claude" else shortcut
+                chosen = pick_claude_model(models, family=family, saved_default=saved_model_default(config, profile))
+                if chosen is None:
+                    detail = f"{family} " if family else ""
+                    raise ValueError(f"pi {shortcut}: no claude-bridge {detail}model is available; "
+                                     f"check pi claude --list-models")
+                route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
+        if not utility and not literal and config is not None and route is None and argv and not argv[0].startswith("-"):
+            if (model := removed_claude_shortcut(config, argv[0])) is not None:
+                route = claude_shortcut_route(model, env)
+                if route is None:
+                    raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
+                                     f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
         if direct_shortcut and route is None:
             raise ValueError(f"pi {argv[0]} is unavailable; check pi models --direct or run "
                              f"pi-shared setup to enable direct shortcuts. For a literal prompt, use pi -- {argv[0]}")
@@ -907,12 +1077,14 @@ def main(argv=None):
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     profile = env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
                     argv = ["--provider", subscription_provider(profile), *argv]
-                    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
-                        env.pop(key, None)
                 # An Antigravity model override stays on the antigravity provider.
                 if (alias == "antigravity" and route["provider"] == "antigravity"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     argv = ["--provider", "antigravity", *argv]
+                # A Claude bridge model override stays on claude-bridge.
+                if (alias in ("claude", *CLAUDE_FAMILIES) and route["provider"] == "claude-bridge"
+                        and not route["gateway"] and "--model" in opts and "--provider" not in opts):
+                    argv = ["--provider", "claude-bridge", *argv]
                 route = None  # Explicit stock selection wins, with no implicit profile switch.
         if route:
             profile = env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
@@ -937,19 +1109,12 @@ def main(argv=None):
                 settings.update(defaultProvider=route["provider"], defaultModel=route["model"])
                 atomic_write(settings_path, dump(settings))
                 # Explicit profiles never change the profile of future unqualified invocations.
-                if "PI_CODING_AGENT_DIR" not in os.environ:
+                if config is not None and "PI_CODING_AGENT_DIR" not in os.environ:
                     config["defaultProfile"] = route["profile"]
                     atomic_write(path, dump(config))
                 print(f"Saved Pi default: {route['provider']}/{route['model']}", file=sys.stderr)
                 return 0
             argv = ["--provider", route["provider"], "--model", route["model"], *argv]
-            if not route["gateway"]:
-                for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
-                    env.pop(key, None)
-                if route["provider"] == "claude-bridge":
-                    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                                "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
-                        env.pop(key, None)
         elif not utility and "--provider" in opts and "--model" not in opts:
             # Stock Pi rejects --provider without --model: use its own default for that provider.
             # (It reads only the space form, last one wins; --provider=x is not its option.)
@@ -960,7 +1125,11 @@ def main(argv=None):
         elif config and not explicit_model and not opts & {"--resume", "-r", "--continue", "-c", "--session", "--fork"}:
             if "PI_CODING_AGENT_DIR" not in env and config.get("defaultProfile"):
                 env["PI_CODING_AGENT_DIR"] = config["defaultProfile"]
-        # Repair only the configured gateway profile, not arbitrary caller profiles.
+        if not utility:
+            active_profile = env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
+            sanitize_provider_env(env, active_profile, config, route=route, alias=alias,
+                                  explicit_provider=option_value(argv, "--provider"))
+        # Repair only the configured gateway profile when it is a dedicated non-default profile.
         if not utility and not explicit_model and config:
             values = generation_values(config["generation"]["args"])
             gateway_profile = values.get("--pi-agent-dir") or str(Path.home() / ".pi/agent")
@@ -971,9 +1140,9 @@ def main(argv=None):
                 result = subprocess.run([str(ROOT / "bin/pi-omlx-repair")], env=repair_env, stdout=sys.stderr)
                 if result.returncode:
                     return result.returncode
-        if config and not utility and not (route and route["gateway"]):
-            # Models in Pi's subscription catalog get their context ceiling. Only the
-            # shortcut's native profile is given a models.json; others use --set-context.
+        if config and not utility:
+            # Models in Pi's subscription catalog get their context ceiling. Both
+            # native subscription overrides and gateway providers coexist in models.json.
             profile = Path(env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
             shortcut = config["routes"].get("openai") or {}
             native = Path(shortcut.get("profile") or Path.home() / ".pi/agent").expanduser()
@@ -981,7 +1150,7 @@ def main(argv=None):
                 try:
                     model_file = native_model_file(config, profile)
                 except ValueError:
-                    model_file = None  # Gateway-owned catalogs are left to the gateway.
+                    model_file = None
                 if (model_file and not model_file.is_symlink()
                         and (model_file.is_file() or profile.resolve() == native.resolve())):
                     from pi_codex_context import configure as configure_context

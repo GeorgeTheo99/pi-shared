@@ -153,7 +153,7 @@ def test_legacy_image_input_hints_are_ignored(tmp_path):
     r = _run(
         "--aliases", str(p),
         "--models-out", str(tmp_path / "models.json"),
-        "--launchers-out", str(tmp_path / "launchers.zsh"),
+        "--cli-out", str(tmp_path / "launcher.json"),
     )
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "models.json").read_text())["providers"]["ls99-models"]["models"]
@@ -162,9 +162,6 @@ def test_legacy_image_input_hints_are_ignored(tmp_path):
     assert by_id["cloud-text"]["input"] == ["text"]
     assert by_id["vision-local"]["input"] == ["text", "image"]
     assert not any("assisted vision" in model["name"] for model in models)
-    launchers = (tmp_path / "launchers.zsh").read_text()
-    assert "assisted vision" not in launchers
-    assert "text-local (text-local) [text-only]" in launchers
 
 
 def test_local_glm_gets_graded_reasoning(tmp_path):
@@ -338,7 +335,7 @@ def test_gateway_proxied_openai_protocol_model(tmp_path):
     }
     p = _load_aliases(tmp_path, aliases)
     r = _run("--aliases", str(p), "--models-out", str(tmp_path / "models.json"),
-             "--launchers-out", str(tmp_path / "launchers.zsh"))
+             "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "models.json").read_text())["providers"]["ls99-models"]["models"]
     by_id = {m["id"]: m for m in models}
@@ -350,11 +347,10 @@ def test_gateway_proxied_openai_protocol_model(tmp_path):
     assert gpt["compat"]["supportsReasoningEffort"] is True  # pi.compat merged
     gem = by_id["gemini-3.1-pro-preview"]  # pi.id override used as model id
     assert gem["reasoning"] is True
-    # Launcher uses the SAME overridden id.
-    launchers = (tmp_path / "launchers.zsh").read_text()
-    assert f" {shlex.quote('gemini-3.1-pro-preview')} " in launchers
-    assert "pi-gemini()" in launchers
-    assert "pi-fable" not in launchers  # only defined aliases render
+    # Launcher route uses the SAME overridden id.
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert routes["gemini"]["model"] == "gemini-3.1-pro-preview"
+    assert "fable" not in routes  # only defined aliases render
 
 
 def test_cloud_gpt_uses_responses_api(tmp_path):
@@ -486,11 +482,11 @@ def test_zai_glm53_compatibility_route_preserves_legacy_launcher(tmp_path):
     }
     p = _load_aliases(tmp_path, aliases)
     models_out = tmp_path / "models.json"
-    launchers_out = tmp_path / "launchers.zsh"
+    cli_out = tmp_path / "launcher.json"
     r = _run(
         "--aliases", str(p),
         "--models-out", str(models_out),
-        "--launchers-out", str(launchers_out),
+        "--cli-out", str(cli_out),
     )
     assert r.returncode == 0, r.stderr
     models = json.loads(models_out.read_text())["providers"]["ls99-models"]["models"]
@@ -500,10 +496,9 @@ def test_zai_glm53_compatibility_route_preserves_legacy_launcher(tmp_path):
     assert model["thinkingLevelMap"] == thinking_map
     assert model["compat"]["supportsReasoningEffort"] is True
     assert model["compat"]["zaiToolStream"] is True
-    launchers = launchers_out.read_text()
-    assert "pi-glm53zai()" in launchers
-    assert "pi-glm52zai()" in launchers
-    assert launchers.count('glm-5.3') >= 2
+    routes = json.loads(cli_out.read_text())["routes"]
+    assert routes["glm53zai"]["model"] == "glm-5.3"
+    assert routes["glm52zai"]["model"] == "glm-5.3"
 
 
 def test_openrouter_deepseek_v4_matches_current_pi_effort_map(tmp_path):
@@ -580,310 +575,50 @@ def test_launcher_and_models_ids_agree(tmp_path):
     }
     p = _load_aliases(tmp_path, aliases)
     r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"),
-             "--launchers-out", str(tmp_path / "l.zsh"), "--pi-agent-dir", "/tmp/.pi-omlx/agent")
+             "--cli-out", str(tmp_path / "launcher.json"), "--pi-agent-dir", "/tmp/.pi-omlx/agent")
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["models"]
-    launchers = (tmp_path / "l.zsh").read_text()
-    # The launcher passes the model id as a shell-quoted arg to _pi_gw_launch;
-    # it must match the models.json id exactly (no drift).
-    for m in models:
-        assert f" {shlex.quote(m['id'])} " in launchers, f"launcher missing model id {m['id']!r}"
-    assert "pi-qwen36mlx()" in launchers
-    assert "pi-opus48()" in launchers
-    assert "pi-long()" not in launchers
-    for retired in ("pi-qwen35", "pi-heretic", "pi-qwen35dense", "pi-qwen35tiny", "pi-qwen35tinyvl"):
-        assert f"{retired}()" not in launchers
-    assert "PI_CACHE_RETENTION" not in launchers
-    assert "pi-list()" in launchers
-    assert "pi-restart()" in launchers
-    # pi-agent-dir wrapping
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert {m["id"] for m in models} == {route["model"] for route in routes.values()}
+    assert routes["qwen36mlx"]["provider"] == "ls99-models"
+    assert routes["opus48"]["provider"] == "ls99-models"
     expected_agent_dir = str(Path("/tmp/.pi-omlx/agent").resolve())
-    assert f"PI_CODING_AGENT_DIR={shlex.quote(expected_agent_dir)}" in launchers
-    # provider name passed as 1st arg to _pi_gw_launch
-    assert f"_pi_gw_launch {shlex.quote('ls99-models')}" in launchers
-    # NO claude-*/codex-* FUNCTION definitions (standardize on pi).
-    # (Model ids like 'claude-opus-4-8' may appear as args, that's fine.)
-    import re
-    assert not re.search(r'\bclaude-[A-Za-z0-9_]+\s*\(\)', launchers), "launcher defines claude-* functions"
-    assert not re.search(r'\bcodex-[A-Za-z0-9_]+\s*\(\)', launchers), "launcher defines codex-* functions"
+    assert routes["qwen36mlx"]["profile"] == expected_agent_dir
 
 
-def test_launcher_removes_retired_functions(tmp_path):
-    if not shutil.which("zsh"):
-        pytest.skip("zsh not available")
-    aliases = {
-        "cloud:opus": {
-            "name": "Opus", "alias": "opus", "provider": "anthropic",
-            "provider_model_id": "claude-opus-5",
-        },
-    }
-    p = _load_aliases(tmp_path, aliases)
-    launcher = tmp_path / "launchers.zsh"
-    r = _run("--aliases", str(p), "--launchers-out", str(launcher))
-    assert r.returncode == 0, r.stderr
-    result = subprocess.run(
-        [
-            "zsh", "-c",
-            f"pi-omlx-repair() {{ return 0; }}; "
-            f"for fn in pi-qwen35 pi-heretic pi-qwen35dense pi-qwen35tiny pi-qwen35tinyvl; do "
-            f"  eval \"$fn() {{ return 0; }}\"; "
-            f"done; source {launcher!s}; "
-            f"for fn in pi-qwen35 pi-heretic pi-qwen35dense pi-qwen35tiny pi-qwen35tinyvl; do "
-            f"  (( ! $+functions[$fn] )) || exit 1; "
-            f"done",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_pi_list_groups_local_and_cloud_models(tmp_path):
-    aliases = {
-        "local-z": {"name": "Local Z", "alias": "zlocal", "provider": "local", "vision": True},
-        "cloud:z": {
-            "name": "Cloud Z", "alias": "zcloud", "provider": "openai",
-            "provider_model_id": "cloud-z", "vision": False,
-        },
-        "local-a": {"name": "Local A", "alias": "alocal", "provider": "local"},
-        "cloud:a": {
-            "name": "Cloud A", "alias": "acloud", "provider": "anthropic",
-            "provider_model_id": "cloud-a", "vision": True,
-        },
-    }
-    p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
-    assert r.returncode == 0, r.stderr
-    launchers = (tmp_path / "l.zsh").read_text()
-    pi_list = launchers.split("pi-list() {", 1)[1].split("\n}", 1)[0]
-
-    assert 'echo "Pi quick-start commands:"' in pi_list
-    assert pi_list.index("Local models (via ls99-models") < pi_list.index("Cloud models (via ls99-models")
-    local_section = pi_list.split("Local models", 1)[1].split("Cloud models", 1)[0]
-    cloud_section = pi_list.split("Cloud models", 1)[1].split("Management", 1)[0]
-    assert local_section.index("pi-alocal") < local_section.index("pi-zlocal")
-    assert "pi-acloud" not in local_section and "pi-zcloud" not in local_section
-    assert cloud_section.index("pi-acloud") < cloud_section.index("pi-zcloud")
-    assert "pi-alocal" not in cloud_section and "pi-zlocal" not in cloud_section
-    assert "Local Z (local-z) [vision]" in local_section
-    assert "Local A (local-a) [text-only]" in local_section
-    assert "Cloud A (cloud-a) [vision]" in cloud_section
-    assert "Cloud Z (cloud-z) [text-only]" in cloud_section
-
-
-@pytest.mark.parametrize(
-    ("aliases", "present_heading", "absent_heading"),
-    [
-        (
-            {"local": {"name": "Local", "alias": "local", "provider": "local"}},
-            "Local models",
-            "Cloud models",
-        ),
-        (
-            {
-                "cloud:model": {
-                    "name": "Cloud", "alias": "cloud", "provider": "openai",
-                    "provider_model_id": "model",
-                },
-            },
-            "Cloud models",
-            "Local models",
-        ),
-    ],
-)
-def test_pi_list_omits_empty_model_sections(tmp_path, aliases, present_heading, absent_heading):
-    p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
-    assert r.returncode == 0, r.stderr
-    pi_list = (tmp_path / "l.zsh").read_text().split("pi-list() {", 1)[1].split("\n}", 1)[0]
-    assert present_heading in pi_list
-    assert absent_heading not in pi_list
-
-
-def test_ls99_extras_adds_pi_default_and_pi_openai(tmp_path):
+def test_direct_launchers_flag_adds_native_routes(tmp_path):
     aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x", "thinking": "optional"}}
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"), "--ls99-extras")
+    r = _run("--aliases", str(p), "--cli-out", str(tmp_path / "launcher.json"), "--ls99-extras")
     assert r.returncode == 0, r.stderr
-    launchers = (tmp_path / "l.zsh").read_text()
-    assert "pi-default()" in launchers
-    assert "pi-openai()" in launchers
-    assert "pi-anthropic()" in launchers
-    assert "-u PI_CODING_AGENT_DIR" in launchers  # both use default profile
-    assert 'pi --provider "$provider" --models "$provider/*"' in launchers
-    pi_list = launchers.split("pi-list() {", 1)[1].split("\n}", 1)[0]
-    assert pi_list.index("Cloud models") < pi_list.index("Direct Pi:") < pi_list.index("Management:")
-    assert "pi-default" in pi_list
-    assert "pi-openai" in pi_list
-    assert "pi-anthropic" in pi_list
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert "openai" in routes and routes["openai"]["profile"] is None
+    assert "anthropic" in routes and routes["anthropic"]["profile"] is None
 
 
-def test_pi_regen_baked_with_paths(tmp_path):
+def test_models_only_output(tmp_path):
     aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x", "thinking": "optional"}}
     p = _load_aliases(tmp_path, aliases)
-    mp = tmp_path / "m.json"
-    lp = tmp_path / "l.zsh"
-    r = _run("--aliases", str(p), "--models-out", str(mp), "--launchers-out", str(lp), "--provider-name", "ls99-models")
-    assert r.returncode == 0, r.stderr
-    launchers = lp.read_text()
-    assert "pi-regen()" in launchers
-    # the regen command reproduces the generation args
-    assert "--aliases" in launchers and str(p) in launchers
-    assert "--models-out" in launchers and str(mp) in launchers
-    assert "--launchers-out" in launchers and str(lp) in launchers
-    assert "--provider-name" in launchers and "ls99-models" in launchers
-
-
-def test_pi_restart_calls_regen_after_model_gw_and_polls_configured_url(tmp_path):
-    aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x", "thinking": "optional"}}
-    p = _load_aliases(tmp_path, aliases)
-    gateway_url = "http://127.0.0.1:19111"
-    r = _run(
-        "--aliases", str(p),
-        "--models-out", str(tmp_path / "m.json"),
-        "--launchers-out", str(tmp_path / "l.zsh"),
-        "--gateway-url", gateway_url,
-    )
-    assert r.returncode == 0, r.stderr
-    launchers = (tmp_path / "l.zsh").read_text()
-    restart = launchers.split("pi-restart() {", 1)[1].split("\n}", 1)[0]
-    # pi-restart auto-regens after a successful model-gw restart and uses the
-    # same endpoint as generated clients instead of a hard-coded port.
-    assert 'pi-regen --quiet' in restart
-    assert '"$svc" = model-gw' in restart
-    assert 'model-gateway restart' in restart
-    assert 'server-ci restart --"$svc"' in restart
-    assert f"{gateway_url}/health" in restart
-    assert "model-gw) port=9111" not in restart
-    assert "port=9110" not in restart
-
-
-def test_pi_restart_polls_omlx_readiness_by_service_name(tmp_path):
-    if not shutil.which("zsh"):
-        pytest.skip("zsh not available")
-    aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x"}}
-    p = _load_aliases(tmp_path, aliases)
-    launcher = tmp_path / "l.zsh"
-    r = _run("--aliases", str(p), "--launchers-out", str(launcher))
-    assert r.returncode == 0, r.stderr
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    state = tmp_path / "status-count"
-    server_ci = fake_bin / "server-ci"
-    server_ci.write_text(
-        "#!/bin/sh\n"
-        f"state={shlex.quote(str(state))}\n"
-        "if [ \"$1 $2\" = \"restart --omlx\" ]; then exit 0; fi\n"
-        "if [ \"$1 $2\" = \"restart --status\" ]; then\n"
-        "  n=$(cat \"$state\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" >\"$state\"\n"
-        "  if [ \"$n\" -lt 2 ]; then echo '  (omlx): STARTING'; else echo '  (omlx): UP'; fi\n"
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    server_ci.chmod(0o755)
-    result = subprocess.run(
-        [
-            "zsh", "-c",
-            f"PATH={shlex.quote(str(fake_bin))}:$PATH; "
-            f"pi-omlx-repair() {{ return 0; }}; source {shlex.quote(str(launcher))}; "
-            "sleep() { return 0; }; pi-restart omlx",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    assert state.read_text().strip() == "2"
-    assert "(omlx): UP" in result.stdout
-
-
-def test_pi_restart_returns_nonzero_when_omlx_never_becomes_ready(tmp_path):
-    if not shutil.which("zsh"):
-        pytest.skip("zsh not available")
-    aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x"}}
-    p = _load_aliases(tmp_path, aliases)
-    launcher = tmp_path / "l.zsh"
-    r = _run("--aliases", str(p), "--launchers-out", str(launcher))
-    assert r.returncode == 0, r.stderr
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    server_ci = fake_bin / "server-ci"
-    server_ci.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$1 $2\" = \"restart --omlx\" ]; then exit 0; fi\n"
-        "if [ \"$1 $2\" = \"restart --status\" ]; then echo '  9110 (omlx): DOWN'; exit 0; fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    server_ci.chmod(0o755)
-    result = subprocess.run(
-        [
-            "zsh", "-c",
-            f"PATH={shlex.quote(str(fake_bin))}:$PATH; "
-            f"pi-omlx-repair() {{ return 0; }}; source {shlex.quote(str(launcher))}; "
-            "sleep() { return 0; }; pi-restart omlx",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0
-    assert "omlx did not report UP within 25s" in result.stdout
-
-
-def test_pi_restart_help_does_not_execute_backticked_commands(tmp_path):
-    if not shutil.which("zsh"):
-        pytest.skip("zsh not available")
-    aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x", "thinking": "optional"}}
-    p = _load_aliases(tmp_path, aliases)
-    launcher = tmp_path / "l.zsh"
-    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--launchers-out", str(launcher))
-    assert r.returncode == 0, r.stderr
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    invoked = tmp_path / "invoked"
-    for name in ("model-gateway", "server-ci"):
-        script = fake_bin / name
-        script.write_text(f"#!/usr/bin/env bash\necho {name} >> {invoked}\n")
-        script.chmod(0o755)
-    z = subprocess.run(
-        ["zsh", "-c", f"PATH={fake_bin}:$PATH; source {launcher}; pi-restart --help"],
-        capture_output=True,
-        text=True,
-    )
-    assert z.returncode == 0, z.stderr
-    assert not invoked.exists()
-    assert "model-gateway restart" in z.stdout
-
-
-def test_no_regen_when_no_output_paths(tmp_path):
-    # when launched without output paths (unrealistic, but render_launchers guard)
-    aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x", "thinking": "optional"}}
-    p = _load_aliases(tmp_path, aliases)
-    # only models-out, no launchers-out: pi-regen still baked (models_out given)
     r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"))
     assert r.returncode == 0, r.stderr
 
 
 def test_cloud_missing_provider_model_id_skipped_in_both(tmp_path):
     # A cloud entry with no provider_model_id must be skipped in BOTH models.json
-    # and the launcher (no pi-<alias> emitted) — the id-agreement edge case.
+    # and launcher.json — the id-agreement edge case.
     aliases = {
         "cloud:no-pm": {"name": "np", "alias": "np", "provider": "openai", "thinking": "optional"},  # no provider_model_id
         "cloud:good": {"name": "g", "alias": "g", "provider": "openai", "provider_model_id": "good-id", "thinking": "optional"},
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["models"]
     ids = {m["id"] for m in models}
     assert "good-id" in ids
     assert "cloud:no-pm" not in ids  # skipped
-    launchers = (tmp_path / "l.zsh").read_text()
-    assert "pi-g()" in launchers
-    assert "pi-np()" not in launchers  # no launcher for the skipped model
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert "g" in routes and "np" not in routes
 
 
 def test_duplicate_provider_model_id_deduped_in_both(tmp_path):
@@ -892,13 +627,12 @@ def test_duplicate_provider_model_id_deduped_in_both(tmp_path):
         "cloud:b": {"name": "b", "alias": "b", "provider": "openai", "provider_model_id": "dup-id", "thinking": "optional"},
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["models"]
     assert len([m for m in models if m["id"] == "dup-id"]) == 1
-    launchers = (tmp_path / "l.zsh").read_text()
-    # only the first alias wins; second is skipped
-    assert ("pi-a()" in launchers) != ("pi-b()" in launchers)
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert ("a" in routes) != ("b" in routes)
 
 
 def test_gguf_provider_skipped_in_both(tmp_path):
@@ -907,13 +641,12 @@ def test_gguf_provider_skipped_in_both(tmp_path):
         "cloud:ok": {"name": "ok", "alias": "ok", "provider": "openai", "provider_model_id": "ok-id", "thinking": "optional"},
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["models"]
     assert {m["id"] for m in models} == {"ok-id"}
-    launchers = (tmp_path / "l.zsh").read_text()
-    assert "pi-ok()" in launchers
-    assert "pi-gg()" not in launchers
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert "ok" in routes and "gg" not in routes
 
 
 def test_enable_thinking_false_disables_reasoning(tmp_path):
@@ -1005,7 +738,7 @@ def test_launcher_aliases_reject_unsafe_or_reserved_names(tmp_path, alias):
         },
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode != 0
     assert "Pi launcher alias" in r.stderr
 
@@ -1013,10 +746,10 @@ def test_launcher_aliases_reject_unsafe_or_reserved_names(tmp_path, alias):
 def test_gateway_anthropic_alias_allowed_without_direct_shortcut_and_conflicts_when_enabled(tmp_path):
     p = _load_aliases(tmp_path, {"cloud:x": {"alias": "anthropic", "provider": "anthropic",
                                               "provider_model_id": "claude-x"}})
-    out = tmp_path / "l.zsh"
-    assert _run("--aliases", str(p), "--launchers-out", str(out), "--no-direct-launchers").returncode == 0
-    assert "pi-anthropic() { _pi_gw_launch" in out.read_text()
-    result = _run("--aliases", str(p), "--launchers-out", str(out), "--direct-launchers")
+    out = tmp_path / "launcher.json"
+    assert _run("--aliases", str(p), "--cli-out", str(out), "--no-direct-launchers").returncode == 0
+    assert json.loads(out.read_text())["routes"]["anthropic"]["gateway"] is True
+    result = _run("--aliases", str(p), "--cli-out", str(out), "--direct-launchers")
     assert result.returncode != 0 and "conflicts" in result.stderr
 
 
@@ -1031,59 +764,9 @@ def test_launcher_aliases_reject_unsafe_pi_compat_aliases(tmp_path):
         },
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode != 0
     assert "invalid Pi launcher alias" in r.stderr
-
-
-def test_launcher_shell_quotes_all_catalog_and_cli_values(tmp_path):
-    if not shutil.which("zsh"):
-        pytest.skip("zsh not available")
-    marker_provider = tmp_path / "provider-injected"
-    marker_model = tmp_path / "model-injected"
-    marker_url = tmp_path / "url-injected"
-    marker_name = tmp_path / "name-injected"
-    provider_name = f"prov'$(touch {marker_provider})"
-    model_id = f"model'$(touch {marker_model})"
-    gateway_url = f"http://localhost:9111/'$(touch {marker_url})"
-    display_name = f"Display '$(touch {marker_name})"
-    aliases = {
-        "cloud:safe": {
-            "name": display_name, "alias": "safe", "provider": "anthropic",
-            "provider_model_id": model_id,
-        },
-    }
-    p = _load_aliases(tmp_path, aliases)
-    launcher = tmp_path / "quoted.zsh"
-    shared = tmp_path / "shared"
-    (shared / "bin").mkdir(parents=True)
-    repair = shared / "bin/pi-omlx-repair"
-    repair.write_text("#!/bin/sh\nexit 0\n")
-    repair.chmod(0o755)
-    r = _run(
-        "--aliases", str(p), "--launchers-out", str(launcher),
-        "--provider-name", provider_name, "--gateway-url", gateway_url,
-        "--shared-dir", str(shared),
-    )
-    assert r.returncode == 0, r.stderr
-    syntax = subprocess.run(["zsh", "-n", str(launcher)], capture_output=True, text=True)
-    assert syntax.returncode == 0, syntax.stderr
-
-    capture = tmp_path / "args.txt"
-    script = f"""
-        pi-omlx-repair() {{ return 0; }}
-        curl() {{ return 0; }}
-        pi() {{ printf '%s\\n' \"$@\" > {capture}; }}
-        source {launcher}
-        pi-safe
-        pi-list >/dev/null
-    """
-    executed = subprocess.run(["zsh", "-c", script], capture_output=True, text=True)
-    assert executed.returncode == 0, executed.stderr
-    assert provider_name in capture.read_text().splitlines()
-    assert model_id in capture.read_text().splitlines()
-    for marker in (marker_provider, marker_model, marker_url, marker_name):
-        assert not marker.exists()
 
 
 def test_skipped_entries_do_not_validate_or_reserve_launcher_aliases(tmp_path):
@@ -1101,11 +784,10 @@ def test_skipped_entries_do_not_validate_or_reserve_launcher_aliases(tmp_path):
         },
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
-    launchers = (tmp_path / "l.zsh").read_text()
-    assert "pi-same()" in launchers
-    assert "bad alias" not in launchers
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert "same" in routes and "bad alias" not in routes
 
 
 def test_duplicate_launcher_aliases_are_rejected(tmp_path):
@@ -1114,7 +796,7 @@ def test_duplicate_launcher_aliases_are_rejected(tmp_path):
         "cloud:b": {"name": "b", "alias": "same", "provider": "openai", "provider_model_id": "b"},
     }
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode != 0
     assert "duplicate Pi launcher alias 'same'" in r.stderr
 
@@ -1122,12 +804,10 @@ def test_duplicate_launcher_aliases_are_rejected(tmp_path):
 def test_no_ls99_extras_omits_default_openai(tmp_path):
     aliases = {"cloud:x": {"name": "x", "alias": "x", "provider": "openai", "provider_model_id": "x", "thinking": "optional"}}
     p = _load_aliases(tmp_path, aliases)
-    r = _run("--aliases", str(p), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
-    launchers = (tmp_path / "l.zsh").read_text()
-    assert "pi-default()" not in launchers
-    assert "pi-openai()" not in launchers
-    assert "pi-anthropic()" not in launchers
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    assert "openai" not in routes and "anthropic" not in routes
 
 
 # --- IO / drift / edge cases -------------------------------------------------
@@ -1220,7 +900,7 @@ def test_no_output_targets_errors(tmp_path):
 def test_installer_defaults_to_pi_owned_paths():
     installer = (SHARED_ROOT / "bin" / "pi-shared-install").read_text()
     assert "$HOME/.pi/model-aliases.json" in installer
-    assert "$HOME/.pi/generated/pi-launchers.zsh" in installer
+    assert "$HOME/.pi/launcher.json" in installer
     assert "model-gateway-runtime" not in installer
 
 
@@ -1388,57 +1068,17 @@ def test_installer_renders_from_default_pi_alias_catalog(tmp_path):
         "HOME": str(home),
         "PI_SHARED_BIN_DIR": str(home / ".local" / "bin"),
         "PI_SHARED_AGENT_DIR": str(home / ".pi" / "agent"),
-        "PI_SHARED_OMLX_AGENT_DIR": str(home / ".pi-omlx" / "agent"),
     })
     r = subprocess.run(
-        [str(SHARED_ROOT / "bin" / "pi-shared-install"), "--no-deps", "--pi-agent-dir", ""],
+        [str(SHARED_ROOT / "bin" / "pi-shared-install"), "--no-deps", "--no-agy"],
         capture_output=True,
         text=True,
         env=env,
     )
     assert r.returncode == 0, r.stderr
-    assert (home / ".pi-omlx" / "agent" / "models.json").is_file()
-    assert (home / ".pi" / "generated" / "pi-launchers.zsh").is_file()
-
-
-def test_installer_migrates_recognized_legacy_launcher(tmp_path):
-    home = tmp_path / "home"
-    aliases = tmp_path / "aliases.json"
-    aliases.write_text(json.dumps({
-        "cloud:x": {
-            "name": "x",
-            "alias": "x",
-            "provider": "openai",
-            "provider_model_id": "x",
-        }
-    }))
-    legacy = home / ".pi" / "model-gateway" / "pi-launchers.zsh"
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("# Generated by pi-shared/bin/pi-catalog — do not hand-edit.\n")
-    env = dict(os.environ)
-    env.update({
-        "HOME": str(home),
-        "PI_SHARED_BIN_DIR": str(home / ".local" / "bin"),
-        "PI_SHARED_AGENT_DIR": str(home / ".pi" / "agent"),
-        "PI_SHARED_OMLX_AGENT_DIR": str(home / ".pi-omlx" / "agent"),
-    })
-    r = subprocess.run(
-        [
-            str(SHARED_ROOT / "bin" / "pi-shared-install"),
-            "--no-deps",
-            "--aliases", str(aliases),
-            "--pi-agent-dir", "",
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    assert r.returncode == 0, r.stderr
-    canonical = home / ".pi" / "generated" / "pi-launchers.zsh"
-    assert canonical.is_file()
-    assert legacy.is_symlink()
-    assert legacy.resolve() == canonical.resolve()
-    assert f"source {canonical}" in r.stdout
+    assert (home / ".pi" / "agent" / "models.json").is_file()
+    assert (home / ".pi" / "launcher.json").is_file()
+    assert not (home / ".pi-omlx").exists()
 
 
 def test_real_alias_file_renders(tmp_path):
@@ -1447,14 +1087,15 @@ def test_real_alias_file_renders(tmp_path):
     if not af.exists():
         pytest.skip("no live alias file")
     r = _run("--aliases", str(af), "--models-out", str(tmp_path / "m.json"),
-             "--launchers-out", str(tmp_path / "l.zsh"), "--pi-agent-dir", str(Path.home() / ".pi-omlx/agent"),
-             "--ls99-extras", "--omlx-status-url", "http://localhost:9110/v1/models/status")
+             "--cli-out", str(tmp_path / "launcher.json"),
+             "--direct-launchers", "--omlx-status-url", "http://localhost:9110/v1/models/status")
     assert r.returncode == 0, r.stderr
     models = json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["models"]
     assert len(models) >= 30
-    launchers = (tmp_path / "l.zsh").read_text()
+    routes = json.loads((tmp_path / "launcher.json").read_text())["routes"]
+    route_models = {route["model"] for route in routes.values() if route["gateway"]}
     for m in models:
-        assert f" {shlex.quote(m['id'])} " in launchers, f"launcher missing model id {m['id']!r}"
+        assert m["id"] in route_models, f"launcher missing model id {m['id']!r}"
 
 
 # --- local gateway discovery (endpoint.json) ---------------------------------
@@ -1491,16 +1132,16 @@ def _discovered_runtime_key(tmp_path, mode=0o600, consumer="pi-runtime"):
 
 def test_gateway_key_defaults_to_the_discovered_consumer_key_reference(tmp_path):
     p = _discovered_runtime_key(tmp_path)
-    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--launchers-out", str(tmp_path / "l.zsh"))
+    r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--cli-out", str(tmp_path / "launcher.json"))
     assert r.returncode == 0, r.stderr
     assert "WARNING" not in r.stderr
     api_key = json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["apiKey"]
     resolved = subprocess.run(["sh", "-c", api_key[1:]], capture_output=True, text=True)
     assert api_key.startswith("!") and resolved.stdout.strip() == "consumer-test-token"
-    for name in ("m.json", "l.zsh"):
+    for name in ("m.json", "launcher.json"):
         assert "consumer-test-token" not in (tmp_path / name).read_text()
-    # An explicit key always wins, and pi-regen bakes the reference rather than re-deriving it.
-    assert shlex.quote(api_key) in (tmp_path / "l.zsh").read_text()
+    gen_args = json.loads((tmp_path / "launcher.json").read_text())["generation"]["args"]
+    assert gen_args[gen_args.index("--gateway-api-key") + 1] == api_key
     r = _run("--aliases", str(p), "--models-out", str(tmp_path / "m.json"), "--gateway-api-key", "explicit")
     assert json.loads((tmp_path / "m.json").read_text())["providers"]["ls99-models"]["apiKey"] == "explicit"
 

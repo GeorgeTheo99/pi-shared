@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# pi-catalog — render Pi CLI artifacts (models.json + pi-launchers.zsh) from a
+# pi-catalog — render Pi CLI artifacts (models.json + launcher.json) from a
 # model-aliases.json catalog (the model-gateway public contract). Source of
 # logic: ../lib/pi_catalog.py. See that module's docstring for full options.
 #

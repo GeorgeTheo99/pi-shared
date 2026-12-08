@@ -21,7 +21,7 @@ import urllib.request
 
 from pi_cli import (ROOT, atomic_write, digest, dump, generation_values, load_config,
                     make_config, read_owned, refresh)
-from pi_catalog import merge_models, render_models
+from pi_catalog import merge_models, provider_digest, render_models
 
 LIMIT = 1024 * 1024
 MODEL_LIMIT = 1000
@@ -251,8 +251,8 @@ def write_catalog(cli, config, values, aliases_path, url, key_file, aliases):
                                         gateway_url=url, gateway_api_key=values["--gateway-api-key"],
                                         claude_bridge_only="--claude-bridge-only" in values),
                           values["--provider-name"])
-    updated = make_config(aliases, argv, {}, digest(models.encode()), digest(alias_text.encode()),
-                          config.get("defaultProfile"))
+    updated = make_config(aliases, argv, {}, provider_digest(models, values["--provider-name"]) or "unmanaged",
+                          digest(alias_text.encode()), config.get("defaultProfile"))
     # Atomic per-file replacement, not a cross-file transaction. The setup
     # receipt remains incomplete on I/O failure; inspect partial output before retrying.
     atomic_write(aliases_path, alias_text)

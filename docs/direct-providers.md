@@ -50,7 +50,7 @@ per-model context choices, while preserving other override fields and models. A 
 setup/update or launch fills only missing overrides, so it does not undo a saved
 choice. The choice is saved in the profile's `pi-shared-openai-context.json`, so
 models added later follow it (without one, they get their max).
-Gateway-generated and symlinked model files are refused. Existing Pi sessions
+Symlinked model files are refused; gateway providers in the same `models.json` are preserved. Existing Pi sessions
 must restart to read the change; a larger configured window does not itself
 consume tokens or guarantee provider entitlement.
 
@@ -64,8 +64,7 @@ saving the default (Ctrl+S in `/model`) affects only the current session.
 The launcher config now stores no model for this route (`"model": null`); an older
 pi-shared module rejects that, so after a rollback run `pi-shared setup` to regenerate it.
 
-`pi anthropic` and the generated zsh `pi-anthropic` helper select Pi's native
-Anthropic provider. In Pi run `/login anthropic` and select Claude Pro/Max OAuth;
+`pi anthropic` selects Pi's native Anthropic provider. In Pi run `/login anthropic` and select Claude Pro/Max OAuth;
 Pi stores and refreshes its own credential. **This is not the same billing as
 Codex:** Pi's provider documentation says third-party Claude Pro/Max usage draws
 from [extra usage](https://claude.ai/settings/usage) billed per token, not plan
@@ -73,9 +72,7 @@ limits. No login or charge is triggered by setup. Alternatively use `/login
 anthropic` to store an API key, or set `ANTHROPIC_API_KEY`; Pi's saved auth
 credential takes priority over the environment. The launcher does not create
 or switch credentials. `pi anthropic` follows that profile's `/model`-saved
-Anthropic default (fallback: `claude-sonnet-4-6`), while `pi-anthropic` uses
-that fallback unless overridden with `--model` and scopes its picker to
-`anthropic/*`. Direct launchers are opt-in; `PI_SHARED_DIRECT_LAUNCHERS=0` omits
+Anthropic default (fallback: `claude-sonnet-4-6`). Direct launchers are opt-in; `PI_SHARED_DIRECT_LAUNCHERS=0` omits
 both shortcuts, and an existing opt-out is preserved on reruns. `pi models`
 lists configured shortcuts, not every native Pi model. A preset label appears even
 before authentication; the `/model` picker only shows models with available
@@ -106,18 +103,19 @@ or editing the installed Homebrew runtime does not update Pi.
 - `pi models`, launcher checks, and launcher refresh run offline. Direct launches
   do not depend on a gateway service. They still require valid native provider
   credentials and network access when applicable.
-- Direct access and gateway access can coexist. An explicit gateway-enabled
-  setup can upgrade a generated direct-only launcher, retaining native provider
-  settings, credentials, the default profile, and the subscription-shortcut
-  preference. Gateway shortcuts use a separate managed profile; adding them
-  does not make gateway routing the default.
+- Direct access and gateway access coexist in the unified `~/.pi/agent` profile
+  (`models.json` uses per-provider ownership: gateway updates replace only the
+  gateway provider, while Codex context overrides update only `openai`/`openai-codex`).
+  An explicit gateway-enabled setup can upgrade a generated direct-only launcher,
+  retaining native provider settings, credentials, the default profile, and the
+  subscription-shortcut preference; adding gateway routes does not change the saved default.
 - Installer integrations authorize this additive transition with
   `pi-shared-install --enable-gateway` (or `PI_SHARED_ENABLE_GATEWAY=1`) and
   `PI_SHARED_DIRECT_ONLY=0`. Prefer the CLI flag so older installers fail closed
   instead of ignoring an unfamiliar environment variable. Ordinary refreshes
-  do not change connection policy. A custom/malformed launcher or an existing
-  destination `models.json` is refused before installer writes; select a new
-  dedicated gateway profile or explicitly reconcile that configuration first.
+  do not change connection policy. Symlinked or malformed `models.json` files are
+  refused before installer writes; existing valid native providers are preserved
+  when merging gateway models.
   Remote-gateway integrations should bootstrap with an absent alias-catalog
   path, then run `pi-gateway connect`, rather than adopt stale local aliases.
 - Existing gateway/legacy launcher configurations are refused, not overwritten.

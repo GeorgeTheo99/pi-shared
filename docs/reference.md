@@ -176,8 +176,8 @@ Current generated `pi-*` shell launchers call this automatically before writing 
 
 It reads the alias file and emits:
 
-- `models.json` — a Pi provider/models config with capability-aware reasoning controls, protocol/tool/replay compatibility, api_type selection, vision heuristics, and anthropic baseUrl overrides. pi-catalog owns only the providers that point at its gateway endpoint and merges them into an existing file: other providers, other top-level keys, and the owner's `modelOverrides` inside the generated provider are preserved. Customize gateway models in the gateway, or with `modelOverrides`; other edits inside the generated provider are replaced on the next render. An unparseable file is refused, not replaced.
-- `pi-launchers.zsh` — `pi-<alias>()` + `pi-list` + `pi-restart` (+ optional `pi-default`/`pi-openai`/`pi-anthropic` via `--direct-launchers`). `pi-list` groups catalog launchers into local and cloud sections from the catalog's canonical `cloud:` key namespace, with direct Pi and management commands shown separately. No `claude-*`/`codex-*` — standardize on `pi`.
+- `models.json` — a Pi provider/models config with capability-aware reasoning controls, protocol/tool/replay compatibility, api_type selection, vision heuristics, and anthropic baseUrl overrides. pi-catalog owns only the providers that point at its gateway endpoint and merges them into `~/.pi/agent/models.json` (preserving native `openai`/`openai-codex` overrides, other providers, other top-level keys, and the owner's `modelOverrides` inside the generated provider). Customize gateway models in the gateway, or with `modelOverrides`; other edits inside the generated provider are replaced on the next render. An unparseable file is refused, not replaced.
+- `launcher.json` (`--cli-out`) — unified data-only JSON route/status config consumed by `bin/pi-launch` (legacy `pi-launchers.zsh` generation has been retired).
 
 The model id in the launcher always matches the id in `models.json` (local = alias key / omlx_id, cloud = provider_model_id), so the two can never drift.
 
@@ -207,9 +207,14 @@ Contract:
   API key is refused rather than billed (`pi-openai` and `pi-vanilla` apply the
   same rule; `pi-vanilla` falls back to `openai-codex` instead of refusing).
   `pi openai --set-context=standard|max` saves each model's default or max context
-  for every subscription model (`openai` and legacy `openai-codex`) in that native profile
-  and exits without launching Pi; it changes existing override values only when
-  explicitly invoked and refuses the configured gateway-generated model output.
+  for every subscription model (`openai` and legacy `openai-codex`) in that profile's
+  `models.json` and exits without launching Pi; it preserves gateway providers in the same file.
+  `pi claude` and `pi fable|opus|sonnet|haiku` launch through `pi-claude-bridge` in
+  the unified `~/.pi/agent` profile with no `--models` scope restriction, so `/model` can
+  switch mid-session across every configured provider. Env sanitization is profile-driven
+  (clearing `OPENAI_API_KEY`/`OPENAI_BASE_URL` whenever `auth.json` has ChatGPT OAuth, and
+  clearing `ANTHROPIC_*` whenever `--claude-bridge-only` is active or `pi-claude-bridge` is
+  loaded without native Anthropic auth) so mid-session `/model` switching stays subscription-safe.
   `pi anthropic` selects native Anthropic and its saved model default (otherwise
   `claude-sonnet-4-6`); native `/login anthropic` OAuth credentials take priority
   over `ANTHROPIC_API_KEY`. Anthropic OAuth third-party usage is billed as extra
@@ -307,8 +312,8 @@ subscription through claude-bridge: it omits the direct `anthropic` route and ev
 catalog model that is Anthropic-hosted or Claude-family (`claude-*` model ids, as
 subagent routing uses) from both the launcher routes and the generated `models.json`
 provider. Invoking a removed Claude model alias (such as `pi fable52`) auto-routes
-through `claude-bridge/<model>` when a profile loads `pi-claude-bridge` (`~/.pi/agent`
-or `~/.pi-claude/agent`, stripping `ANTHROPIC_*` API env vars so Claude Code uses the
+through `claude-bridge/<model>` when the unified profile (`~/.pi/agent` or explicit
+`PI_CODING_AGENT_DIR`) loads `pi-claude-bridge`, stripping `ANTHROPIC_*` API env vars so Claude Code uses the
 subscription), and never falls back to Pi's native `anthropic` provider. When
 `pi-claude-bridge` is not loaded — or for the removed `pi anthropic` preset — it fails
 with a pointer to `pi --model claude-bridge/<model>` instead of starting Pi with the
