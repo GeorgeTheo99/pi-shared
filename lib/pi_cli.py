@@ -242,8 +242,11 @@ def claude_bridge_models(executable, profile, env):
     return models
 
 
+CLAUDE_FAMILY_RANK = {"fable": 4, "opus": 3, "sonnet": 2, "haiku": 1}
+
+
 def pick_claude_model(models, *, family=None, saved_default=None):
-    """Select the newest model of `family`, or the saved/first claude-bridge model."""
+    """Select the newest model of `family`, or the saved/highest-versioned claude-bridge model."""
     if family:
         pattern = re.compile(rf"^claude-{re.escape(family)}-(\d+)(?:-(\d+))?$")
         matches = []
@@ -257,7 +260,18 @@ def pick_claude_model(models, *, family=None, saved_default=None):
         return matches[-1][1]
     if saved_default and saved_default.get("provider") == "claude-bridge" and saved_default.get("model") in models:
         return saved_default["model"]
-    return models[0] if models else None
+    if not models:
+        return None
+    ranked = []
+    for index, model in enumerate(models):
+        match = re.match(r"^claude-([a-z0-9]+)-(\d+)(?:-(\d+))?$", model)
+        if match:
+            fam, major, minor = match.group(1), int(match.group(2)), int(match.group(3) or 0)
+            ranked.append(((major, minor, CLAUDE_FAMILY_RANK.get(fam, 0), -index), model))
+    if ranked:
+        ranked.sort(key=lambda item: item[0])
+        return ranked[-1][1]
+    return models[0]
 
 
 def claude_missing_error(shortcut, profile, env):
@@ -735,6 +749,33 @@ def native_model_file(config, profile):
 
 
 ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-neon"
+ANTIGRAVITY_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ANTIGRAVITY_EFFORT_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$")
+
+
+def antigravity_first_model(env=None):
+    """Return the first base model slug listed by `agy models`, or None when unavailable."""
+    binary = antigravity_binary(env)
+    if not binary:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "models"],
+            env=os.environ if env is None else env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        slug, name = line.split("\t", 1)
+        slug = slug.strip()
+        if slug and ANTIGRAVITY_SLUG_RE.fullmatch(slug) and name.strip():
+            return ANTIGRAVITY_EFFORT_RE.sub("", slug) or slug
+    return None
 
 
 def antigravity_nesting_blocked(env=None):
@@ -1093,7 +1134,11 @@ def main(argv=None):
             if alias == "openai" and route["provider"] == "openai" and not route["gateway"]:
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
             if alias in ("openai", "anthropic", "antigravity") and not route["gateway"]:
+                default = saved_model_default(config, profile)
                 route = native_default_route(route, config, profile)
+                if alias == "antigravity" and not (default and default["provider"] == "antigravity"):
+                    if (first := antigravity_first_model(env)) is not None:
+                        route = {**route, "model": first}
             if route["model"] is None:
                 model = pi_default_model(executable, route["provider"])
                 if model is None:

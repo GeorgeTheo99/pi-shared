@@ -51,7 +51,6 @@ export const ANTIGRAVITY_MODES = ["bypass", "auto", "default", "accept-edits", "
 export type AntigravityMode = (typeof ANTIGRAVITY_MODES)[number];
 export const DEFAULT_ANTIGRAVITY_MODE: AntigravityMode = "bypass";
 
-const PREFERRED_FIRST_MODEL = "gemini-4-neon";
 const FALLBACK_MODELS: AntigravityListedModel[] = [{ slug: "gemini-4-neon", name: "Gemini 4 Neon" }];
 const MODEL_LIST_STARTUP_WAIT_MS = 1_500;
 const CONTEXT_WINDOW = 1_048_576;
@@ -136,8 +135,8 @@ export function acpSessionModeFor(mode: AntigravityMode): string {
 
 /**
  * Collapses `agy models` entries (which include per-effort slugs like
- * `gemini-4-neon-high`) to deduplicated base models, putting `gemini-4-neon`
- * first if present, with a non-empty fallback so startup never blocks long.
+ * `gemini-4-neon-high`) to deduplicated base models in `agy models` order,
+ * with a non-empty fallback so startup never blocks long.
  */
 export function buildAntigravityProviderModels(listed: AntigravityListedModel[]): ProviderModelConfig[] {
 	const deduped = new Map<string, string>();
@@ -153,11 +152,6 @@ export function buildAntigravityProviderModels(listed: AntigravityListedModel[])
 	}
 
 	const entries = [...deduped.entries()];
-	const preferredIndex = entries.findIndex(([id]) => id === PREFERRED_FIRST_MODEL);
-	if (preferredIndex > 0) {
-		const [preferred] = entries.splice(preferredIndex, 1);
-		entries.unshift(preferred);
-	}
 
 	return entries.map(([id, name]) => ({
 		id,

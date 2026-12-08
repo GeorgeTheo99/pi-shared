@@ -1210,11 +1210,24 @@ def test_antigravity_shortcut_requires_direct_and_agy_binary(machine, tmp_path):
     assert missing.returncode == 1 and "requires the Antigravity CLI" in missing.stderr
     assert invocation(launch(machine, "--", "antigravity"))["argv"] == ["--", "antigravity"]
 
-    # With agy installed, pi antigravity routes to antigravity/gemini-4-neon and shows in pi models --direct.
+    # With agy installed, pi antigravity uses the first model from `agy models`
+    # (stripping effort suffix), falling back to gemini-4-neon when `agy models` is empty.
     ag_env = {"PI_ANTIGRAVITY_BIN": str(fake_agy)}
     assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
         "--provider", "antigravity", "--model", "gemini-4-neon",
     ]
+    fake_agy.write_text("#!/bin/sh\nprintf 'Fetching available models...\\ngemini-5-nova-high\\tGemini 5 Nova (High)\\ngemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n")
+    assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-5-nova",
+    ]
+    # A saved antigravity default overrides the first model from `agy models`.
+    agent = machine["home"] / ".pi/agent"
+    agent.mkdir(parents=True, exist_ok=True)
+    (agent / "settings.json").write_text(json.dumps({"defaultProvider": "antigravity", "defaultModel": "gemini-4-carbon"}))
+    assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon",
+    ]
+    (agent / "settings.json").unlink()
     assert invocation(launch(machine, "antigravity", "--model", "claude-opus-5-5", env_extra=ag_env))["argv"] == [
         "--provider", "antigravity", "--model", "claude-opus-5-5",
     ]
@@ -1289,7 +1302,8 @@ def test_claude_and_family_shortcuts_run_in_unified_profile_without_models_scope
     (agent / "settings.json").write_text(json.dumps({"packages": ["npm:pi-claude-bridge@0.11.0"]}))
 
     inv_claude = invocation(launch(machine, "claude", "-p", "hi", env_extra={"ANTHROPIC_API_KEY": "sk-ant"}))
-    assert inv_claude["argv"] == ["--provider", "claude-bridge", "--model", "claude-sonnet-4-6", "-p", "hi"]
+    # Without a saved default, bare `pi claude` picks the highest-versioned model (claude-opus-5-5).
+    assert inv_claude["argv"] == ["--provider", "claude-bridge", "--model", "claude-opus-5-5", "-p", "hi"]
     assert "--models" not in inv_claude["argv"]
     assert inv_claude["env"]["PI_CODING_AGENT_DIR"] is None
     assert inv_claude["env"]["ANTHROPIC_API_KEY"] is None
@@ -1306,10 +1320,10 @@ def test_claude_and_family_shortcuts_run_in_unified_profile_without_models_scope
     override = invocation(launch(machine, "claude", "--model", "claude-opus-4-6"))
     assert override["argv"] == ["--provider", "claude-bridge", "--model", "claude-opus-4-6"]
 
-    # Saving default works and `pi claude` honors the saved claude-bridge default.
-    saved = launch(machine, "opus", "--default")
+    # Saving default works and `pi claude` honors the saved claude-bridge default over highest-versioned.
+    saved = launch(machine, "sonnet", "--default")
     assert saved.returncode == 0, saved.stderr
-    assert invocation(launch(machine, "claude"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-opus-5-5"]
+    assert invocation(launch(machine, "claude"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-sonnet-4-6"]
 
     # `pi models --direct` includes `claude`.
     listed = json.loads(launch(machine, "models", "--direct", "--json", upstream=False).stdout)

@@ -383,8 +383,8 @@ test("pure helpers: model collapsing, thinking mapping, latest user block extrac
 		{ slug: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
 	]);
 	assert.deepEqual(models.map((m) => ({ id: m.id, name: m.name })), [
-		{ id: "gemini-4-neon", name: "Gemini 4 Neon" },
 		{ id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+		{ id: "gemini-4-neon", name: "Gemini 4 Neon" },
 	]);
 	assert.equal((models[0] as any).contextWindow, 1_048_576);
 	assert.equal((models[0] as any).reasoning, true);
@@ -943,8 +943,8 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	const provider = providers.get("antigravity");
 	assert.ok(provider, "antigravity provider registered");
 	assert.equal(provider.api, "antigravity-acp");
-	assert.equal(provider.models[0].id, "gemini-4-neon");
-	assert.equal(provider.models[1].id, "claude-opus-5-5");
+	assert.equal(provider.models[0].id, "claude-opus-5-5");
+	assert.equal(provider.models[1].id, "gemini-4-neon");
 
 	const widgetHistory: Array<{ key: string; set: boolean }> = [];
 	const statusHistory: Array<{ key: string; value: string | undefined }> = [];
