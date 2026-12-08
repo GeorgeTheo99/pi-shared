@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import {
   ANTIGRAVITY_PROVIDER,
   antigravityBaseSlug,
+  antigravityEffortRank,
   listAntigravityModels,
   type AntigravityListedModel,
 } from "../_shared/antigravity.ts";
@@ -239,7 +240,8 @@ function modelScore(model: PanelModel, currentFamily?: string, preferredRank = 9
   const apiRoutedClaudePenalty =
     model.family === "claude" && !isSubscriptionClaude(model) && model.provider !== ANTIGRAVITY_PROVIDER ? -20_000 : 0;
   const reasoning = model.reasoning ? 500 : 0;
-  return preference + differentFamily + subscriptionGpt + apiRoutedGptPenalty + subscriptionClaude + apiRoutedClaudePenalty + subscriptionGemini + reasoning + Math.floor(model.contextWindow / 10_000) + Math.floor(model.maxTokens / 10_000);
+  const agyEffort = model.provider === ANTIGRAVITY_PROVIDER ? antigravityEffortRank(model.id) : 0;
+  return preference + differentFamily + subscriptionGpt + apiRoutedGptPenalty + subscriptionClaude + apiRoutedClaudePenalty + subscriptionGemini + reasoning + agyEffort + Math.floor(model.contextWindow / 10_000) + Math.floor(model.maxTokens / 10_000);
 }
 
 function modelIsExcluded(model: PanelModel, config: PanelConfig): boolean {
@@ -267,24 +269,29 @@ export function selectModels(
   const current = options.current ? resolveModel(models, options.current) : undefined;
   const mode = options.mode === "compare" ? "compare" : "single";
   const eligible = options.requiresImages ? models.filter((model) => model.images) : models;
-  const selectable = eligible.filter(
-    (model) => model.key !== current?.key && !modelIsExcluded(model, config),
-  );
+  const ordered = orderedCandidates(eligible, config, current, mode).filter((model) => model.key !== current?.key);
   const explicitPatterns = options.explicit?.map((pattern) => pattern.trim()).filter(Boolean) ?? [];
   const resolvedExplicit: PanelModel[] = [];
   const unresolvedExplicit: string[] = [];
   for (const pattern of explicitPatterns) {
     const normalized = pattern.toLowerCase();
-    const exact = models.find((model) =>
-      [model.key, model.id].some((value) => value.toLowerCase() === normalized),
-    );
-    if (exact) {
-      const selectableExact = selectable.find((model) => model.key === exact.key);
+    const exactKey = models.find((model) => model.key.toLowerCase() === normalized);
+    if (exactKey) {
+      const selectableExact = ordered.find((model) => model.key === exactKey.key);
       if (selectableExact) resolvedExplicit.push(selectableExact);
       else unresolvedExplicit.push(pattern);
       continue;
     }
-    const resolved = resolveModel(selectable, pattern);
+    const exactId = ordered.find((model) => model.id.toLowerCase() === normalized);
+    if (exactId) {
+      resolvedExplicit.push(exactId);
+      continue;
+    }
+    if (models.some((model) => model.id.toLowerCase() === normalized)) {
+      unresolvedExplicit.push(pattern);
+      continue;
+    }
+    const resolved = resolveModel(ordered, pattern);
     if (resolved) resolvedExplicit.push(resolved);
     else unresolvedExplicit.push(pattern);
   }
@@ -292,7 +299,6 @@ export function selectModels(
   if (explicitPatterns.length > 0) return { selected: explicit, current, mode, unresolved: unresolvedExplicit };
 
   const count = Math.max(1, Math.min(8, options.count ?? config.defaultCompareCount ?? (mode === "compare" ? 3 : 1)));
-  const ordered = orderedCandidates(eligible, config, current, mode).filter((model) => model.key !== current?.key);
 
   if (mode === "single") {
     const selected = ordered.find((model) => model.family !== current?.family) ?? ordered[0];

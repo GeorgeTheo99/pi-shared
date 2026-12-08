@@ -65,7 +65,7 @@ const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i;
 export const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
 	"This session is hosted inside Pi with a `pi-session` MCP server.",
 	"- `memory_read` / `memory_write`: the user's curated machine-local Pi project memory for this repository (durable, non-derivable facts only; never secrets).",
-	"- `ask_pi_model`: when the user asks to consult another Pi model (for example `pi openai`, `pi qwen`, `pi fable`, or `provider/model` such as `claude-bridge/claude-opus-5-5`).",
+	"- `ask_pi_model`: consult another model (`openai`, `fable`, `claude-bridge/claude-opus-5-5`, or Antigravity Gemini like `antigravity/gemini-4-carbon` / `carbon`); Gemini models in `agy` default to Antigravity—only set `viaApi: true` if the user explicitly asks for the API.",
 	"- `pi_peers` (when listed): other live Pi sessions on this machine.",
 	"- pi-shared tools and the user's shared preferences come from the `pi-shared` Antigravity customizations when installed.",
 ].join("\n");
@@ -74,7 +74,15 @@ export const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
 const SHARED_MCP_SERVER_PATH = fileURLToPath(new URL("../../tools/pi-shared-mcp/server.mjs", import.meta.url));
 /** Standalone pi-session server, used when `tools/pi-shared-mcp` is absent. */
 const LEGACY_MCP_SERVER_PATH = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url));
-const PI_SESSION_PASSTHROUGH_ENV = ["PI_MEMORY_DIR", "PI_ANTIGRAVITY_PI_BIN", "PI_CODING_AGENT_DIR", "PI_SESSION_COORDINATOR_DIR"] as const;
+const PI_SESSION_PASSTHROUGH_ENV = [
+	"PI_MEMORY_DIR",
+	"PI_ANTIGRAVITY_BIN",
+	"PI_ANTIGRAVITY_PI_BIN",
+	"PI_ANTIGRAVITY_ASK_TIMEOUT_MS",
+	"PI_SHARED_MCP_ASK_TIMEOUT_MS",
+	"PI_CODING_AGENT_DIR",
+	"PI_SESSION_COORDINATOR_DIR",
+] as const;
 
 /**
  * pi-session/pi-shared MCP tools auto-mode approves without prompting.

@@ -723,6 +723,7 @@ test("mcp-server.mjs serves memory_read, memory_write, and ask_pi_model with ant
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 	const fakePiRecord = path.join(dir, "pi-calls.jsonl");
+	const fakeAgyRecord = path.join(dir, "agy-calls.jsonl");
 	const fakePi = writeExecutableScript(dir, "fake-pi.mjs", `
 import fs from "node:fs";
 fs.appendFileSync(${JSON.stringify(fakePiRecord)}, JSON.stringify({
@@ -733,6 +734,23 @@ fs.appendFileSync(${JSON.stringify(fakePiRecord)}, JSON.stringify({
 }) + "\\n");
 process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 `);
+	const fakeAgy = writeExecutableScript(dir, "fake-agy.mjs", `
+import fs from "node:fs";
+const argv = process.argv.slice(2);
+if (argv[0] === "models") {
+	process.stdout.write("gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\ngemini-4-carbon-high\\tGemini 4 Carbon (High)\\n");
+	process.exit(0);
+}
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+	fs.appendFileSync(${JSON.stringify(fakeAgyRecord)}, JSON.stringify({ argv, noNest: process.env.PI_ANTIGRAVITY_NO_NEST, cwd: process.cwd() }) + "\\n");
+	const modelIdx = argv.indexOf("--model");
+	const model = modelIdx >= 0 ? argv[modelIdx + 1] : "default";
+	process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "agy:" + model } }) + "\\n");
+});
+`);
 
 	const child = spawn(process.execPath, ["--no-warnings", mcpServerPath], {
 		cwd: projectDir,
@@ -742,6 +760,7 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 			PI_MEMORY_DIR: memoryDir,
 			PI_ANTIGRAVITY_CWD: projectDir,
 			PI_ANTIGRAVITY_PI_BIN: fakePi,
+			PI_ANTIGRAVITY_BIN: fakeAgy,
 			PI_CODING_AGENT_DIR: agentDir,
 			PI_LAUNCHER_CONFIG: launcherConfig,
 		},
@@ -810,15 +829,31 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 	assert.equal(secretRes.result.isError, true);
 	assert.match(secretRes.result.content[0].text, /looks like a secret/);
 
-	// ask_pi_model blocks antigravity models (case-insensitive)
-	for (const blocked of ["antigravity", "ANTIGRAVITY", "antigravity/gemini-4-neon", "Antigravity/claude-opus-5-5", "antigravity:high"]) {
-		const res = await rpc("tools/call", {
-			name: "ask_pi_model",
-			arguments: { model: blocked, prompt: "hi" },
-		});
-		assert.equal(res.result.isError, true, blocked);
-		assert.match(res.result.content[0].text, /Refusing to invoke Antigravity model/i);
-	}
+	// ask_pi_model routes antigravity/* and covered Gemini models directly to read-only headless agy
+	const agyCall = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "antigravity/gemini-4-carbon", prompt: "hi" },
+	});
+	assert.equal(agyCall.result.isError, undefined);
+	assert.equal(agyCall.result.content[0].text, "agy:gemini-4-carbon-high");
+
+	const agyGeminiDefault = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "ls99-models/google/gemini-4-carbon", prompt: "hi" },
+	});
+	assert.equal(agyGeminiDefault.result.isError, undefined);
+	assert.equal(agyGeminiDefault.result.content[0].text, "agy:gemini-4-carbon-high");
+
+	const agyViaApiBlocked = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "antigravity/gemini-4-carbon", prompt: "hi", viaApi: true },
+	});
+	assert.equal(agyViaApiBlocked.result.isError, true);
+	assert.match(agyViaApiBlocked.result.content[0].text, /Cannot combine viaApi: true/i);
+
+	const agyCalls = readJsonLines(fakeAgyRecord);
+	assert.equal(agyCalls.length, 2);
+	assert.equal(agyCalls.every((c) => c.noNest === "1"), true);
 
 	// ask_pi_model with provider/model (contains /)
 	const modelCall = await rpc("tools/call", {

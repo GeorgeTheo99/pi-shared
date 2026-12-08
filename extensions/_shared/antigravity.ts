@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +21,16 @@ export function isAntigravityNestingBlocked(env: NodeJS.ProcessEnv = process.env
 }
 
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/;
+const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/i;
+const EFFORT_RANK: Record<string, number> = {
+	high: 5,
+	xhigh: 4,
+	max: 4,
+	medium: 3,
+	low: 1,
+};
+const QUOTA_TIMEOUT_MS = 5_000;
+const EPOCH_RESET = "1970-01-01T00:00:00Z";
 const THINKING_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
@@ -63,6 +72,28 @@ export function parseAntigravityModel(model: string | undefined): AntigravityMod
 /** The model a slug runs with its effort tier removed: gemini-4-neon-high is gemini-4-neon. */
 export function antigravityBaseSlug(slug: string): string {
 	return slug.replace(EFFORT_SUFFIX, "");
+}
+
+/** Preference order for effort-suffixed slugs of one model: high > xhigh/max > medium > base > low. */
+export function antigravityEffortRank(slug: string): number {
+	const match = EFFORT_SUFFIX.exec(slug);
+	if (!match) return 2;
+	return EFFORT_RANK[match[1].toLowerCase()] ?? 2;
+}
+
+/** Picks the best effort-suffixed slug for a base model from `agy models` (prefers `-high`). */
+export function pickPreferredAntigravitySlug(
+	listed: AntigravityListedModel[],
+	baseSlug: string,
+): string | undefined {
+	const target = baseSlug.toLowerCase();
+	let best: { slug: string; rank: number } | undefined;
+	for (const entry of listed) {
+		if (antigravityBaseSlug(entry.slug).toLowerCase() !== target) continue;
+		const rank = antigravityEffortRank(entry.slug);
+		if (!best || rank > best.rank) best = { slug: entry.slug, rank };
+	}
+	return best?.slug;
 }
 
 /** agy --effort for a Pi thinking level; slugs that already name an effort keep it. */
@@ -152,12 +183,98 @@ export async function listAntigravityModels(env: NodeJS.ProcessEnv = process.env
 		return cachedModelList.models;
 	}
 	const models = await new Promise<AntigravityListedModel[]>((resolve) => {
-		execFile(binary, ["models"], { cwd: os.homedir(), timeout: MODEL_LIST_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
-			resolve(error ? [] : parseAntigravityModelList(String(stdout)));
-		});
+		execFile(
+			binary,
+			["models"],
+			{ cwd: os.homedir(), timeout: MODEL_LIST_TIMEOUT_MS, maxBuffer: 1024 * 1024, env },
+			(error, stdout) => {
+				resolve(error ? [] : parseAntigravityModelList(String(stdout)));
+			},
+		);
 	});
 	cachedModelList = { at: Date.now(), binary, models };
 	return models;
+}
+
+export interface AntigravityQuotaSummary {
+	summary: string;
+	exhausted: boolean;
+}
+
+/** Parses `agy usage --json` into a compact, email-free quota summary for a pool. */
+export function parseAntigravityQuotaSummary(
+	stdout: string,
+	family?: "gemini" | "claude",
+): AntigravityQuotaSummary | undefined {
+	let response: unknown;
+	try {
+		response = (JSON.parse(stdout) as { response?: unknown })?.response;
+	} catch {
+		return undefined;
+	}
+	if (typeof response !== "string" || !response.trim()) return undefined;
+	const pools = new Map<string, string[]>();
+	let exhausted = false;
+	for (const rawLine of response.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line || line.includes("@")) continue;
+		const [pool, limit, remaining, resetAt] = line.split("\t").map((part) => part.trim());
+		if (!pool || !limit || !remaining) continue;
+		const poolLower = pool.toLowerCase();
+		if (family === "gemini" && !poolLower.includes("gemini")) continue;
+		if (family === "claude" && !poolLower.includes("claude")) continue;
+		if (/^0+(?:\.0+)?%$/.test(remaining)) exhausted = true;
+		const reset = resetAt && resetAt !== EPOCH_RESET ? ` (resets ${resetAt})` : "";
+		const items = pools.get(pool) ?? [];
+		items.push(`${limit} ${remaining}${reset}`);
+		pools.set(pool, items);
+	}
+	if (pools.size === 0) return undefined;
+	const summary = [...pools.entries()].map(([pool, items]) => `Quota (${pool}): ${items.join("; ")}`).join(" | ");
+	return { summary, exhausted };
+}
+
+/** Best-effort `agy usage --json` probe for surfacing quota exhaustion on failure. */
+export async function readAntigravityQuotaSummary(
+	env: NodeJS.ProcessEnv = process.env,
+	family?: "gemini" | "claude",
+): Promise<AntigravityQuotaSummary | undefined> {
+	const binary = antigravityBinary(env);
+	if (!binary) return undefined;
+	return await new Promise<AntigravityQuotaSummary | undefined>((resolve) => {
+		let stdout = "";
+		let settled = false;
+		const done = (value: AntigravityQuotaSummary | undefined) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve(value);
+		};
+		let child;
+		try {
+			child = spawn(binary, ["usage", "--json"], {
+				cwd: os.homedir(),
+				stdio: ["ignore", "pipe", "ignore"],
+				env,
+			});
+		} catch {
+			done(undefined);
+			return;
+		}
+		const timer = setTimeout(() => {
+			try { child.kill("SIGTERM"); } catch {}
+			done(undefined);
+		}, QUOTA_TIMEOUT_MS);
+		timer.unref();
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			if (stdout.length < 256 * 1024) stdout += chunk;
+		});
+		child.on("error", () => done(undefined));
+		child.on("exit", (code) => {
+			done(code === 0 ? parseAntigravityQuotaSummary(stdout, family) : undefined);
+		});
+	});
 }
 
 /** Test hook. */

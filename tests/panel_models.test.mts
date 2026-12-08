@@ -276,3 +276,40 @@ test("compare mode counts effort tiers of one Antigravity model, and its Claude,
     .selected.map((model) => model.key);
   assert.deepEqual(keys.sort(), ["antigravity/gemini-4-neon-high", "claude-bridge/claude-opus-5-5"]);
 });
+
+test("explicit fuzzy panel selection prefers Antigravity Carbon (high) over API Carbon and lower effort tiers", () => {
+  const apiCarbon = {
+    provider: "ls99-models",
+    id: "google/gemini-4-carbon",
+    key: "ls99-models/google/gemini-4-carbon",
+    family: "gemini",
+    contextWindow: 1_000_000,
+    maxTokens: 64_000,
+    reasoning: true,
+    images: true,
+    source: "current" as const,
+  };
+  const agy = antigravityPanelModels([
+    { slug: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+    { slug: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+    { slug: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+    { slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    { slug: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  ]);
+  const all = [apiCarbon, ...agy];
+
+  // Fuzzy patterns prefer Antigravity and break effort ties in favor of -high.
+  assert.deepEqual(selectModels(all, {}, { explicit: ["carbon"] }).selected.map((m) => m.key), ["antigravity/gemini-4-carbon-high"]);
+  assert.deepEqual(selectModels(all, {}, { explicit: ["gemini-4-carbon"] }).selected.map((m) => m.key), ["antigravity/gemini-4-carbon-high"]);
+  assert.deepEqual(selectModels(all, {}, { explicit: ["neon"] }).selected.map((m) => m.key), ["antigravity/gemini-4-neon-high"]);
+
+  // Explicit API provider/model key still honors the API route.
+  assert.deepEqual(
+    selectModels(all, {}, { explicit: ["ls99-models/google/gemini-4-carbon"] }).selected.map((m) => m.key),
+    ["ls99-models/google/gemini-4-carbon"],
+  );
+
+  // Exact ID with multiple providers prefers the subscription provider (claude-bridge over anthropic).
+  const claudes = [claudeModel("anthropic", "claude-opus-5-5", 1_000_000), claudeModel("claude-bridge", "claude-opus-5-5")];
+  assert.deepEqual(selectModels(claudes, {}, { explicit: ["claude-opus-5-5"] }).selected.map((m) => m.key), ["claude-bridge/claude-opus-5-5"]);
+});

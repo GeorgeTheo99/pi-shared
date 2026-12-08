@@ -60,11 +60,12 @@ export const TOOL_DEFINITIONS = [
 	{
 		name: "ask_pi_model",
 		profile: "session",
-		description: "One-shot prompt to another Pi model or launcher alias (e.g. `openai`, `fable`, `claude-bridge/claude-opus-5-5`) via headless Pi with no tools or history. Antigravity models are rejected.",
+		description: "One-shot consultation of another model (`openai`, `fable`, `carbon`, `antigravity/<slug>`). Gemini models in `agy` default to read-only headless `agy`; set `viaApi: true` only when asked for API.",
 		inputSchema: object({
-			model: str("provider/model (passed to --model), a Pi launcher alias, or claude/fable/opus/sonnet/haiku."),
+			model: str("provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or claude/fable/opus/sonnet/haiku."),
 			prompt: str(),
 			thinking: oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+			viaApi: { type: "boolean", description: "Set true ONLY when the user explicitly asks to use the API/gateway route for a Gemini model that `agy` also offers." },
 		}, ["model", "prompt"]),
 		annotations: READ_ONLY,
 		call: async (args, ctx) => (await session()).askPiModel(args, ctx),

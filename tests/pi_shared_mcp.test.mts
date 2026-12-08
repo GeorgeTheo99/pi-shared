@@ -269,20 +269,81 @@ test("PI_SHARED_MCP_CWD takes precedence over PI_ANTIGRAVITY_CWD for the session
 	assert.equal(tools.baseCwd({ PI_ANTIGRAVITY_CWD: "/b" }), "/b");
 });
 
-test("ask_pi_model validation, recursion guard and Claude-bridge routing", (t) => {
+test("ask_pi_model validation, Antigravity-first Gemini routing, viaApi opt-in, and Claude-bridge routing", (t) => {
 	const dir = tempDir(t, "pi-shared-mcp-ask-");
-	for (const blocked of ["antigravity", "ANTIGRAVITY", "antigravity/gemini-4-neon", "Antigravity/claude-opus-5-5", "antigravity:high"]) {
-		assert.throws(() => session.validateAskPiModelArgs({ model: blocked, prompt: "hi" }), /Refusing to invoke Antigravity model/, blocked);
-	}
 	assert.throws(() => session.validateAskPiModelArgs({ model: "--model", prompt: "hi" }), /Invalid model identifier/);
+	assert.throws(() => session.validateAskPiModelArgs({ model: "antigravity/--dangerously-skip-permissions", prompt: "hi" }), /Invalid Antigravity model slug/);
+	assert.throws(() => session.validateAskPiModelArgs({ model: "antigravity/gemini-4-carbon", prompt: "hi", viaApi: true }), /Cannot combine viaApi: true/);
+	assert.throws(() => session.validateAskPiModelArgs({ model: "openai", prompt: "hi", viaApi: "yes" }), /`viaApi` must be a boolean/);
 	assert.throws(() => session.validateAskPiModelArgs({ model: "openai", prompt: "  " }), /non-empty `prompt`/);
 	assert.throws(() => session.validateAskPiModelArgs({ model: "openai", prompt: "x", thinking: "ultra" }), /Invalid thinking level/);
 
 	const bridgeDir = path.join(dir, "bridge-agent");
 	const plainDir = path.join(dir, "plain-agent");
+	const launcherConfig = path.join(dir, "launcher.json");
 	fs.mkdirSync(bridgeDir);
 	fs.mkdirSync(plainDir);
 	fs.writeFileSync(path.join(bridgeDir, "settings.json"), JSON.stringify({ packages: [{ source: "npm:pi-claude-bridge@0.11.0" }] }));
+	fs.writeFileSync(launcherConfig, JSON.stringify({
+		version: 1,
+		routes: {
+			openai: { provider: "openai", model: null },
+			gemini: { provider: "ls99-models", model: "google/gemini-4-carbon" },
+			gemini4: { provider: "ls99-models", model: "google/gemini-4-argon" },
+		},
+	}));
+
+	const agyModels = [
+		{ slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+		{ slug: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+		{ slug: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+		{ slug: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+		{ slug: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+		{ slug: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+	];
+	const baseEnv = { PI_CODING_AGENT_DIR: bridgeDir, PI_LAUNCHER_CONFIG: launcherConfig, HOME: dir };
+
+	// Explicit antigravity models resolve to direct headless agy and prefer -high for base slugs.
+	const agyExplicit = session.resolveAskTarget({ model: "antigravity/gemini-4-carbon", prompt: "p" }, baseEnv, agyModels);
+	assert.equal(agyExplicit.kind, "antigravity");
+	assert.equal(agyExplicit.slug, "gemini-4-carbon-high");
+	assert.equal(agyExplicit.effort, undefined);
+	assert.equal(agyExplicit.env.PI_ANTIGRAVITY_NO_NEST, "1");
+
+	const agyLow = session.resolveAskTarget({ model: "antigravity/gemini-4-carbon", prompt: "p", thinking: "low" }, baseEnv, agyModels);
+	assert.equal(agyLow.kind, "antigravity");
+	assert.equal(agyLow.slug, "gemini-4-carbon");
+	assert.equal(agyLow.effort, "low");
+
+	// Gemini models covered by agy default to Antigravity across provider IDs, launcher aliases, and short names.
+	for (const input of ["ls99-models/google/gemini-4-carbon", "google/gemini-4-carbon", "gemini", "carbon"]) {
+		const target = session.resolveAskTarget({ model: input, prompt: "p" }, baseEnv, agyModels);
+		assert.equal(target.kind, "antigravity", input);
+		assert.equal(target.slug, "gemini-4-carbon-high", input);
+	}
+	const neonShort = session.resolveAskTarget({ model: "neon", prompt: "p" }, baseEnv, agyModels);
+	assert.equal(neonShort.kind, "antigravity");
+	assert.equal(neonShort.slug, "gemini-4-neon-high");
+
+	// viaApi: true opts into the API/gateway route.
+	const apiCarbon = session.resolveAskTarget({ model: "ls99-models/google/gemini-4-carbon", prompt: "p", viaApi: true }, baseEnv, agyModels);
+	assert.equal(apiCarbon.kind, "pi");
+	assert.deepEqual(apiCarbon.argv, ["-p", "--no-session", "--no-tools", "--no-context-files", "--model", "ls99-models/google/gemini-4-carbon", "p"]);
+
+	const apiGeminiAlias = session.resolveAskTarget({ model: "gemini", prompt: "p", viaApi: true }, baseEnv, agyModels);
+	assert.equal(apiGeminiAlias.kind, "pi");
+	assert.deepEqual(apiGeminiAlias.argv, ["gemini", "-p", "--no-session", "--no-tools", "--no-context-files", "p"]);
+
+	// Gemini models NOT offered by agy (e.g. argon via gemini4) stay on Pi/gateway.
+	const argonAlias = session.resolveAskTarget({ model: "gemini4", prompt: "p" }, baseEnv, agyModels);
+	assert.equal(argonAlias.kind, "pi");
+	assert.deepEqual(argonAlias.argv, ["gemini4", "-p", "--no-session", "--no-tools", "--no-context-files", "p"]);
+
+	// Claude stays on claude-bridge (never hijacked to agy).
+	const claudeTarget = session.resolveAskTarget({ model: "anthropic/claude-opus-5-5", prompt: "p" }, baseEnv, agyModels);
+	assert.equal(claudeTarget.kind, "pi");
+	assert.equal(claudeTarget.resolvedModel, "claude-bridge/claude-opus-5-5");
+
 	const routed = session.resolvePiInvocation({ model: "anthropic/claude-opus-5-5", prompt: "p" }, { PI_CODING_AGENT_DIR: bridgeDir, PI_LAUNCHER_CONFIG: path.join(dir, "none.json") });
 	assert.equal(routed.resolvedModel, "claude-bridge/claude-opus-5-5");
 	assert.equal(routed.env.PI_ANTIGRAVITY_NO_NEST, "1");
@@ -293,7 +354,7 @@ test("ask_pi_model validation, recursion guard and Claude-bridge routing", (t) =
 	assert.deepEqual(noLauncher.argv, ["-p", "--no-session", "--no-tools", "--no-context-files", "--model", "qwen", "--thinking", "low", "p"]);
 });
 
-test("ask_pi_model runs headless Pi with PI_ANTIGRAVITY_NO_NEST=1 over stdio", posixOnly, async (t) => {
+test("ask_pi_model runs headless Pi and read-only headless agy with PI_ANTIGRAVITY_NO_NEST=1 over stdio", posixOnly, async (t) => {
 	const dir = tempDir(t, "pi-shared-mcp-askpi-");
 	const projectDir = path.join(dir, "project");
 	const piAgent = path.join(dir, "agent");
@@ -301,23 +362,86 @@ test("ask_pi_model runs headless Pi with PI_ANTIGRAVITY_NO_NEST=1 over stdio", p
 	fs.mkdirSync(piAgent);
 	fs.writeFileSync(path.join(piAgent, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
 	const launcherConfig = path.join(dir, "launcher.json");
-	fs.writeFileSync(launcherConfig, JSON.stringify({ version: 1, routes: { openai: { provider: "openai" }, antigravity: {} } }));
-	const record = path.join(dir, "calls.jsonl");
+	fs.writeFileSync(launcherConfig, JSON.stringify({
+		version: 1,
+		routes: {
+			openai: { provider: "openai" },
+			gemini: { provider: "ls99-models", model: "google/gemini-4-carbon" },
+			antigravity: {},
+		},
+	}));
+	const piRecord = path.join(dir, "pi-calls.jsonl");
+	const agyRecord = path.join(dir, "agy-calls.jsonl");
 	const fakePi = writeExecutable(dir, "fake-pi.mjs", `
 import fs from "node:fs";
-fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify({ argv: process.argv.slice(2), noNest: process.env.PI_ANTIGRAVITY_NO_NEST, cwd: process.cwd() }) + "\\n");
+fs.appendFileSync(${JSON.stringify(piRecord)}, JSON.stringify({ argv: process.argv.slice(2), noNest: process.env.PI_ANTIGRAVITY_NO_NEST, cwd: process.cwd() }) + "\\n");
 if (process.argv.includes("fail")) { process.stderr.write("boom"); process.exit(3); }
 process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
+`);
+	const fakeAgy = writeExecutable(dir, "fake-agy.mjs", `
+import fs from "node:fs";
+const argv = process.argv.slice(2);
+if (argv[0] === "models") {
+	process.stdout.write("gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\ngemini-4-carbon-high\\tGemini 4 Carbon (High)\\ngemini-4-neon-high\\tGemini 4 Neon (High)\\n");
+	process.exit(0);
+}
+if (argv[0] === "usage" && argv.includes("--json")) {
+	process.stdout.write(JSON.stringify({
+		status: "SUCCESS",
+		response: "Gemini Models\\tWeekly Limit Remaining\\t65%\\t2026-12-12T22:19:43Z\\nGemini Models\\tFive Hour Limit Remaining\\t0%\\t2026-12-08T19:47:16Z\\n",
+	}) + "\\n");
+	process.exit(0);
+}
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+	fs.appendFileSync(${JSON.stringify(agyRecord)}, JSON.stringify({ argv, noNest: process.env.PI_ANTIGRAVITY_NO_NEST, cwd: process.cwd(), input }) + "\\n");
+	if (input.includes("trigger-quota")) {
+		process.stdout.write(JSON.stringify({ event: "result", result: { status: "ERROR", response: "", error: "Quota limit reached (429)" } }) + "\\n");
+		process.exit(1);
+	}
+	const modelIdx = argv.indexOf("--model");
+	const model = modelIdx >= 0 ? argv[modelIdx + 1] : "default";
+	process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "agy:" + model } }) + "\\n");
+});
 `);
 	const server = startServer(t, {
 		profile: "session",
 		cwd: projectDir,
-		env: { PI_SHARED_MCP_CWD: projectDir, PI_SHARED_MCP_PI_BIN: fakePi, PI_CODING_AGENT_DIR: piAgent, PI_LAUNCHER_CONFIG: launcherConfig },
+		env: {
+			PI_SHARED_MCP_CWD: projectDir,
+			PI_SHARED_MCP_PI_BIN: fakePi,
+			PI_ANTIGRAVITY_BIN: fakeAgy,
+			PI_CODING_AGENT_DIR: piAgent,
+			PI_LAUNCHER_CONFIG: launcherConfig,
+		},
 	});
 
-	const blocked = await server.call("ask_pi_model", { model: "antigravity/gemini-4-neon", prompt: "hi" });
-	assert.equal(blocked.isError, true);
-	assert.match(text(blocked), /Refusing to invoke Antigravity model/);
+	// Antigravity explicit, gateway Gemini ID, and short alias all route to read-only headless agy.
+	const agyDirect = await server.call("ask_pi_model", { model: "antigravity/gemini-4-neon", prompt: "hi" });
+	assert.equal(agyDirect.isError, undefined, text(agyDirect));
+	assert.equal(text(agyDirect), "agy:gemini-4-neon-high");
+
+	const carbonDefault = await server.call("ask_pi_model", { model: "ls99-models/google/gemini-4-carbon", prompt: "review" });
+	assert.equal(carbonDefault.isError, undefined, text(carbonDefault));
+	assert.equal(text(carbonDefault), "agy:gemini-4-carbon-high");
+
+	const carbonShort = await server.call("ask_pi_model", { model: "carbon", prompt: "review short" });
+	assert.equal(carbonShort.isError, undefined, text(carbonShort));
+	assert.equal(text(carbonShort), "agy:gemini-4-carbon-high");
+
+	// Quota error fails loudly with usage reset info and forbids silent API fallback.
+	const quotaFail = await server.call("ask_pi_model", { model: "carbon", prompt: "trigger-quota" });
+	assert.equal(quotaFail.isError, true);
+	assert.match(text(quotaFail), /Quota limit reached/);
+	assert.match(text(quotaFail), /Quota \(Gemini Models\): .*Five Hour Limit Remaining 0% \(resets 2026-12-08T19:47:16Z\)/);
+	assert.match(text(quotaFail), /do not retry with viaApi: true/);
+
+	// Explicit viaApi: true routes Gemini through headless Pi instead of agy.
+	const carbonApi = await server.call("ask_pi_model", { model: "ls99-models/google/gemini-4-carbon", prompt: "via api", viaApi: true });
+	assert.equal(carbonApi.isError, undefined, text(carbonApi));
+	assert.equal(text(carbonApi), "answer:-p|--no-session|--no-tools|--no-context-files|--model|ls99-models/google/gemini-4-carbon|via api");
 
 	const explicit = await server.call("ask_pi_model", { model: "openai/gpt-5.4", thinking: "high", prompt: "say hello" });
 	assert.equal(text(explicit), "answer:-p|--no-session|--no-tools|--no-context-files|--model|openai/gpt-5.4|--thinking|high|say hello");
@@ -339,9 +463,13 @@ process.stdout.write("answer:" + process.argv.slice(2).join("|") + "\\n");
 	assert.equal(failed.isError, true);
 	assert.match(text(failed), /Pi \(openai\) failed \(exit code 3\): boom/);
 
-	const calls = readJsonLines(record);
-	assert.equal(calls.length, 6);
-	assert.ok(calls.every((call) => call.noNest === "1" && call.cwd === projectDir));
+	const piCalls = readJsonLines(piRecord);
+	assert.equal(piCalls.length, 7);
+	assert.ok(piCalls.every((call) => call.noNest === "1" && call.cwd === projectDir));
+
+	const agyCalls = readJsonLines(agyRecord);
+	assert.equal(agyCalls.length, 4);
+	assert.ok(agyCalls.every((call) => call.noNest === "1" && call.argv.includes("--disable-slash-commands") && call.argv.includes("--settings")));
 });
 
 test("pi_peers lists peers, sends bounded notifications and fails closed for replies, responses and acks", needsSdk, async (t) => {

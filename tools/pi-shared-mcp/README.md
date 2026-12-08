@@ -23,7 +23,7 @@ Each tool runs the **unmodified** pi-shared extension code through a small headl
 | Tool | Backed by | Notes |
 |---|---|---|
 | `memory_read` / `memory_write` | `extensions/_shared/project-memory.ts` | Same behavior as `antigravity-chat`'s session server, including secret rejection |
-| `ask_pi_model` | headless `pi -p --no-session --no-tools --no-context-files` | Rejects `antigravity*` models, sets `PI_ANTIGRAVITY_NO_NEST=1`, routes `anthropic/claude-*` to `claude-bridge/*`, fails closed on unknown launcher aliases |
+| `ask_pi_model` | `extensions/_shared/ask-pi-model.ts` (read-only headless `agy` or `pi -p --no-session --no-tools --no-context-files`) | Routes `antigravity/*` and Gemini models listed in `agy models` directly to read-only headless `agy` by default (fails loudly with `agy usage` quota info on error; pass `viaApi: true` only for explicit API opt-in); sets `PI_ANTIGRAVITY_NO_NEST=1`, routes `anthropic/claude-*` to `claude-bridge/*`, fails closed on unknown launcher aliases |
 | `pi_peers` | `_shared/coordinator-state.ts`, `session-coordinator` formatting | `sessions`, `send` (notification, optional acknowledgment receipt), `status`. The server is a short-lived sender with no inbox, so `requestResponse`, `inReplyTo` and `ack` are refused: they need the receiving Pi session. Same 5-per-minute send limit |
 | `web_search`, `web_fetch` | `websearch` extension → local-search MCP broker | Respects `webSearchEnabled: false` |
 | `deep_research` | `deep-research` extension | Saves a bundle and returns evidence |
@@ -46,7 +46,7 @@ A tool whose service is not configured or not running (pi-jobs, local-search, br
 | `PI_SHARED_MCP_CWD` (or `PI_ANTIGRAVITY_CWD`) | Project directory; defaults to the process cwd |
 | `PI_SHARED_MCP_SDK_DIR` | Installed `@earendil-works/pi-coding-agent` package directory, when not auto-detected |
 | `PI_SHARED_MCP_PI_BIN` (or `PI_ANTIGRAVITY_PI_BIN`) | `pi` binary for `ask_pi_model` |
-| `PI_SHARED_MCP_ASK_TIMEOUT_MS` (or `PI_ANTIGRAVITY_ASK_TIMEOUT_MS`) | `ask_pi_model` timeout, default 180 s |
+| `PI_SHARED_MCP_ASK_TIMEOUT_MS` (or `PI_ANTIGRAVITY_ASK_TIMEOUT_MS`) | `ask_pi_model` timeout, default 600 s |
 | `PI_SHARED_MCP_VERIFICATION_TRUST` | User-approved SHA256 of the project's `.pi/verification.json` for `pi_verify run` |
 | `PI_SHARED_MCP_SESSION_NAME` | Sender name shown to peers by `pi_peers send` |
 
