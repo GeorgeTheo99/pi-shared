@@ -94,10 +94,10 @@ export function parseInitialActivityMode(env: NodeJS.ProcessEnv = process.env): 
 
 export function parseInitialThinkingMode(env: NodeJS.ProcessEnv = process.env): ThinkingViewMode {
 	const raw = env.PI_THINKING_VIEW?.trim().toLowerCase();
-	if (raw === "full" || raw === "verbose" || raw === "off" || raw === "0" || raw === "false") {
-		return "full";
+	if (raw === "compact" || raw === "on" || raw === "1" || raw === "true" || raw === "headline" || raw === "headlines") {
+		return "compact";
 	}
-	return "compact";
+	return "full";
 }
 
 function isSubagentProcess(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -936,10 +936,10 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("thinking", {
-		description: "Toggle thinking block display (compact headlines | full | status). Default: compact.",
+		description: "Toggle thinking block display (full | compact headlines | status). Default: full.",
 		getArgumentCompletions: (prefix) => {
 			const clean = prefix.trim().toLowerCase();
-			return ["compact", "full", "status"]
+			return ["full", "compact", "status"]
 				.filter((value) => value.startsWith(clean))
 				.map((value) => ({ value, label: value }));
 		},
@@ -958,7 +958,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			} else if (arg === "full" || arg === "verbose" || arg === "off") {
 				nextMode = "full";
 			} else {
-				ctx.ui.notify(`Unknown option "${arg}". Usage: /thinking [compact | full | status]`, "error");
+				ctx.ui.notify(`Unknown option "${arg}". Usage: /thinking [full | compact | status]`, "error");
 				return;
 			}
 

@@ -101,9 +101,11 @@ test("pure helpers: mode parsing, tool kind classification, and concise tool tit
 });
 
 test("pure helpers: thinking headline extraction, compact markdown transform, and live thinking detection", () => {
-	assert.equal(parseInitialThinkingMode({}), "compact");
+	assert.equal(parseInitialThinkingMode({}), "full");
 	assert.equal(parseInitialThinkingMode({ PI_THINKING_VIEW: "full" }), "full");
 	assert.equal(parseInitialThinkingMode({ PI_THINKING_VIEW: "off" }), "full");
+	assert.equal(parseInitialThinkingMode({ PI_THINKING_VIEW: "compact" }), "compact");
+	assert.equal(parseInitialThinkingMode({ PI_THINKING_VIEW: "1" }), "compact");
 
 	const geminiSingle = "**Launching Parallel Workers**\n\nI'm ready to launch the three subagents now.";
 	assert.deepEqual(extractThinkingHeadlines(geminiSingle), ["Launching Parallel Workers"]);
@@ -815,31 +817,21 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 		}));
 		await session.bindExtensions({ uiContext: ui, onError: (error: any) => errors.push(error) });
 
-		// Verify markdown transformer condenses assistant-thinking in compact mode, leaves normal assistant text untouched
+		// Verify markdown transformer leaves assistant-thinking uncondensed by default, and leaves normal assistant text untouched
 		const transformers = session.extensionRunner.getMarkdownTransformers();
 		assert.ok(transformers.length >= 1);
 		const applyTransforms = (md: string, messageType: "assistant" | "assistant-thinking", isStreaming = false) =>
 			transformers.reduce((acc: string, fn: any) => fn(acc, { messageType, isStreaming, availableWidth: 100 }), md);
 
 		const rawThought = "**Launching Parallel Workers**\n\nI'm about to spawn 2 workers.";
-		assert.equal(applyTransforms(rawThought, "assistant-thinking", false), "Thinking: Launching Parallel Workers");
-		assert.equal(applyTransforms(rawThought, "assistant-thinking", true), "Thinking: Launching Parallel Workers…");
+		assert.equal(applyTransforms(rawThought, "assistant-thinking", false), rawThought);
+		assert.equal(applyTransforms(rawThought, "assistant-thinking", true), rawThought);
 		assert.equal(applyTransforms(rawThought, "assistant", false), rawThought);
 
-		// /thinking full disables condensation and refreshes existing transcript components
+		// /thinking compact enables condensation and refreshes existing transcript components
 		const thinkingCmd = session.extensionRunner.getCommand("thinking");
 		assert.ok(thinkingCmd);
 		const prevRefreshes = hiddenThinkingRefreshes;
-		await thinkingCmd.handler("full", {
-			cwd: dir,
-			hasUI: true,
-			model,
-			sessionManager: session.sessionManager,
-			ui,
-		} as any);
-		assert.equal(applyTransforms(rawThought, "assistant-thinking", false), rawThought);
-		assert.equal(hiddenThinkingRefreshes, prevRefreshes + 1);
-
 		await thinkingCmd.handler("compact", {
 			cwd: dir,
 			hasUI: true,
@@ -848,6 +840,18 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 			ui,
 		} as any);
 		assert.equal(applyTransforms(rawThought, "assistant-thinking", false), "Thinking: Launching Parallel Workers");
+		assert.equal(applyTransforms(rawThought, "assistant-thinking", true), "Thinking: Launching Parallel Workers…");
+		assert.equal(applyTransforms(rawThought, "assistant", false), rawThought);
+		assert.equal(hiddenThinkingRefreshes, prevRefreshes + 1);
+
+		await thinkingCmd.handler("full", {
+			cwd: dir,
+			hasUI: true,
+			model,
+			sessionManager: session.sessionManager,
+			ui,
+		} as any);
+		assert.equal(applyTransforms(rawThought, "assistant-thinking", false), rawThought);
 
 		// Run a turn invoking mock subagent_parallel and verify live nested child visibility
 		let turn = 0;
