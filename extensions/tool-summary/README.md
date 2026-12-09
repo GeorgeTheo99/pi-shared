@@ -6,16 +6,13 @@
 
 1. The first provider call after an eligible oversized tool result receives the exact raw result.
 2. Raw exposure is committed only when that provider call's non-error assistant response finishes; failed auth, serialization, aborted/error responses, and pre-response attempts therefore retry with raw content.
-3. The extension creates one stable summary keyed by `toolCallId + raw SHA-256 + policy version`.
-4. Model summaries run only in the background. If one is unfinished or cooling down after a failure, the next provider call remains raw instead of waiting.
-5. Later provider calls receive a completed stored summary through Pi's ephemeral `context` hook once it is worth a prompt-cache miss (see [Prompt-cache batching](#prompt-cache-batching)). After that it is sent on every call.
-6. The original `toolResult` message is never patched, so its exact content remains in session JSONL and the TUI transcript.
-7. A replacement is used only when it is at least 40% smaller than the original. Summary bodies target 3,000 characters; the complete replacement is hard-capped at 4,000. A non-worthwhile result is persisted as a terminal marker so later calls remain raw without repeatedly summarizing it.
-8. Tool-result **images age out of provider context**: only the newest 4 image parts across the active branch are sent to the provider; older ones are replaced by a small deterministic text placeholder naming the tool, `toolCallId`, MIME type, and approximate size. Aging runs only in `on` mode, mutates provider copies only (stored entries and JSONL keep the exact images), and a formerly image-bearing result becomes eligible for normal text summarization once its images age out. Control it with `/tool-summary images <0-64>|off|reset`.
+3. The extension creates one stable deterministic reduction keyed by `toolCallId + raw SHA-256 + policy version` (zero extra LLM calls, compatible with every provider and subagent depth).
+4. Later provider calls receive the stored reduction through Pi's ephemeral `context` hook once it is worth a prompt-cache miss (see [Prompt-cache batching](#prompt-cache-batching)). After that it is sent on every call.
+5. The original `toolResult` message is never patched, so its exact content remains in session JSONL and the TUI transcript.
+6. A replacement is used only when it is at least 40% smaller than the original. Summary bodies target 3,000 characters; the complete replacement is hard-capped at 4,000. A non-worthwhile result is persisted as a terminal marker so later calls remain raw without repeatedly reducing it.
+7. Tool-result **images age out of provider context**: only the newest 4 image parts across the active branch are sent to the provider; older ones are replaced by a small deterministic text placeholder naming the tool, `toolCallId`, MIME type, and approximate size. Aging runs only in `on` mode, mutates provider copies only (stored entries and JSONL keep the exact images), and a formerly image-bearing result becomes eligible for normal text reduction once its images age out. Control it with `/tool-summary images <0-64>|off|reset`.
 
-Model summaries use the active session model (`ctx.model`) through `complete()` from `@earendil-works/pi-ai/compat`. Reasoning is requested at `low` only for APIs that support it, with up to 8,192 output tokens (capped by the model's limit) so reasoning cannot crowd out the summary. The extension never changes Pi's main-session thinking level. Failed model summaries leave the exact result raw and append a bounded retry cooldown: 30 seconds initially, doubling to a 30-minute cap. They never freeze a deterministic fallback as the permanent summary.
-
-Summaries, retry cooldowns, raw-exposure markers, mode, thresholds, and reset epochs are append-only non-context custom entries. They survive `/reload`, resume, and active-branch navigation without copying raw tool output into extension state. The first valid model or deterministic completion for a key is frozen to avoid prompt-cache churn. Policy v2 intentionally ignores v1 summary/exposure state so eligible historical results receive one fresh raw exposure under the safer rules. Persisted configs using the exact former default pair (`8K` standard / `16K` high-fidelity) migrate to `16K` / `24K`; other custom threshold pairs are preserved.
+Summaries, raw-exposure markers, skip markers, mode, thresholds, and reset epochs are append-only non-context custom entries. They survive `/reload`, resume, and active-branch navigation without copying raw tool output into extension state. The first valid completion for a key is frozen to avoid prompt-cache churn (including historical `"model"` summary entries from older sessions). Persisted configs using the former default pair (`8K` standard / `16K` high-fidelity) migrate to `16K` / `24K`; other custom threshold pairs are preserved.
 
 ## Prompt-cache batching
 
@@ -27,25 +24,19 @@ Swapping an earlier tool result for its summary, or an older image for its place
 
 `/tool-summary status` reports summaries deferred this way; right after a reload, every stored summary counts as deferred until the next provider call applies them.
 
-## Subagent children
-
-In subagent child processes (`PI_SUBAGENT_DEPTH` > 0) model summaries are off: a short-lived child rarely recovers the cost of an uncached summarizer call plus the cache miss its substitution causes. Deterministic reductions and image aging still run under the batching rules above.
-
 ## Default policy
 
 | Class | Threshold | Reduction |
 |---|---:|---|
-| `read`, `deep_research`, subagent launch/result tools, `workflow`, panel/report outputs | 24,000 characters | Background active-model high-fidelity summary |
-| `web_fetch`, browser/app extracted prose, text/HTML API bodies | 16,000 characters | Background active-model summary |
-| `bash`, `command_logs`, logs, search/KB results, structured JSON, evaluate/API output | 16,000 characters | Deterministic reduction |
-| Unknown/custom text tools | 16,000 characters | Deterministic for JSON/log-like output; otherwise background active-model summary |
+| `read`, `deep_research`, subagent launch/result tools, `workflow`, panel/report outputs | 24,000 characters | Deterministic balanced/structured reduction |
+| `bash`, `codemode`, `command_logs`, `web_fetch`, `web_search`, `kb_search`, browser/app tools, custom text tools | 16,000 characters | Deterministic tail/head/structured/balanced reduction |
 | `memory_read`, mutation/control/status/navigation tools, images, screenshots, recall, and path-only artifact results | Exempt | Raw only |
 
-Subagent launch tools (`subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`) plus `subagent_status` and `subagent_answer` use high-fidelity policy because they can return child findings. Wait tools, command start/status/list/cancel, and subagent list/cancel/steer/followup remain exempt control results. Legacy `spawn_subagent`, `wait_for`, and `command_job` names remain recognized for old transcript evidence and recall only; they are not registered or advertised, and queued legacy calls are not auto-replayed.
+Subagent launch tools (`subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`) plus `subagent_status` and `subagent_answer` use the 24K high-fidelity threshold because they can return child findings. Wait tools, command start/status/list/cancel, and subagent list/cancel/steer/followup remain exempt control results. Legacy `spawn_subagent`, `wait_for`, and `command_job` names remain recognized for old transcript evidence and recall only; they are not registered or advertised.
 
-Image-bearing results are exempt from *summarization*, but their image parts are still subject to image aging (rule 8) — the newest 4 images stay raw, older ones become text placeholders in provider context only.
+Image-bearing results are exempt from *summarization*, but their image parts are still subject to image aging — the newest 4 images stay raw, older ones become text placeholders in provider context only.
 
-Oversized error results always use deterministic reduction so exact exit codes, stderr, assertions, stack locations, paths, URLs, IDs, hashes, statuses, and important values are not paraphrased. Deterministic summaries reserve space for every recognized non-2xx HTTP status line and every `diff --git`, `---`, and `+++` file header, plus recognized scalar JSON exit codes, counts (`count`, `total`, `passed`, `failed`, `failures`, `skipped`, `tests`), and artifact IDs. These values are selected lexically, never reconstructed by a model. If those required exact lines cannot all fit, the result stays raw and a terminal overflow marker prevents lossy retries. Model failure, empty/incomplete output, or timeout leaves the result raw during its retry cooldown; lifecycle cancellation does not count as a failure.
+Deterministic reductions preserve exact exit codes, stderr, assertions, stack locations, paths, URLs, IDs, hashes, statuses, and important values without paraphrasing. They reserve space for every recognized non-2xx HTTP status line and every `diff --git`, `---`, and `+++` file header, plus recognized scalar JSON exit codes, counts (`count`, `total`, `passed`, `failed`, `failures`, `skipped`, `tests`), and artifact IDs. These values are selected lexically, never reconstructed by a model. If those required exact lines cannot all fit, the result stays raw and a terminal overflow marker prevents lossy retries.
 
 ## Slash controls
 
@@ -69,10 +60,10 @@ Changes apply immediately; `/reload` is not required.
 /tool-summary reset
 ```
 
-- `on`: create new summaries and substitute stored summaries.
-- `pause`: abort pending/in-flight creation and retain existing substitutions.
+- `on`: create new deterministic reductions and substitute stored reductions.
+- `pause`: stop creating new reductions/aging while retaining existing substitutions.
 - `off`: restore raw provider context and warn about estimated active-branch growth.
-- `status`: show mode, thresholds, exposure/completion/retry counts, in-flight work, and estimated savings. On Pi `0.87.1` and later, active-summary counts and savings (including the `off` growth warning) use the canonical session projection, excluding omitted results and summaries of replaced content. Pi `0.85.1` retains compaction-aware entry selection. Exact recall still reads original active-branch entries.
+- `status`: show mode, thresholds, exposure/completion/skip counts, deferred cache count, and estimated savings. On Pi `0.87.1` and later, active-summary counts and savings (including the `off` growth warning) use the canonical session projection, excluding omitted results and summaries of replaced content. Exact recall still reads original active-branch entries.
 - `threshold`: inspect or change the standard/high-fidelity character thresholds. The minimum is 4,001, and standard cannot exceed high-fidelity.
 - `images`: inspect or change tool-result image retention (default: newest 4; range 0–64; `off` disables aging; `reset` restores the default).
 - `reset`: advance the branch epoch, clearing active summaries and exposure markers without deleting append-only history. Mode and thresholds are retained.
@@ -135,10 +126,8 @@ fragment pointers are not supported.
 
 ## Safety and lifecycle
 
-- Tool output is treated as untrusted data in both summarizer prompts and replacement wrappers.
-- Nested `complete()` calls use the active model plus auth/headers resolved by `ctx.modelRegistry`; as required by Pi's direct compat API, they do not re-enter AgentSession provider lifecycle hooks. Deployments that rely on those hooks for outbound DLP should keep this extension off until that policy is implemented in the provider/gateway itself.
+- Tool output is treated as untrusted data in replacement wrappers.
+- No extra outbound LLM calls are made; reductions run locally and deterministically across every provider (`openai`, `claude-bridge`, `antigravity`, gateways, local models) and inside subagent children.
 - Assistant messages, tool-call ordering, `toolCallId`, `toolName`, error state, details, and reasoning signatures are not changed.
-- Duplicate jobs for the same tool-call key share an in-flight promise; active-model requests are serialized, but provider calls never wait for them.
-- Jobs are bound to the session ID/file, policy epoch, runtime generation, and originating branch entry.
-- Session shutdown, branch navigation, pause, threshold changes, reset, and `off` abort work; queue generations detach from providers that ignore abort, and stale completions are discarded before persistence.
+- Pending raw-exposure markers are bound to the session ID/file, policy epoch, runtime generation, and originating branch entry.
 - The extension uses `context`, not provider-specific request rewriting, so JSONL remains unchanged and provider serialization stays Pi-owned.

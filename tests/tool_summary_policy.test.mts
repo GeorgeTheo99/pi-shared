@@ -27,12 +27,10 @@ import {
 	makeCompletedSummaryRecord,
 	makeExposureRecord,
 	makeSkippedSummaryRecord,
-	makeSummaryRetryRecord,
 	restoreToolSummaryState,
 	TOOL_SUMMARY_COMPLETE_TYPE,
 	TOOL_SUMMARY_CONFIG_TYPE,
 	TOOL_SUMMARY_EXPOSURE_TYPE,
-	TOOL_SUMMARY_RETRY_TYPE,
 	TOOL_SUMMARY_SKIP_TYPE,
 	updatedConfig,
 } from "../extensions/tool-summary/state.ts";
@@ -68,38 +66,25 @@ test("policy uses the agreed 24K high-fidelity and 16K standard thresholds", () 
 	assert.equal(defaultCandidate("read", "x".repeat(2_400)), undefined);
 });
 
-test("policy assigns LLM, deterministic, error, unknown, and exempt classes", () => {
-	assert.equal(resolvePolicy("read", textContent("prose"), false).method, "llm");
-	assert.equal(resolvePolicy("browser_fetch", textContent("rendered prose"), false).method, "llm");
-	assert.equal(resolvePolicy("browser_inspect", textContent("extracted prose"), false).method, "llm");
+test("policy assigns deterministic high-fidelity, standard, and exempt classes", () => {
+	assert.equal(resolvePolicy("read", textContent("prose"), false).class, "high-fidelity");
+	assert.equal(resolvePolicy("read", textContent("prose"), false).method, "deterministic");
+	assert.equal(resolvePolicy("deep_research", textContent("report"), false).class, "high-fidelity");
+	assert.equal(resolvePolicy("subagent_run", textContent("findings"), false).class, "high-fidelity");
+	assert.equal(resolvePolicy("browser_fetch", textContent("rendered prose"), false).class, "standard");
+	assert.equal(resolvePolicy("browser_fetch", textContent("rendered prose"), false).method, "deterministic");
+	assert.equal(resolvePolicy("browser_inspect", textContent("extracted prose"), false).method, "deterministic");
 	assert.equal(resolvePolicy("read", textContent("error"), true).method, "deterministic");
 	assert.equal(resolvePolicy("bash", textContent("log"), false).method, "deterministic");
-	assert.equal(resolvePolicy("app_api_request", textContent('{"id":"abc"}'), false).method, "deterministic");
-	assert.equal(resolvePolicy("app_api_request", textContent("<html>prose</html>"), false).method, "llm");
-	assert.equal(
-		resolvePolicy(
-			"app_api_request",
-			textContent(JSON.stringify({ status: 200, headers: { "content-type": "text/html" }, body: "<html>prose</html>" })),
-			false,
-		).method,
-		"llm",
-	);
-	const pageText = JSON.stringify({ url: "http://127.0.0.1/", title: "App", selector: "body", text: "long page prose" });
-	assert.equal(resolvePolicy("app_inspect", textContent(pageText), false).method, "llm");
-	assert.equal(resolvePolicy("app_inspect", textContent(pageText), true).method, "deterministic");
-	assert.equal(resolvePolicy("app_inspect", textContent(`${pageText.slice(0, -2)}\n\n[Output truncated: 1 of 2 lines (1B of 2B)]`), false).method, "llm");
-	assert.equal(
-		resolvePolicy(
-			"app_inspect",
-			textContent(JSON.stringify({ status: 200, headers: { "content-type": "text/html" }, body: "<html>prose</html>" })),
-			false,
-		).method,
-		"llm",
-	);
+	assert.equal(resolvePolicy("codemode", textContent("script output"), false).method, "deterministic");
 	assert.equal(resolvePolicy("app_inspect", textContent('{"result":{"rows":[1,2]}}'), false).method, "deterministic");
+	assert.equal(reducerFlavor("bash"), "tail");
+	assert.equal(reducerFlavor("command_logs"), "tail");
+	assert.equal(reducerFlavor("web_fetch"), "head");
+	assert.equal(reducerFlavor("browser_fetch"), "head");
 	assert.equal(reducerFlavor("app_inspect"), "structured");
-	assert.equal(resolvePolicy("custom_tool", textContent('{"rows":[1,2]}'), false).method, "deterministic");
-	assert.equal(resolvePolicy("custom_tool", textContent("long prose"), false).method, "llm");
+	assert.equal(reducerFlavor("read"), "balanced");
+	assert.equal(resolvePolicy("custom_tool", textContent("long prose"), false).method, "deterministic");
 	assert.equal(resolvePolicy("tool_result_recall", textContent("x"), false).class, "exempt");
 	assert.equal(resolvePolicy("memory_read", textContent("x"), false).class, "exempt");
 	assert.equal(resolvePolicy("edit", textContent("x"), false).class, "exempt");
@@ -397,25 +382,22 @@ test("former default thresholds migrate while custom pairs remain unchanged", ()
 	assert.equal(state.config.highFidelityThreshold, 18_000);
 });
 
-test("retry cooldowns persist and are superseded by terminal summaries", () => {
+test("historical model summaries still restore cleanly while legacy retry entries are ignored", () => {
 	const base = defaultToolSummaryConfig(1);
 	const item = candidate("read", "report\n".repeat(1_000));
 	assert.ok(item);
-	const retry = makeSummaryRetryRecord(base, { ...item, attempt: 1, retryAfter: 40_000 }, 10_000);
-	let state = restoreToolSummaryState([
-		{ type: "custom", customType: TOOL_SUMMARY_RETRY_TYPE, data: retry },
-	]);
-	assert.equal(state.retries.get(item.key)?.attempt, 1);
-	assert.equal(state.summaries.size, 0);
-
-	const replacement = makeSummaryReplacement(item, "successful retry", "model");
-	const summary = makeCompletedSummaryRecord(base, { ...item, replacement, source: "model" }, 50_000);
-	state = restoreToolSummaryState([
-		{ type: "custom", customType: TOOL_SUMMARY_RETRY_TYPE, data: retry },
+	const replacement = makeSummaryReplacement(item, "historical frozen model summary", "model");
+	const summary = makeCompletedSummaryRecord(
+		base,
+		{ ...item, replacement, source: "model", model: { provider: "openai", id: "gpt-6.2-astra" } },
+		50_000,
+	);
+	const state = restoreToolSummaryState([
+		{ type: "custom", customType: "pi-tool-summary-retry", data: { version: 1, key: item.key, attempt: 2 } },
 		{ type: "custom", customType: TOOL_SUMMARY_COMPLETE_TYPE, data: summary },
 	]);
-	assert.equal(state.retries.size, 0);
 	assert.equal(state.summaries.get(item.key)?.replacement, replacement);
+	assert.equal(state.summaries.get(item.key)?.source, "model");
 });
 
 test("not-worthwhile terminal records persist without copying raw content", () => {

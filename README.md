@@ -439,10 +439,10 @@ not this format. [Covered tools, examples and limits](docs/structured-results.md
 
 ### Tool-result summaries and exact recall
 
-Oversized results can be shortened in later model context while originals remain
-in session history. `/tool-summary` controls the policy; `tool_result_recall`
-retrieves bounded exact slices from the active branch. Model-based summaries can
-use extra inference; recall cannot recover content the original tool already
+Oversized results are deterministically shortened in later model context (zero
+extra LLM calls) while originals remain in session history. `/tool-summary`
+controls the policy; `tool_result_recall` retrieves bounded exact slices from
+the active branch. Recall cannot recover content the original tool already
 truncated. [Summary, image-aging, and recall policy](extensions/tool-summary/README.md).
 
 ### Secret redaction in tool results
