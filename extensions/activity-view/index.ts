@@ -10,9 +10,13 @@ import {
 	classifyToolKind,
 	collapseLine,
 	extractThinkingHeadline,
+	firstMeaningfulLine,
+	formatCodemodeCallTitle,
+	formatDurationCompact,
 	formatElapsedCompact,
 	formatToolTitle,
 	shortModelLabel,
+	summarizeCodemodeScript,
 } from "../_shared/activity-format.ts";
 import {
 	type ActivityBackgroundSubagentJob,
@@ -23,12 +27,20 @@ import {
 } from "../_shared/activity-state.ts";
 import { ANTIGRAVITY_PROVIDER } from "../_shared/antigravity.ts";
 
-export { classifyToolKind, formatToolTitle, type ActivityToolKind };
+export {
+	classifyToolKind,
+	formatCodemodeCallTitle,
+	formatDurationCompact,
+	formatToolTitle,
+	summarizeCodemodeScript,
+	type ActivityToolKind,
+};
 
 export const ACTIVITY_WIDGET_KEY = "activity-view";
 export const ACTIVITY_ENTRY_TYPE = "compact-activity";
 export const MAX_WIDGET_TOOL_LINES = 6;
 export const MAX_WIDGET_SUBAGENT_LINES = 6;
+export const MAX_WIDGET_CODEMODE_LINES = 6;
 
 const MAX_WORKING_MESSAGE_CHARS = 72;
 const MAX_FAILED_PREVIEW_LINES = 2;
@@ -41,15 +53,32 @@ const PASSTHROUGH_TOOLS = new Set(["ask_user"]);
 export type ActivityViewMode = "compact" | "verbose";
 export type ThinkingViewMode = "compact" | "full";
 export type ActivityToolStatus = "in_progress" | "completed" | "error";
+export type ActivityCodemodeCallStatus = "running" | "ok" | "error" | "cancelled";
+
+export interface ActivityCodemodeCall {
+	id: string;
+	name: string;
+	kind: ActivityToolKind;
+	title: string;
+	status: ActivityCodemodeCallStatus;
+	startedAt?: number;
+	durationMs?: number;
+	error?: string;
+	cost?: number;
+}
 
 export interface ActivityToolItem {
 	id: string;
 	name: string;
 	kind: ActivityToolKind;
 	title: string;
+	baseTitle?: string;
 	status: ActivityToolStatus;
 	startedAt?: number;
+	completedAt?: number;
+	durationMs?: number;
 	subagents?: ActivitySubagentChild[];
+	codemodeCalls?: ActivityCodemodeCall[];
 }
 
 export interface CompactActivityEntryData {
@@ -63,6 +92,8 @@ export interface ActivityWidgetState {
 	tools: ActivityToolItem[];
 	backgroundJobs?: ActivityBackgroundSubagentJob[];
 	liveThinking?: string;
+	waitingForModelSince?: number;
+	modelLabel?: string;
 }
 
 const EMPTY_COMPONENT: Component = {
@@ -175,6 +206,111 @@ export function formatSubagentToolTitle(
 		return `subagent_chain (step ${currentStep}/${children.length}${failedSuffix})`;
 	}
 	return fallbackTitle;
+}
+
+function normalizeCodemodeCallStatus(raw: unknown): ActivityCodemodeCallStatus {
+	if (raw === "running" || raw === "ok" || raw === "error" || raw === "cancelled") {
+		return raw;
+	}
+	return "ok";
+}
+
+export function extractCodemodeCalls(
+	details: unknown,
+	options?: {
+		cwd?: string;
+		previous?: ActivityCodemodeCall[];
+		nestedTitles?: ReadonlyMap<string, string>;
+		nowMs?: number;
+	},
+): ActivityCodemodeCall[] | undefined {
+	if (!details || typeof details !== "object") return undefined;
+	const rawCalls = (details as { calls?: unknown }).calls;
+	if (!Array.isArray(rawCalls) || rawCalls.length === 0) return undefined;
+
+	const nowMs = options?.nowMs ?? Date.now();
+	const previous = options?.previous ?? [];
+	const prevById = new Map<string, ActivityCodemodeCall>();
+	for (const prev of previous) {
+		if (prev.id && !prev.id.endsWith("/?")) {
+			prevById.set(prev.id, prev);
+		}
+	}
+
+	const calls: ActivityCodemodeCall[] = [];
+	for (let idx = 0; idx < rawCalls.length; idx++) {
+		const entry = rawCalls[idx];
+		if (!entry || typeof entry !== "object") continue;
+		const item = entry as Record<string, unknown>;
+		const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "";
+		if (!name) continue;
+
+		const id = typeof item.id === "string" ? item.id : "";
+		const status = normalizeCodemodeCallStatus(item.status);
+		const matchedPrev = (id && !id.endsWith("/?") ? prevById.get(id) : undefined)
+			?? (previous[idx]?.name === name ? previous[idx] : undefined);
+		const startedAt = matchedPrev?.startedAt ?? (status === "running" ? nowMs : undefined);
+		const exactNestedTitle = id && !id.endsWith("/?") ? options?.nestedTitles?.get(id) : undefined;
+		const rawArgs = typeof item.args === "string" ? item.args : undefined;
+
+		calls.push({
+			id,
+			name,
+			kind: classifyToolKind(name),
+			title: exactNestedTitle ?? formatCodemodeCallTitle(name, rawArgs, options?.cwd),
+			status,
+			startedAt,
+			durationMs: typeof item.durationMs === "number" && Number.isFinite(item.durationMs)
+				? item.durationMs
+				: undefined,
+			error: typeof item.error === "string" && item.error.trim() ? item.error.trim() : undefined,
+			cost: typeof item.cost === "number" && Number.isFinite(item.cost) && item.cost > 0
+				? item.cost
+				: undefined,
+		});
+	}
+	return calls.length > 0 ? calls : undefined;
+}
+
+function qualifyCodemodeCallTitle(call: Pick<ActivityCodemodeCall, "name" | "title">): string {
+	const lowerTitle = call.title.toLowerCase();
+	const lowerName = call.name.toLowerCase();
+	if (
+		lowerTitle === lowerName ||
+		lowerTitle.startsWith(`${lowerName}:`) ||
+		lowerTitle.startsWith(`${lowerName} `)
+	) {
+		return call.title;
+	}
+	return `${call.name}: ${call.title}`;
+}
+
+export function formatCodemodeToolTitle(
+	fallbackTitle: string,
+	calls: ActivityCodemodeCall[],
+	isTerminal = false,
+): string {
+	if (calls.length === 0) return fallbackTitle;
+	const done = calls.filter((call) => call.status !== "running").length;
+	const failed = calls.filter((call) => call.status === "error" || call.status === "cancelled").length;
+	const failedSuffix = failed > 0 ? `, ${failed} failed` : "";
+
+	if (!isTerminal) {
+		return `codemode (${done}/${calls.length} call${calls.length === 1 ? "" : "s"}${failedSuffix})`;
+	}
+
+	if (calls.length === 1) {
+		return collapseLine(`codemode — ${qualifyCodemodeCallTitle(calls[0])}${failed > 0 ? " (failed)" : ""}`, 96);
+	}
+
+	const counts = new Map<string, number>();
+	for (const call of calls) {
+		counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
+	}
+	const grouped = [...counts.entries()].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+	const shown = grouped.slice(0, 3).join(", ");
+	const more = grouped.length > 3 ? ` +${grouped.length - 3}` : "";
+	return collapseLine(`codemode — ${shown}${more} (${calls.length} calls${failedSuffix})`, 96);
 }
 
 export function formatCompactThinkingMarkdown(
@@ -297,14 +433,153 @@ function selectVisibleSubagentChildren(
 	return { items: picked, hiddenCount: indexed.length - picked.length };
 }
 
-export function formatWorkingMessage(state: ActivityWidgetState): string | undefined {
+function hasAssistantContent(message: unknown): boolean {
+	if (!message || typeof message !== "object") return false;
+	const msg = message as { role?: unknown; content?: unknown };
+	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return false;
+	for (const part of msg.content) {
+		if (!part || typeof part !== "object") continue;
+		const block = part as { type?: unknown; text?: unknown; thinking?: unknown };
+		if (block.type === "toolCall") return true;
+		if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) return true;
+		if (block.type === "text" && typeof block.text === "string" && block.text.trim()) return true;
+	}
+	return false;
+}
+
+function codemodeCallIcon(status: ActivityCodemodeCallStatus): {
+	icon: string;
+	color: "success" | "error" | "warning" | "muted";
+} {
+	if (status === "ok") return { icon: "✓", color: "success" };
+	if (status === "error") return { icon: "✗", color: "error" };
+	if (status === "cancelled") return { icon: "⊘", color: "muted" };
+	return { icon: "⋯", color: "warning" };
+}
+
+function formatCodemodeCost(cost: number): string {
+	return `$${cost >= 0.01 ? cost.toFixed(2) : cost.toPrecision(2)}`;
+}
+
+export function formatCodemodeCallLine(
+	call: ActivityCodemodeCall,
+	theme: Pick<Theme, "fg">,
+	width: number,
+	nowMs = Date.now(),
+): string {
+	const { icon, color } = codemodeCallIcon(call.status);
+	const metaParts: string[] = [];
+	if (call.durationMs !== undefined) {
+		const dur = formatDurationCompact(call.durationMs);
+		if (dur) metaParts.push(dur);
+	} else if (call.status === "running" && call.startedAt !== undefined) {
+		const elapsed = formatElapsedCompact(call.startedAt, undefined, nowMs);
+		if (elapsed && elapsed !== "0s") metaParts.push(elapsed);
+	}
+	if (call.cost && call.cost > 0) {
+		metaParts.push(formatCodemodeCost(call.cost));
+	}
+	const rawMeta = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
+	const meta = rawMeta ? theme.fg("dim", rawMeta) : "";
+	const rawErr = call.status === "error" && call.error
+		? ` — ${collapseLine(firstMeaningfulLine(call.error), 48)}`
+		: "";
+	const errSnippet = rawErr ? theme.fg("error", rawErr) : "";
+
+	const prefixLen = 7 + call.kind.length + 2; // "    ✗ [" + kind + "] "
+	const titleBudget = Math.max(20, width - prefixLen - rawErr.length - rawMeta.length);
+	const displayTitle = collapseLine(qualifyCodemodeCallTitle(call), titleBudget);
+
+	return truncateToWidth(
+		`    ${theme.fg(color, icon)} [${call.kind}] ${displayTitle}${errSnippet}${meta}`,
+		width,
+	);
+}
+
+function selectVisibleCodemodeCalls(
+	calls: ActivityCodemodeCall[],
+	maxLines = MAX_WIDGET_CODEMODE_LINES,
+): { items: ActivityCodemodeCall[]; hiddenCount: number } {
+	if (calls.length <= maxLines) {
+		return { items: calls, hiddenCount: 0 };
+	}
+	const indexed = calls.map((call, index) => ({ call, index }));
+	const rank = (status: ActivityCodemodeCallStatus): number => {
+		if (status === "running") return 0;
+		if (status === "error" || status === "cancelled") return 1;
+		return 2;
+	};
+	const picked = [...indexed]
+		.sort((a, b) => {
+			const r = rank(a.call.status) - rank(b.call.status);
+			if (r !== 0) return r;
+			// Prefer the newest completed calls while preserving chronological order after slicing.
+			return a.call.status === "ok" ? b.index - a.index : a.index - b.index;
+		})
+		.slice(0, maxLines)
+		.sort((a, b) => a.index - b.index)
+		.map((entry) => entry.call);
+	return { items: picked, hiddenCount: calls.length - picked.length };
+}
+
+function formatModelWaitStatus(state: ActivityWidgetState, nowMs: number): string | undefined {
+	if (!state.running || state.liveThinking || state.waitingForModelSince === undefined) {
+		return undefined;
+	}
+	const waitSec = Math.max(0, Math.floor((nowMs - state.waitingForModelSince) / 1000));
+	if (state.tools.length === 0 && waitSec < 2) {
+		return undefined;
+	}
+	const model = shortModelLabel(state.modelLabel) || "model";
+	const elapsed = waitSec >= 1
+		? ` (${formatElapsedCompact(state.waitingForModelSince, nowMs, nowMs)})`
+		: "";
+	return `Waiting for ${model}${elapsed}`;
+}
+
+function formatToolElapsedSuffix(tool: ActivityToolItem, theme: Pick<Theme, "fg">, nowMs: number): string {
+	if (tool.status === "in_progress") {
+		const elapsed = formatElapsedCompact(tool.startedAt, undefined, nowMs);
+		return elapsed && elapsed !== "0s" ? theme.fg("dim", ` (${elapsed})`) : "";
+	}
+	if (tool.name.toLowerCase() === "codemode") {
+		if (tool.durationMs !== undefined && tool.durationMs >= 1000) {
+			return theme.fg("dim", ` (${formatDurationCompact(tool.durationMs)})`);
+		}
+		const elapsed = formatElapsedCompact(tool.startedAt, tool.completedAt, nowMs);
+		return elapsed && elapsed !== "0s" ? theme.fg("dim", ` (${elapsed})`) : "";
+	}
+	return "";
+}
+
+function withWorkingEllipsis(text: string): string {
+	const collapsed = collapseLine(text, MAX_WORKING_MESSAGE_CHARS);
+	return collapsed.endsWith("…") ? collapsed : `${collapsed}…`;
+}
+
+export function formatWorkingMessage(state: ActivityWidgetState, nowMs = Date.now()): string | undefined {
 	if (!state.running) return undefined;
 	const activeTool = [...state.tools].reverse().find((tool) => tool.status === "in_progress");
 	if (activeTool) {
-		return `${collapseLine(`[${activeTool.kind}] ${activeTool.title}`, MAX_WORKING_MESSAGE_CHARS)}…`;
+		if (activeTool.codemodeCalls && activeTool.codemodeCalls.length > 0) {
+			const runningCalls = activeTool.codemodeCalls.filter((call) => call.status === "running");
+			if (runningCalls.length === 1) {
+				const active = runningCalls[0];
+				return withWorkingEllipsis(`[codemode › ${active.kind}] ${qualifyCodemodeCallTitle(active)}`);
+			}
+			if (runningCalls.length > 1) {
+				const names = [...new Set(runningCalls.map((call) => call.name))].slice(0, 3).join(", ");
+				return withWorkingEllipsis(`[codemode] ${runningCalls.length} running: ${names}`);
+			}
+		}
+		return withWorkingEllipsis(`[${activeTool.kind}] ${activeTool.title}`);
 	}
 	if (state.liveThinking) {
-		return `${collapseLine(`Thinking: ${state.liveThinking}`, MAX_WORKING_MESSAGE_CHARS)}…`;
+		return withWorkingEllipsis(`Thinking: ${state.liveThinking}`);
+	}
+	const waitStatus = formatModelWaitStatus(state, nowMs);
+	if (waitStatus) {
+		return withWorkingEllipsis(waitStatus);
 	}
 	return undefined;
 }
@@ -322,14 +597,17 @@ export function renderActivityWidgetLines(
 
 	const lines: string[] = [];
 	const activeTool = [...state.tools].reverse().find((tool) => tool.status === "in_progress");
+	const waitStatus = activeTool ? undefined : formatModelWaitStatus(state, nowMs);
 
 	const header = activeTool
 		? `Activity: ${activeTool.title}`
 		: state.liveThinking
 			? `Activity: Thinking — ${state.liveThinking}`
-			: state.tools.length > 0
-				? "Activity"
-				: `Background subagents (${bgJobs.length})`;
+			: waitStatus
+				? `Activity: ${waitStatus}`
+				: state.tools.length > 0
+					? "Activity"
+					: `Background subagents (${bgJobs.length})`;
 	lines.push(truncateToWidth(theme.fg("accent", header), width));
 
 	if (state.tools.length > 0) {
@@ -339,7 +617,8 @@ export function renderActivityWidgetLines(
 		}
 		for (const tool of visibleTools) {
 			const { icon, color } = toolIcon(tool.status);
-			lines.push(truncateToWidth(`  ${theme.fg(color, icon)} [${tool.kind}] ${tool.title}`, width));
+			const elapsedSuffix = formatToolElapsedSuffix(tool, theme, nowMs);
+			lines.push(truncateToWidth(`  ${theme.fg(color, icon)} [${tool.kind}] ${tool.title}${elapsedSuffix}`, width));
 			if (tool.subagents && tool.subagents.length > 0 && (tool.status === "in_progress" || tool.status === "error")) {
 				const showIndex = tool.subagents.length > 1;
 				const { items, hiddenCount } = selectVisibleSubagentChildren(tool.subagents, MAX_WIDGET_SUBAGENT_LINES);
@@ -348,6 +627,25 @@ export function renderActivityWidgetLines(
 				}
 				if (hiddenCount > 0) {
 					lines.push(truncateToWidth(theme.fg("dim", `    … +${hiddenCount} more subagents`), width));
+				}
+			}
+			if (tool.codemodeCalls && tool.codemodeCalls.length > 0) {
+				if (tool.status === "in_progress") {
+					const { items, hiddenCount } = selectVisibleCodemodeCalls(tool.codemodeCalls, MAX_WIDGET_CODEMODE_LINES);
+					if (hiddenCount > 0) {
+						lines.push(truncateToWidth(theme.fg("dim", `    … +${hiddenCount} earlier calls`), width));
+					}
+					for (const call of items) {
+						lines.push(formatCodemodeCallLine(call, theme, width, nowMs));
+					}
+				} else {
+					const failedCalls = tool.codemodeCalls.filter((call) => call.status === "error");
+					for (const call of failedCalls.slice(0, MAX_FAILED_PREVIEW_LINES)) {
+						lines.push(formatCodemodeCallLine(call, theme, width, nowMs));
+					}
+					if (failedCalls.length > MAX_FAILED_PREVIEW_LINES) {
+						lines.push(truncateToWidth(theme.fg("dim", `    … +${failedCalls.length - MAX_FAILED_PREVIEW_LINES} more failed calls`), width));
+					}
 				}
 			}
 		}
@@ -573,10 +871,14 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	let thinkingMode: ThinkingViewMode = parseInitialThinkingMode();
 	let currentCtx: ExtensionContext | undefined;
 	let activeProvider: string | undefined;
+	let activeModelId: string | undefined;
 	let running = false;
 	let liveThinking: string | undefined;
+	let waitingForModelSince: number | undefined;
+	let lastWorkingMessage: string | undefined | "__unset__" = "__unset__";
 	let backgroundJobs: ActivityBackgroundSubagentJob[] = getBackgroundSubagentJobs();
 	const runTools = new Map<string, ActivityToolItem>();
+	const nestedCallTitles = new Map<string, string>();
 	const toolInvalidators = new Map<string, () => void>();
 	let widgetMounted = false;
 	let widgetRequestRender: (() => void) | undefined;
@@ -594,10 +896,11 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	const shouldCompactThinking = (): boolean =>
 		thinkingMode === "compact" && !isAntigravityActive(currentCtx) && !isSubagentProcess();
 
-	const hasActiveSubagents = (): boolean => {
+	const hasActiveLiveTimers = (): boolean => {
+		if (running) return true;
 		if (backgroundJobs.length > 0) return true;
 		for (const tool of runTools.values()) {
-			if (tool.status === "in_progress" && tool.subagents && tool.subagents.length > 0) {
+			if (tool.status === "in_progress") {
 				return true;
 			}
 		}
@@ -611,15 +914,27 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		}
 	};
 
+	const applyWorkingMessage = (ctx: ExtensionContext | undefined, next: string | undefined, force = false) => {
+		if (!ctx?.hasUI) return;
+		if (!force && next === lastWorkingMessage) return;
+		lastWorkingMessage = next;
+		ctx.ui.setWorkingMessage(next);
+	};
+
 	const syncSubagentTicker = () => {
-		if (widgetMounted && hasActiveSubagents()) {
+		if (shouldOwnUi(currentCtx) && (running || (widgetMounted && hasActiveLiveTimers()))) {
 			if (!subagentTickTimer) {
 				subagentTickTimer = setInterval(() => {
-					if (!widgetMounted || !hasActiveSubagents()) {
+					if (!shouldOwnUi(currentCtx) || (!running && (!widgetMounted || !hasActiveLiveTimers()))) {
 						stopSubagentTicker();
 						return;
 					}
-					widgetRequestRender?.();
+					if (running && currentCtx?.hasUI) {
+						applyWorkingMessage(currentCtx, formatWorkingMessage(currentWidgetState()));
+					}
+					if (widgetMounted) {
+						widgetRequestRender?.();
+					}
 				}, SUBAGENT_TICK_MS);
 				subagentTickTimer.unref?.();
 			}
@@ -652,6 +967,8 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		tools: [...runTools.values()],
 		backgroundJobs,
 		liveThinking,
+		waitingForModelSince,
+		modelLabel: activeModelId ?? currentCtx?.model?.id,
 	});
 
 	const unmountWidget = (ctx: ExtensionContext | undefined) => {
@@ -660,7 +977,9 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		}
 		widgetMounted = false;
 		widgetRequestRender = undefined;
-		stopSubagentTicker();
+		if (!running) {
+			stopSubagentTicker();
+		}
 	};
 
 	const syncUi = (ctx: ExtensionContext | undefined, options?: { touchWorkingMessage?: boolean }) => {
@@ -668,15 +987,16 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 		if (!own) {
 			unmountWidget(ctx);
+			stopSubagentTicker();
 			if (options?.touchWorkingMessage && ctx?.hasUI && !isAntigravityActive(ctx)) {
-				ctx.ui.setWorkingMessage();
+				applyWorkingMessage(ctx, undefined, true);
 			}
 			return;
 		}
 
 		const state = currentWidgetState();
 		if (options?.touchWorkingMessage && ctx?.hasUI) {
-			ctx.ui.setWorkingMessage(formatWorkingMessage(state));
+			applyWorkingMessage(ctx, formatWorkingMessage(state), !running);
 		}
 
 		if (
@@ -685,6 +1005,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			!state.liveThinking
 		) {
 			unmountWidget(ctx);
+			syncSubagentTicker();
 			return;
 		}
 
@@ -834,9 +1155,13 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
 		activeProvider = ctx.model?.provider;
+		activeModelId = ctx.model?.id;
 		running = false;
 		liveThinking = undefined;
+		waitingForModelSince = undefined;
+		lastWorkingMessage = "__unset__";
 		runTools.clear();
+		nestedCallTitles.clear();
 		toolInvalidators.clear();
 		widgetMounted = false;
 		widgetRequestRender = undefined;
@@ -848,9 +1173,13 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	pi.on("session_tree", async (_event, ctx) => {
 		currentCtx = ctx;
 		activeProvider = ctx.model?.provider;
+		activeModelId = ctx.model?.id;
 		running = false;
 		liveThinking = undefined;
+		waitingForModelSince = undefined;
+		lastWorkingMessage = "__unset__";
 		runTools.clear();
+		nestedCallTitles.clear();
 		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
@@ -858,6 +1187,8 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", async (event, ctx) => {
 		currentCtx = ctx;
 		activeProvider = event.model?.provider;
+		activeModelId = event.model?.id;
+		lastWorkingMessage = "__unset__";
 		syncUi(ctx, { touchWorkingMessage: true });
 		invalidateTrackedTools();
 		if (ctx.hasUI) {
@@ -867,18 +1198,30 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	pi.on("agent_start", async (_event, ctx) => {
 		currentCtx = ctx;
+		activeModelId = ctx.model?.id ?? activeModelId;
 		running = true;
 		liveThinking = undefined;
+		waitingForModelSince = Date.now();
+		lastWorkingMessage = "__unset__";
 		runTools.clear();
+		nestedCallTitles.clear();
 		syncUi(ctx, { touchWorkingMessage: true });
 	});
 
 	pi.on("message_update", async (event, ctx) => {
 		currentCtx = ctx;
 		if (!shouldOwnUi(ctx)) return;
+		let changed = false;
+		if (waitingForModelSince !== undefined && hasAssistantContent(event.message)) {
+			waitingForModelSince = undefined;
+			changed = true;
+		}
 		const nextThinking = extractLiveThinkingFromMessage(event.message);
 		if (nextThinking !== liveThinking) {
 			liveThinking = nextThinking;
+			changed = true;
+		}
+		if (changed) {
 			syncUi(ctx, { touchWorkingMessage: true });
 		}
 	});
@@ -893,17 +1236,36 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	pi.on("tool_execution_start", async (event, ctx) => {
 		currentCtx = ctx;
-		if (event.parentToolCallId) return;
+		if (event.parentToolCallId) {
+			if (!shouldOwnUi(ctx)) return;
+			const nestedTitle = formatToolTitle(event.toolName, event.args, ctx.cwd);
+			nestedCallTitles.set(event.toolCallId, nestedTitle);
+			const parent = runTools.get(event.parentToolCallId);
+			if (parent?.codemodeCalls) {
+				const pending = [...parent.codemodeCalls]
+					.reverse()
+					.find((call) => call.status === "running" && call.name === event.toolName && call.id.endsWith("/?"));
+				if (pending) {
+					pending.id = event.toolCallId;
+					pending.title = nestedTitle;
+					syncUi(ctx, { touchWorkingMessage: true });
+				}
+			}
+			return;
+		}
 		if (!shouldOwnUi(ctx)) return;
 		if (PASSTHROUGH_TOOLS.has(event.toolName)) return;
 
 		running = true;
 		liveThinking = undefined;
+		waitingForModelSince = undefined;
+		const baseTitle = formatToolTitle(event.toolName, event.args, ctx.cwd);
 		runTools.set(event.toolCallId, {
 			id: event.toolCallId,
 			name: event.toolName,
 			kind: classifyToolKind(event.toolName),
-			title: formatToolTitle(event.toolName, event.args, ctx.cwd),
+			title: baseTitle,
+			baseTitle,
 			status: "in_progress",
 			startedAt: Date.now(),
 		});
@@ -916,23 +1278,36 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		if (!shouldOwnUi(ctx)) return;
 		if (PASSTHROUGH_TOOLS.has(event.toolName)) return;
 
-		const children = extractSubagentChildren(event.partialResult?.details);
-		if (!children) return;
-
 		let item = runTools.get(event.toolCallId);
+		const children = extractSubagentChildren(event.partialResult?.details);
+		const codemodeCalls = extractCodemodeCalls(event.partialResult?.details, {
+			cwd: ctx.cwd,
+			previous: item?.codemodeCalls,
+			nestedTitles: nestedCallTitles,
+		});
+		if (!children && !codemodeCalls) return;
+
 		if (!item) {
+			const baseTitle = formatToolTitle(event.toolName, event.args, ctx.cwd);
 			item = {
 				id: event.toolCallId,
 				name: event.toolName,
 				kind: classifyToolKind(event.toolName),
-				title: formatToolTitle(event.toolName, event.args, ctx.cwd),
+				title: baseTitle,
+				baseTitle,
 				status: "in_progress",
 				startedAt: Date.now(),
 			};
 			runTools.set(event.toolCallId, item);
 		}
-		item.subagents = children;
-		item.title = formatSubagentToolTitle(event.toolName, item.title, children);
+		if (children) {
+			item.subagents = children;
+			item.title = formatSubagentToolTitle(event.toolName, item.baseTitle ?? item.title, children);
+		}
+		if (codemodeCalls) {
+			item.codemodeCalls = codemodeCalls;
+			item.title = formatCodemodeToolTitle(item.baseTitle ?? item.title, codemodeCalls, false);
+		}
 		syncUi(ctx, { touchWorkingMessage: true });
 	});
 
@@ -942,25 +1317,56 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		if (!shouldOwnUi(ctx)) return;
 		if (PASSTHROUGH_TOOLS.has(event.toolName)) return;
 
-		const children = extractSubagentChildren(event.result?.details);
 		const existing = runTools.get(event.toolCallId);
+		const children = extractSubagentChildren(event.result?.details);
+		const codemodeCalls = extractCodemodeCalls(event.result?.details, {
+			cwd: ctx.cwd,
+			previous: existing?.codemodeCalls,
+			nestedTitles: nestedCallTitles,
+		});
 		const status: ActivityToolStatus = event.isError ? "error" : "completed";
+		const nowMs = Date.now();
+		const durationMs = "durationMs" in event && typeof event.durationMs === "number"
+			? event.durationMs
+			: undefined;
+
 		if (existing) {
 			existing.status = status;
+			existing.completedAt = nowMs;
+			if (durationMs !== undefined) existing.durationMs = durationMs;
 			if (children) {
 				existing.subagents = children;
-				existing.title = formatSubagentToolTitle(event.toolName, existing.title, children);
+				existing.title = formatSubagentToolTitle(event.toolName, existing.baseTitle ?? existing.title, children);
+			}
+			const finalCalls = codemodeCalls ?? existing.codemodeCalls;
+			if (finalCalls && finalCalls.length > 0) {
+				existing.codemodeCalls = finalCalls;
+				existing.title = formatCodemodeToolTitle(existing.baseTitle ?? existing.title, finalCalls, true);
 			}
 		} else {
 			const baseTitle = formatToolTitle(event.toolName, undefined, ctx.cwd);
+			const title = children
+				? formatSubagentToolTitle(event.toolName, baseTitle, children)
+				: codemodeCalls
+					? formatCodemodeToolTitle(baseTitle, codemodeCalls, true)
+					: baseTitle;
 			runTools.set(event.toolCallId, {
 				id: event.toolCallId,
 				name: event.toolName,
 				kind: classifyToolKind(event.toolName),
-				title: children ? formatSubagentToolTitle(event.toolName, baseTitle, children) : baseTitle,
+				title,
+				baseTitle,
 				status,
+				completedAt: nowMs,
+				durationMs,
 				subagents: children,
+				codemodeCalls,
 			});
+		}
+
+		const anyInProgress = [...runTools.values()].some((tool) => tool.status === "in_progress");
+		if (running && !anyInProgress) {
+			waitingForModelSince = nowMs;
 		}
 		syncUi(ctx, { touchWorkingMessage: true });
 	});
@@ -980,7 +1386,9 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		}));
 		running = false;
 		liveThinking = undefined;
+		waitingForModelSince = undefined;
 		runTools.clear();
+		nestedCallTitles.clear();
 		const own = shouldOwnUi(ctx);
 		syncUi(ctx, { touchWorkingMessage: true });
 
@@ -994,9 +1402,13 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		unsubscribeBackgroundJobs();
 		unmountWidget(currentCtx);
+		stopSubagentTicker();
 		running = false;
 		liveThinking = undefined;
+		waitingForModelSince = undefined;
+		lastWorkingMessage = "__unset__";
 		runTools.clear();
+		nestedCallTitles.clear();
 		toolInvalidators.clear();
 		currentCtx = undefined;
 	});

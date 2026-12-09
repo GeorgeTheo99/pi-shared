@@ -51,6 +51,7 @@ export function classifyToolKind(toolName: string): ActivityToolKind {
 		name === "bash" ||
 		name === "powershell" ||
 		name === "run_command" ||
+		name === "codemode" ||
 		name.startsWith("command_") ||
 		name === "jobs_run" ||
 		name === "jobs_ship"
@@ -61,6 +62,7 @@ export function classifyToolKind(toolName: string): ActivityToolKind {
 		name === "read" ||
 		name === "read_file" ||
 		name === "ls" ||
+		name === "web_fetch" ||
 		name === "memory_read" ||
 		name === "tool_result_recall" ||
 		name === "jobs_list" ||
@@ -94,6 +96,7 @@ export function classifyToolKind(toolName: string): ActivityToolKind {
 	if (
 		name.startsWith("subagent_") ||
 		name.startsWith("panel_") ||
+		name.startsWith("models.") ||
 		name === "send_to_session" ||
 		name === "list_sessions" ||
 		name.startsWith("peer_") ||
@@ -105,6 +108,136 @@ export function classifyToolKind(toolName: string): ActivityToolKind {
 		return "browser";
 	}
 	return "tool";
+}
+
+const CODEMODE_MODEL_HELPERS = new Set([
+	"models.getModelsOfType",
+	"models.getAvailableOfType",
+	"models.getModelOfType",
+]);
+
+export function summarizeCodemodeScript(code: string, maxChars = 72): string {
+	const cleaned = code.replace(/\r/g, "").trim();
+	if (!cleaned) return "";
+
+	const invoked: string[] = [];
+	const seen = new Set<string>();
+	for (const match of cleaned.matchAll(/\b(?:tools|models)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+		const full = match[0].startsWith("models.") ? `models.${match[1]}` : match[1];
+		if (CODEMODE_MODEL_HELPERS.has(full)) continue;
+		if (!seen.has(full)) {
+			seen.add(full);
+			invoked.push(full);
+		}
+	}
+	if (invoked.length > 0) {
+		const shown = invoked.slice(0, 3).join(", ");
+		const extra = invoked.length > 3 ? ` (+${invoked.length - 3})` : "";
+		return collapseLine(`${shown}${extra}`, maxChars);
+	}
+
+	const discovery = cleaned.match(/\b(searchTools|describeTool|describeNamespace)\s*\(([^)\n]{0,64})\)/);
+	if (discovery) {
+		const fn = discovery[1];
+		const arg = discovery[2].replace(/\s+/g, " ").trim();
+		return collapseLine(arg ? `${fn}(${arg})` : `${fn}()`, maxChars);
+	}
+
+	for (const rawLine of cleaned.split("\n")) {
+		const trimmed = rawLine.trim();
+		if (!trimmed || /^\/\/\s*@options\b/i.test(trimmed)) continue;
+		if (/^(?:\{|\}|try\s*\{|\(?\s*async\b.*=>\s*\{?)$/.test(trimmed)) continue;
+		const uncommented = trimmed.startsWith("//") ? trimmed.replace(/^\/\/+\s*/, "") : trimmed;
+		if (uncommented) return collapseLine(uncommented, maxChars);
+	}
+	return "";
+}
+
+const TRUNCATED_JSON_STRING_KEYS = [
+	"toolSummary",
+	"title",
+	"command",
+	"CommandLine",
+	"path",
+	"Path",
+	"file_path",
+	"file",
+	"url",
+	"query",
+	"question",
+	"objective",
+	"pattern",
+	"action",
+	"section",
+	"agent",
+	"role",
+	"panelist",
+	"task",
+	"prompt",
+	"name",
+	"id",
+];
+
+const TRUNCATED_JSON_NUMBER_KEYS = ["offset", "limit", "StartLine", "EndLine"];
+
+function extractTruncatedJsonArgs(raw: string): Record<string, unknown> | undefined {
+	const extracted: Record<string, unknown> = {};
+	let found = false;
+	for (const key of TRUNCATED_JSON_STRING_KEYS) {
+		const match = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`));
+		if (match) {
+			extracted[key] = match[1].replace(/\\(["\\/bfnrt])/g, (_m, ch: string) => {
+				if (ch === "n") return "\n";
+				if (ch === "r") return "\r";
+				if (ch === "t") return "\t";
+				return ch;
+			});
+			found = true;
+		}
+	}
+	for (const key of TRUNCATED_JSON_NUMBER_KEYS) {
+		const match = raw.match(new RegExp(`"${key}"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)`));
+		if (match) {
+			const num = Number(match[1]);
+			if (Number.isFinite(num)) {
+				extracted[key] = num;
+				found = true;
+			}
+		}
+	}
+	return found ? extracted : undefined;
+}
+
+export function formatCodemodeCallTitle(toolName: string, rawArgsText: string | undefined, cwd?: string): string {
+	const name = toolName.trim() || "tool";
+	const trimmed = rawArgsText?.trim() ?? "";
+	if (!trimmed || trimmed === "{}") {
+		return formatToolTitle(name, {}, cwd);
+	}
+	if (trimmed.startsWith("{")) {
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return formatToolTitle(name, parsed, cwd);
+			}
+		} catch {
+			const recovered = extractTruncatedJsonArgs(trimmed);
+			if (recovered) {
+				return formatToolTitle(name, recovered, cwd);
+			}
+		}
+	}
+	return collapseLine(`${name}: ${firstMeaningfulLine(trimmed)}`);
+}
+
+export function formatDurationCompact(durationMs?: number): string {
+	if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) return "";
+	if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
+	if (durationMs < 10_000) {
+		const tenths = (durationMs / 1000).toFixed(1).replace(/\.0$/, "");
+		return `${tenths}s`;
+	}
+	return formatElapsedCompact(0, durationMs);
 }
 
 export function formatToolTitle(toolName: string, rawArgs: unknown, cwd?: string): string {
@@ -185,6 +318,12 @@ export function formatToolTitle(toolName: string, rawArgs: unknown, cwd?: string
 						: undefined;
 			if (list && list.length > 0) return `${name} (${list.length} tasks)`;
 			return name;
+		}
+		case "codemode": {
+			const code = stringArg(args, "code");
+			if (!code) return "codemode";
+			const summary = summarizeCodemodeScript(code);
+			return summary ? collapseLine(`codemode: ${summary}`) : "codemode";
 		}
 		case "memory_read":
 		case "memory_write": {

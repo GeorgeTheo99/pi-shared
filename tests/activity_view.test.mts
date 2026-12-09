@@ -6,11 +6,13 @@ import test from "node:test";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
+	createCodemodeExtension,
 	DefaultResourceLoader,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	publishBackgroundSubagentJobs,
@@ -27,10 +29,14 @@ import activityView, {
 	ACTIVITY_WIDGET_KEY,
 	classifyToolKind,
 	createCompactToolRenderer,
+	extractCodemodeCalls,
 	extractLiveThinkingFromMessage,
 	extractSubagentChildren,
 	formatActivityEntrySummary,
+	formatCodemodeCallTitle,
+	formatCodemodeToolTitle,
 	formatCompactThinkingMarkdown,
+	formatDurationCompact,
 	formatSubagentToolTitle,
 	formatToolTitle,
 	formatWorkingMessage,
@@ -38,6 +44,7 @@ import activityView, {
 	parseInitialThinkingMode,
 	renderActivityEntryLines,
 	renderActivityWidgetLines,
+	summarizeCodemodeScript,
 } from "../extensions/activity-view/index.ts";
 
 const fakeTheme: any = {
@@ -82,10 +89,13 @@ test("pure helpers: mode parsing, tool kind classification, and concise tool tit
 	assert.equal(parseInitialActivityMode({ PI_ACTIVITY_VIEW: "off" }), "verbose");
 
 	assert.equal(classifyToolKind("bash"), "execute");
+	assert.equal(classifyToolKind("codemode"), "execute");
 	assert.equal(classifyToolKind("read"), "read");
+	assert.equal(classifyToolKind("web_fetch"), "read");
 	assert.equal(classifyToolKind("edit"), "edit");
 	assert.equal(classifyToolKind("grep"), "search");
 	assert.equal(classifyToolKind("subagent_run"), "agent");
+	assert.equal(classifyToolKind("models.classify"), "agent");
 	assert.equal(classifyToolKind("browser_inspect"), "browser");
 	assert.equal(classifyToolKind("custom_mcp_tool"), "tool");
 
@@ -95,6 +105,35 @@ test("pure helpers: mode parsing, tool kind classification, and concise tool tit
 	assert.equal(formatToolTitle("grep", { pattern: "setWidget", path: "/repo/extensions" }, "/repo"), "/setWidget/ in extensions");
 	assert.equal(formatToolTitle("subagent_run", { agent: "scout", task: "Map UI components\nwith details" }), "scout: Map UI components");
 	assert.equal(formatToolTitle("custom_mcp_tool", { title: "Check staging health" }), "custom_mcp_tool: Check staging health");
+	assert.equal(
+		formatToolTitle("codemode", {
+			code: '// @options: {"timeoutMs": 30000}\nconst doc = await tools.web_fetch({ url: "https://docs.databricks.com" });\nconst cfg = await tools.read({ path: "a.json" });\nreturn { doc, cfg };',
+		}),
+		"codemode: web_fetch, read",
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: '// @options: {"timeoutMs": 10000}\nreturn searchTools("databricks genie");' }),
+		'codemode: searchTools("databricks genie")',
+	);
+	assert.equal(
+		summarizeCodemodeScript('const rows = load("cached_items") ?? [];\nreturn rows.length;'),
+		'const rows = load("cached_items") ?? [];',
+	);
+	assert.equal(
+		formatCodemodeCallTitle("read", '{"path":"/repo/src/index.ts","offset":5,"limit":10}', "/repo"),
+		"src/index.ts:5-14",
+	);
+	assert.equal(
+		formatCodemodeCallTitle("web_fetch", '{"url":"https://docs.databricks.com/aws/en/ai-gateway","headers":{"Accept":"text/markdown...'),
+		"web_fetch: https://docs.databricks.com/aws/en/ai-gateway",
+	);
+	assert.equal(
+		formatCodemodeCallTitle("models.classify", "typesafe/jev-latest"),
+		"models.classify: typesafe/jev-latest",
+	);
+	assert.equal(formatDurationCompact(412), "412ms");
+	assert.equal(formatDurationCompact(4200), "4.2s");
+	assert.equal(formatDurationCompact(65_000), "1m05s");
 });
 
 test("pure helpers: thinking headline extraction, compact markdown transform, and live thinking detection", () => {
@@ -884,6 +923,336 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 		else process.env.PI_ACTIVITY_VIEW = previousActivityEnv;
 		if (previousThinkingEnv === undefined) delete process.env.PI_THINKING_VIEW;
 		else process.env.PI_THINKING_VIEW = previousThinkingEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("pure helpers: codemode nested call tree, completion summaries, failures, and model-wait timer", () => {
+	const t0 = Date.parse("2026-12-09T18:00:00.000Z");
+	const calls = extractCodemodeCalls(
+		{
+			calls: [
+				{
+					id: "cm-1/1",
+					name: "web_search",
+					args: '{"query":"databricks claude desktop ai gateway"}',
+					status: "ok",
+					durationMs: 410,
+				},
+				{
+					id: "cm-1/2",
+					name: "web_fetch",
+					args: '{"url":"https://docs.databricks.com/aws/en/ai-gateway/coding-agent-claude-desktop"}',
+					status: "running",
+				},
+				{
+					id: "cm-1/models.classify/1",
+					name: "models.classify",
+					args: "typesafe/jev-latest",
+					status: "ok",
+					durationMs: 1200,
+					cost: 0.0014,
+				},
+			],
+		},
+		{ nowMs: t0 },
+	);
+	assert.ok(calls);
+	assert.equal(calls.length, 3);
+	assert.equal(formatCodemodeToolTitle("codemode: web_search, web_fetch", calls, false), "codemode (2/3 calls)");
+
+	const liveState = {
+		running: true,
+		tools: [
+			{
+				id: "cm-1",
+				name: "codemode",
+				kind: "execute" as const,
+				title: "codemode (2/3 calls)",
+				status: "in_progress" as const,
+				startedAt: t0,
+				codemodeCalls: calls,
+			},
+		],
+	};
+	assert.equal(
+		formatWorkingMessage(liveState, t0 + 8_000),
+		"[codemode › read] web_fetch: https://docs.databricks.com/aws/en/ai-gate…",
+	);
+	const liveLines = renderActivityWidgetLines(liveState, fakeTheme, 120, t0 + 8_000);
+	assert.equal(liveLines[0], "Activity: codemode (2/3 calls)");
+	assert.equal(liveLines.some((line) => line.includes("⋯ [execute] codemode (2/3 calls) (8s)")), true);
+	assert.equal(liveLines.some((line) => line.includes("✓ [search] web_search: databricks claude desktop ai gateway (410ms)")), true);
+	assert.equal(liveLines.some((line) => line.includes("⋯ [read] web_fetch: https://docs.databricks.com/aws/en/ai-gateway/coding-agent-claude-desktop (8s)")), true);
+	assert.equal(liveLines.some((line) => line.includes("✓ [agent] models.classify: typesafe/jev-latest (1.2s · $0.0014)")), true);
+
+	// Completed multi-call summary + post-tool model-wait header & spinner (user's 10-minute gateway scenario)
+	const finishedCalls = calls.map((c) => (c.status === "running" ? { ...c, status: "ok" as const, durationMs: 8200 } : c));
+	const doneTitle = formatCodemodeToolTitle("codemode", finishedCalls, true);
+	assert.equal(doneTitle, "codemode — web_search, web_fetch, models.classify (3 calls)");
+
+	const postToolWaitState = {
+		running: true,
+		waitingForModelSince: t0 + 9_000,
+		modelLabel: "system.ai.gemini-4-carbon",
+		tools: [
+			{
+				id: "cm-1",
+				name: "codemode",
+				kind: "execute" as const,
+				title: doneTitle,
+				status: "completed" as const,
+				durationMs: 8600,
+				codemodeCalls: finishedCalls,
+			},
+		],
+	};
+	const tenMinLater = t0 + 9_000 + 604_000;
+	assert.equal(
+		formatWorkingMessage(postToolWaitState, tenMinLater),
+		"Waiting for system.ai.gemini-4-carbon (10m04s)…",
+	);
+	const waitLines = renderActivityWidgetLines(postToolWaitState, fakeTheme, 120, tenMinLater);
+	assert.equal(waitLines[0], "Activity: Waiting for system.ai.gemini-4-carbon (10m04s)");
+	assert.equal(
+		waitLines.some((line) => line.includes("✓ [execute] codemode — web_search, web_fetch, models.classify (3 calls) (8.6s)")),
+		true,
+	);
+	// Completed codemode with 0 errors collapses nested rows cleanly
+	assert.equal(waitLines.length, 2);
+
+	// Failed nested call remains visible even after codemode completes (e.g. Promise.allSettled)
+	const partialErrorCalls = [
+		finishedCalls[0],
+		{ ...finishedCalls[1], status: "error" as const, error: "HTTP 403 Forbidden" },
+	];
+	const partialErrorLines = renderActivityWidgetLines(
+		{
+			running: true,
+			waitingForModelSince: t0 + 9_000,
+			modelLabel: "gpt-4o",
+			tools: [
+				{
+					id: "cm-err",
+					name: "codemode",
+					kind: "execute",
+					title: formatCodemodeToolTitle("codemode", partialErrorCalls, true),
+					status: "completed",
+					codemodeCalls: partialErrorCalls,
+				},
+			],
+		},
+		fakeTheme,
+		120,
+		t0 + 10_000,
+	);
+	assert.equal(partialErrorLines.some((line) => line.includes("(2 calls, 1 failed)")), true);
+	assert.equal(partialErrorLines.some((line) => line.includes("✗ [read] web_fetch:") && line.includes("HTTP 403 Forbidden")), true);
+
+	// Initial turn before any tool runs: silent <2s, surfaces model wait at >=2s
+	assert.equal(
+		formatWorkingMessage({ running: true, tools: [], waitingForModelSince: t0, modelLabel: "openai/gpt-6.2-astra" }, t0 + 1_000),
+		undefined,
+	);
+	assert.equal(
+		formatWorkingMessage({ running: true, tools: [], waitingForModelSince: t0, modelLabel: "openai/gpt-6.2-astra" }, t0 + 3_000),
+		"Waiting for gpt-6.2-astra (3s)…",
+	);
+});
+
+test("real SDK: built-in QuickJS codemode streams live nested call activity and post-tool model wait", { timeout: 30000 }, async () => {
+	resetActivityStateForTests();
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-codemode-")));
+	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
+	const previousActivityEnv = process.env.PI_ACTIVITY_VIEW;
+	process.env.PI_SUBAGENT_DEPTH = "0";
+	delete process.env.PI_ACTIVITY_VIEW;
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = async () => { throw new Error("Network forbidden in this fixture"); };
+
+	let session: any;
+	const errors: any[] = [];
+	const widgets = new Map<string, any>();
+	const workingMessages: Array<string | undefined> = [];
+	const fakeTui: any = { requestRender: () => {} };
+
+	const ui: any = {
+		notify: () => undefined,
+		onTerminalInput: () => () => {},
+		setStatus: () => undefined,
+		setWorkingMessage: (msg?: string) => workingMessages.push(msg),
+		setWorkingVisible: () => undefined,
+		setWorkingIndicator: () => undefined,
+		setHiddenThinkingLabel: () => undefined,
+		setWidget: (key: string, content: any) => {
+			if (content === undefined) {
+				widgets.get(key)?.dispose?.();
+				widgets.delete(key);
+				return;
+			}
+			widgets.set(key, typeof content === "function" ? content(fakeTui, fakeTheme) : content);
+		},
+		setFooter: () => undefined,
+		setHeader: () => undefined,
+		setTitle: () => undefined,
+		pasteToEditor: () => undefined,
+		setEditorText: () => undefined,
+		addAutocompleteProvider: () => undefined,
+		setEditorComponent: () => undefined,
+		setToolsExpanded: () => undefined,
+		select: async () => undefined,
+		confirm: async () => false,
+		input: async () => undefined,
+		custom: async () => undefined,
+		editor: async () => undefined,
+		getEditorText: () => "",
+		getEditorComponent: () => undefined,
+		getAllThemes: () => [],
+		getTheme: () => undefined,
+		getToolsExpanded: () => false,
+		setTheme: () => ({ success: false, error: "fixture" }),
+	};
+
+	let midCodemodeLines: string[] = [];
+	let postCodemodeWaitLines: string[] = [];
+
+	const fixtureToolsExtension = (pi: any) => {
+		pi.registerTool({
+			name: "web_fetch",
+			label: "web_fetch",
+			description: "Fetch a URL in local fixture",
+			parameters: Type.Object({ url: Type.String() }),
+			async execute(_id: string, params: { url: string }) {
+				return { content: [{ type: "text", text: `fetched:${params.url}` }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "check_gateway",
+			label: "check_gateway",
+			description: "Inspect gateway connector support",
+			parameters: Type.Object({ name: Type.String() }),
+			async execute(_id: string, params: { name: string }) {
+				// Capture live widget snapshot while this second nested call inside codemode is running!
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				midCodemodeLines = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+				return { content: [{ type: "text", text: `ok:${params.name}` }], details: {} };
+			},
+		});
+	};
+
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: join(dir, "models.json"),
+			modelsStorePath: join(dir, "models-store.json"),
+			allowModelNetwork: false,
+		});
+		const model = runtime.getModel("openai", "gpt-4o");
+		assert(model);
+		await runtime.setRuntimeApiKey("openai", "local-fixture-not-a-real-key");
+
+		const settingsManager = SettingsManager.inMemory(
+			{ compaction: { enabled: false }, retry: { enabled: false }, defaultTools: ["+codemode"] as any },
+			{ projectTrusted: true },
+		);
+		const loader = new DefaultResourceLoader({
+			cwd: dir,
+			agentDir: dir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [createCodemodeExtension(), fixtureToolsExtension, activityView],
+		});
+		await loader.reload();
+
+		({ session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			resourceLoader: loader,
+			modelRuntime: runtime,
+			model,
+			settingsManager,
+			sessionManager: SessionManager.create(dir, join(dir, "sessions")),
+		}));
+		await session.bindExtensions({ uiContext: ui, onError: (error: any) => errors.push(error) });
+
+		const script = [
+			'const doc = await tools.web_fetch({ url: "https://docs.databricks.com/aws/en/ai-gateway" });',
+			'const gw = await tools.check_gateway({ name: "model-exp" });',
+			"return JSON.stringify({ doc, gw });",
+		].join("\n");
+
+		let turn = 0;
+		session.agent.streamFunction = (m: any) => {
+			turn++;
+			if (turn === 1) {
+				return completion(m, [
+					{
+						type: "toolCall",
+						id: "cm-real-1",
+						name: "codemode",
+						arguments: { code: script },
+					},
+				]);
+			}
+			// Snapshot widget right when Pi starts the follow-up model call after codemode finished!
+			postCodemodeWaitLines = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+			return completion(m, [{ type: "text", text: "Connected." }]);
+		};
+
+		await session.prompt("Check Databricks gateway docs via codemode.");
+
+		assert.deepEqual(errors, []);
+		// Mid-codemode widget showed live nested call tree (1/2 calls, web_fetch ✓, check_gateway ⋯)
+		assert.equal(midCodemodeLines[0], "Activity: codemode (1/2 calls)");
+		assert.equal(midCodemodeLines.some((line) => line.includes("✓ [read] web_fetch: https://docs.databricks.com/aws/en/ai-gateway")), true);
+		assert.equal(midCodemodeLines.some((line) => line.includes("⋯ [tool] check_gateway: model-exp")), true);
+
+		// Working bar reflected initial codemode script summary, active nested call, post-tool model wait, and final reset
+		assert.equal(
+			workingMessages.some((msg) => typeof msg === "string" && msg.includes("[execute] codemode: web_fetch, check_gateway")),
+			true,
+		);
+		assert.equal(
+			workingMessages.some((msg) => typeof msg === "string" && msg.includes("[codemode › tool] check_gateway: model-exp")),
+			true,
+		);
+		assert.equal(
+			workingMessages.some((msg) => typeof msg === "string" && msg.startsWith("Waiting for gpt-4o")),
+			true,
+		);
+		assert.equal(workingMessages.at(-1), undefined);
+
+		// Post-tool widget snapshot shows Waiting for gpt-4o header and summarized completed codemode row
+		assert.match(postCodemodeWaitLines[0] ?? "", /^Activity: Waiting for gpt-4o/);
+		assert.equal(
+			postCodemodeWaitLines.some((line) => line.includes("✓ [execute] codemode — web_fetch, check_gateway (2 calls)")),
+			true,
+		);
+
+		// Persisted compact-activity entry preserves the completed codemode call summary
+		const entries = session.sessionManager.getEntries().filter((entry: any) => entry.customType === ACTIVITY_ENTRY_TYPE);
+		assert.equal(entries.length, 1);
+		assert.equal(entries[0].data.tools[0].title, "codemode — web_fetch, check_gateway (2 calls)");
+	} finally {
+		if (session) {
+			await session.abort();
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "exit" });
+			session.dispose();
+		}
+		for (const widget of widgets.values()) {
+			widget?.dispose?.();
+		}
+		widgets.clear();
+		resetActivityStateForTests();
+		globalThis.fetch = origFetch;
+		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+		if (previousActivityEnv === undefined) delete process.env.PI_ACTIVITY_VIEW;
+		else process.env.PI_ACTIVITY_VIEW = previousActivityEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

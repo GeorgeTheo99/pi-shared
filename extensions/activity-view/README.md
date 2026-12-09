@@ -10,7 +10,8 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
   - Accent header showing the currently running tool, live thinking headline, or active background subagents.
   - Rolling tail of the last 6 tool calls (`… N earlier tools`, `✓`/`✗`/`⋯`, `[kind]` tag, concise single-line title), updated in place without tearing down the widget on every event.
   - **Live subagent visibility**: expands active `subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, and background subagent jobs into nested per-child status rows showing model, active tool + args (or child thinking headline), turn/tool counts, and elapsed time.
-  - Updates Pi's working bar (`setWorkingMessage`) with the active tool, subagent progress, or thinking headline.
+  - **Live `codemode` visibility**: previews script intent (`tools.*`, `searchTools()`, or first statement), expands active `codemode` scripts into live nested tool/model call rows (`details.calls` + `parentToolCallId` titles, durations, costs, and errors), and summarizes completed scripts on a single line (`codemode — web_fetch, read ×2 (3 calls)`).
+  - **Model-wait elapsed timer**: updates Pi's working bar (`setWorkingMessage`) and widget header with `Waiting for <model> (<elapsed>)…` between tool completion (or slow initial TTFT) and the first streamed model token so provider stalls are distinguishable from tool execution.
 - **Optional compact 1-line thought headlines**:
   - Full uncondensed thinking blocks are shown by default.
   - When enabled (`/thinking compact` or `PI_THINKING_VIEW=compact`), condenses visible `assistant-thinking` blocks in the transcript into a single line (`Thinking: <headline>`) using Gemini bold headings when present or the first sentence otherwise, updating live while streaming.
