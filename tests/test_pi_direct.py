@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from test_pi_cli import ROOT, invocation, launch, machine, render
+from test_pi_cli import ROOT, invocation, launch, machine, render, write_legacy_zsh
 
 
 def install_direct(machine, *args, **env):
@@ -103,25 +103,22 @@ def test_saved_gateway_model_output_is_never_modified_on_rerun(machine):
 
 
 def test_legacy_gateway_model_output_is_never_modified(machine):
-    native = machine["home"] / ".pi/agent/models.json"
-    native.parent.mkdir()
-    legacy = machine["home"] / ".pi/generated/pi-launchers.zsh"
-    legacy.parent.mkdir()
-    result = subprocess.run([sys.executable, str(ROOT / "lib/pi_catalog.py"),
-                             "--aliases", str(machine["aliases"]),
-                             "--models-out", str(native), "--launchers-out", str(legacy)],
-                            env=machine["env"], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stderr
-    before = native.read_bytes()
+    # A retired zsh launcher is migrated into launcher.json; its saved models
+    # output stays authoritative and is never rewritten or redirected.
+    legacy = write_legacy_zsh(machine)
+    models = machine["home"] / ".pi-omlx/agent/models.json"
+    before = models.read_bytes(), legacy.read_bytes()
     decoy = machine["home"] / "elsewhere/models.json"
     result = subprocess.run([str(ROOT / "bin/pi-shared-install"), "--no-deps"],
-                            env={**machine["env"], "PI_SHARED_AGENT_DIR": str(native.parent),
-                                 "PI_SHARED_MODELS_OUT": str(decoy),
-                                 "PI_SHARED_LAUNCHERS_OUT": str(legacy),
+                            env={**machine["env"], "PI_SHARED_MODELS_OUT": str(decoy),
                                  "PI_SHARED_ALIASES": str(machine["aliases"])},
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    assert native.read_bytes() == before
+    assert (models.read_bytes(), legacy.read_bytes()) == before
+    assert not decoy.exists()
+    args = json.loads(machine["config"].read_text())["generation"]["args"]
+    assert args[args.index("--models-out") + 1] == str(models.resolve())
+    assert launch(machine, "--launcher-check", upstream=False).returncode == 0
 
 
 def test_direct_defaults_and_opt_out_survive_reinitialization(machine):
@@ -253,25 +250,26 @@ def test_add_gateway_preserves_native_configuration_and_is_idempotent(machine, s
     for path, body in saved.items():
         if path.name != "models.json":
             assert json.loads(path.read_bytes()) == json.loads(body)
+    # Unified profile: gateway models join the native models.json beside owner providers.
     native_models = json.loads((native / "models.json").read_bytes())["providers"]
     assert native_models["custom"] == {"apiKey": "$USER_KEY"}
     for provider in ("openai", "openai-codex"):
         assert {v["contextWindow"] for v in native_models[provider]["modelOverrides"].values()} == {872000}
-    gateway = machine["home"] / ".pi-omlx/agent"
-    assert set(json.loads((gateway / "models.json").read_text())["providers"]) == {"model-gateway"}
-    before = {path: path.read_bytes() for path in (machine["config"], gateway / "models.json", gateway / "settings.json")}
+    assert {model["id"] for model in native_models["model-gateway"]["models"]} == {"test-1", "other-2"}
+    assert not (machine["home"] / ".pi-omlx/agent/models.json").exists()
+    before = {path: path.read_bytes() for path in (machine["config"], native / "models.json", settings)}
     result = install_combined(machine)
     assert result.returncode == 0, result.stderr
     assert all(path.read_bytes() == body for path, body in before.items())
     assert launch(machine, "--launcher-check", upstream=False).returncode == 0
 
 
-@pytest.mark.parametrize("mutation", ["custom-route", "custom-field", "malformed", "catalog", "models", "empty-models", "models-link"])
+@pytest.mark.parametrize("mutation", ["custom-route", "custom-field", "malformed", "catalog", "models", "models-link"])
 def test_add_gateway_fails_before_writes_on_custom_or_malformed_inputs(machine, mutation):
     assert install_direct(machine).returncode == 0
     config = machine["config"]
     value = json.loads(config.read_text())
-    models = machine["home"] / ".pi-omlx/agent/models.json"
+    models = machine["home"] / ".pi/agent/models.json"
     if mutation == "custom-route":
         value["routes"]["mine"] = dict(provider="custom", model="native", gateway=False, profile=None)
         config.write_text(json.dumps(value))
@@ -283,9 +281,7 @@ def test_add_gateway_fails_before_writes_on_custom_or_malformed_inputs(machine, 
     elif mutation == "catalog":
         machine["aliases"].write_text("[]")
     elif mutation == "models":
-        models.write_text('{"providers":{"custom":{}}}')
-    elif mutation == "empty-models":
-        models.touch()
+        models.write_text('{"providers":[]}')
     else:
         models.symlink_to(machine["home"] / "missing-user-models.json")
     before = {p: p.read_bytes() for p in machine["home"].rglob("*") if p.is_file() and not p.is_symlink()}
@@ -339,10 +335,9 @@ def _key(machine, mode=0o600):
     return key
 
 
-def _gateway_install(machine, *args, cli=True):
-    env = {**machine["env"], "PI_SHARED_ALIASES": str(machine["aliases"])}
-    if cli:
-        env["PI_SHARED_CLI_OUT"] = str(machine["config"])
+def _gateway_install(machine, *args):
+    env = {**machine["env"], "PI_SHARED_ALIASES": str(machine["aliases"]),
+           "PI_SHARED_CLI_OUT": str(machine["config"])}
     return subprocess.run([str(ROOT / "bin/pi-shared-install"), "--no-deps", *args],
                           env=env, capture_output=True, text=True, timeout=60)
 
@@ -351,7 +346,7 @@ def test_installer_gateway_key_file_fresh_install_and_rerun_keep_reference(machi
     key = _key(machine)
     result = _gateway_install(machine, "--gateway-key-file", str(key))
     assert result.returncode == 0, result.stderr
-    models_path = machine["home"] / ".pi-omlx/agent/models.json"
+    models_path = machine["home"] / ".pi/agent/models.json"
     api_key = json.loads(models_path.read_text())["providers"]["model-gateway"]["apiKey"]
     resolved = subprocess.run(["sh", "-c", api_key[1:]], capture_output=True, text=True)
     assert api_key.startswith("!") and resolved.stdout.strip() == "installer-test-token"
@@ -363,11 +358,11 @@ def test_installer_gateway_key_file_fresh_install_and_rerun_keep_reference(machi
     assert json.loads(models_path.read_text())["providers"]["model-gateway"]["apiKey"] == api_key
 
 
-@pytest.mark.parametrize("case", ["unsafe-key", "zsh-only", "no-catalog"])
+@pytest.mark.parametrize("case", ["unsafe-key", "no-catalog"])
 def test_installer_gateway_key_file_rejected_before_writes(machine, case):
     key = _key(machine, 0o644 if case == "unsafe-key" else 0o600)
     extra = ["--no-catalog"] if case == "no-catalog" else []
     before = {p for p in machine["home"].rglob("*") if p != key}
-    result = _gateway_install(machine, "--gateway-key-file", str(key), *extra, cli=case != "zsh-only")
+    result = _gateway_install(machine, "--gateway-key-file", str(key), *extra)
     assert result.returncode != 0
     assert {p for p in machine["home"].rglob("*") if p != key} == before

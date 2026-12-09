@@ -359,3 +359,67 @@ def test_existing_alias_link_wins_over_discovery(machine, tmp_path):
     result = install(machine)
     assert result.returncode == 0, result.stderr
     assert str(aliases) in paths(machine)[2].read_text()
+
+
+def _launch(machine, *args):
+    return run(sys.executable, str(LAUNCH), *args, env={**machine[2], "PI_LAUNCHER_CONFIG": str(paths(machine)[2])})
+
+
+def test_refresh_reproduces_custom_generation_settings(machine, tmp_path):
+    home, aliases, _ = machine
+    aliases.write_text(json.dumps({"local-model": {"name": "local", "alias": "local", "provider": "local"}}))
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({"models": [{"id": "local-model", "max_context_window": 12345, "max_tokens": 456}]}))
+    result = render(machine, "--gateway-api-key", "custom-key", "--omlx-status", str(status),
+                    "--omlx-status-url", "http://status.example.test/models")
+    assert result.returncode == 0, result.stderr
+    _, models, launcher = paths(machine)
+    provider = json.loads(models.read_text())["providers"]["model-gateway"]
+    assert provider["apiKey"] == "custom-key"
+    assert provider["models"][0]["contextWindow"] == 12345
+    assert provider["models"][0]["maxTokens"] == 456
+    gen_args = json.loads(launcher.read_text())["generation"]["args"]
+    assert gen_args[gen_args.index("--gateway-api-key") + 1] == "custom-key"
+    assert gen_args[gen_args.index("--omlx-status") + 1] == str(status.resolve())
+    before = models.read_bytes()
+    refreshed = _launch(machine, "--launcher-refresh")
+    assert refreshed.returncode == 0, refreshed.stderr
+    assert models.read_bytes() == before
+    assert json.loads(launcher.read_text())["generation"]["args"] == gen_args
+
+
+def test_generation_args_record_absolute_paths(tmp_path):
+    relative_dir = tmp_path / "relative"
+    relative_dir.mkdir()
+    aliases = relative_dir / "aliases.json"
+    aliases.write_text(json.dumps({"cloud:test": {
+        "name": "test", "alias": "test", "provider": "openai", "provider_model_id": "test"}}))
+    result = subprocess.run([sys.executable, str(MODULE), "--aliases", "aliases.json", "--models-out", "models.json",
+                             "--cli-out", "launcher.json", "--pi-agent-dir", "agent"],
+                            cwd=relative_dir, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    gen_args = json.loads((relative_dir / "launcher.json").read_text())["generation"]["args"]
+    for flag, expected in [("--aliases", aliases), ("--models-out", relative_dir / "models.json"),
+                           ("--pi-agent-dir", relative_dir / "agent"), ("--shared-dir", ROOT)]:
+        assert gen_args[gen_args.index(flag) + 1] == str(expected.resolve())
+
+
+def test_reserved_alias_fails_without_replacing_outputs(machine):
+    assert render(machine).returncode == 0
+    _, models, launcher = paths(machine)
+    before = models.read_bytes(), launcher.read_bytes()
+    machine[1].write_text(json.dumps({"cloud:shared": {"alias": "shared", "provider_model_id": "shared"}}))
+    result = render(machine)
+    assert result.returncode != 0 and "reserved Pi launcher alias" in result.stderr
+    assert (models.read_bytes(), launcher.read_bytes()) == before
+
+
+def test_offline_renderer_never_reads_status_url(machine, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "lib"))
+    spec = importlib.util.spec_from_file_location("offline_catalog", MODULE)
+    catalog = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(catalog)
+    monkeypatch.setattr(catalog, "_load_omlx_status", lambda *a: (_ for _ in ()).throw(AssertionError("network probe")))
+    machine[1].write_text(json.dumps({"local": {"alias": "local", "omlx_id": "local"}}))
+    assert catalog.main(["--aliases", str(machine[1]), "--models-out", str(paths(machine)[1]),
+                         "--omlx-status-url", "https://invalid.example/status", "--offline"]) == 0

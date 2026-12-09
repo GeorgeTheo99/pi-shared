@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -72,7 +73,7 @@ def test_bad_process_or_timeout_cannot_fake_readiness(tmp_path, module, message)
     assert message in result.stderr
 
 
-def test_installer_wires_both_profiles_without_user_bin_on_path(tmp_path):
+def test_installer_wires_unified_profile_without_user_bin_on_path(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     overlay = tmp_path / "overlay"
@@ -82,24 +83,30 @@ def test_installer_wires_both_profiles_without_user_bin_on_path(tmp_path):
     aliases.write_text(json.dumps({"cloud:test": {"alias": "test", "name": "test", "provider": "cloud", "provider_model_id": "test"}}))
     paths = [str(Path(shutil.which("python3")).parent), "/usr/bin", "/bin"]
     env = {**os.environ, "HOME": str(home), "PATH": os.pathsep.join(paths)}
-    args = [str(ROOT / "bin/pi-shared-install"), "--no-deps", "--aliases", str(aliases), "--overlay", str(overlay)]
+    args = [str(ROOT / "bin/pi-shared-install"), "--no-deps", "--no-agy", "--aliases", str(aliases), "--overlay", str(overlay)]
+    profile = home / ".pi/agent"
+    snapshots = []
     for _ in range(2):
         result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
-    for profile in (home / ".pi/agent", home / ".pi-omlx/agent"):
-        settings = json.loads((profile / "settings.json").read_text())
-        packages = [(profile / value).resolve() for value in settings["packages"]]
-        assert packages == [ROOT.resolve(), overlay.resolve()]
-        assert (profile / "AGENTS.md").is_symlink()
-    launcher = home / ".pi/generated/pi-launchers.zsh"
-    before = (home / ".pi-omlx/agent/settings.json").read_bytes()
-    result = subprocess.run(["zsh", "-f", "-c", 'source "$1"; whence -w pi-list', "test", str(launcher)],
-                            env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    assert "function" in result.stdout
-    assert (home / ".pi-omlx/agent/settings.json").read_bytes() == before
-    assert str(ROOT / "bin/pi-omlx-repair") in launcher.read_text()
-    assert "pi-omlx-repair >/dev/null 2>&1 || true" not in launcher.read_text()
+        snapshots.append(tuple((profile / name).read_bytes() for name in ("settings.json", "models.json")))
+    assert snapshots[0] == snapshots[1]
+    settings = json.loads((profile / "settings.json").read_text())
+    packages = [(profile / value).resolve() for value in settings["packages"]]
+    assert packages == [ROOT.resolve(), overlay.resolve()]
+    assert (profile / "AGENTS.md").is_symlink()
+    assert "model-gateway" in json.loads((profile / "models.json").read_text())["providers"]
+    # One profile only: no split gateway profile and no generated zsh launcher.
+    assert not (home / ".pi-omlx").exists()
+    assert not (home / ".pi/generated").exists()
+    config = json.loads((home / ".pi/launcher.json").read_text())
+    assert "--pi-agent-dir" not in config["generation"]["args"]
+    assert config["generation"]["args"][config["generation"]["args"].index("--models-out") + 1] == str((profile / "models.json").resolve())
+    check = subprocess.run([sys.executable, str(ROOT / "bin/pi-launch"), "--launcher-check"],
+                           env={**env, "PI_LAUNCHER_CONFIG": str(home / ".pi/launcher.json")},
+                           capture_output=True, text=True, timeout=30)
+    assert check.returncode == 0, check.stderr
+    assert snapshots[1] == tuple((profile / name).read_bytes() for name in ("settings.json", "models.json"))
 
 
 def _stub_sdk(sdk: Path) -> None:
