@@ -6,7 +6,6 @@ export const CAPABILITIES = [
 	{ id: "search", label: "Web search & research" },
 	{ id: "browser", label: "Browser automation & private-app testing" },
 	{ id: "mcp", label: "MCP integrations" },
-	{ id: "development", label: "Project development tools" },
 	{ id: "documents", label: "PowerPoint & document tools" },
 	{ id: "apple", label: "Apple development prerequisites" },
 	{ id: "knowledge", label: "Private knowledge base" },
@@ -60,9 +59,9 @@ export function parseCapabilityReport(text: string, component: CapabilityId, act
 		!["actions", "warnings", "errors", "nextSteps"].every(key => list(value[key], string)) ||
 		!list(value.handoffs, row => row && string(row.label) && string(row.command) && row.command.length > 0 &&
 			![...row.command].some(char => /[\x00-\x1f\x7f-\x9f]/.test(char)) &&
-			(row.kind === "terminal" || row.kind === "pi" && ["/login", "/model", "/mcp", "/mcp setup", "/verification-trust"].includes(row.command))) ||
+			(row.kind === "terminal" || row.kind === "pi" && ["/login", "/model", "/mcp", "/mcp setup"].includes(row.command))) ||
 		(value.planId !== undefined && (typeof value.planId !== "string" || !/^[a-f0-9]{64}$/.test(value.planId) ||
-			!["development", "knowledge", "mcp"].includes(component)))) {
+			!["knowledge", "mcp"].includes(component)))) {
 		throw new Error("Unsupported or malformed capability setup response. Update the owning pi-shared CLI; capability readiness is unknown.");
 	}
 	return value;
@@ -109,15 +108,6 @@ function absolute(path: string): string {
 	if (!isAbsolute(path)) throw new Error("Use an absolute path, not a ~/ shortcut or a shell command.");
 	return path;
 }
-function stringArray(text: string, title: string, allowEmpty: boolean): string[] {
-	let value: unknown;
-	try { value = JSON.parse(text); } catch { throw new Error(`${title} must be a JSON array of strings.`); }
-	if (!Array.isArray(value) || value.length > 64 || !allowEmpty && value.length === 0 ||
-		!value.every(item => typeof item === "string" && item.length <= 4096 && !/[\x00-\x1f\x7f-\x9f]/.test(item))) {
-		throw new Error(`${title} must be ${allowEmpty ? "a" : "a nonempty"} JSON array of at most 64 single-line strings.`);
-	}
-	return value;
-}
 
 // Collect only explicit choices. Cancel at any stage ends the entire wizard.
 export async function collectCapabilityOptions(ctx: WizardContext, id: CapabilityId, signal: AbortSignal): Promise<CapabilityOptions | undefined> {
@@ -156,19 +146,6 @@ export async function collectCapabilityOptions(ctx: WizardContext, id: Capabilit
 		], signal);
 		return mode ? (mode === "migrate" ? { mode } : {}) : undefined;
 	}
-	if (id === "development") {
-		if (!ctx.isProjectTrusted?.()) throw new Error("Project setup requires Pi project trust. Review /trust and restart Pi first; setup never grants trust.");
-		const mode = await choose(ctx, "Project development tools — current workspace only", [["code-intel", "TypeScript/JavaScript code intelligence"], ["verification", "Declare a verification command (do not execute it)"]], signal);
-		if (!mode) return;
-		if (mode === "code-intel") return { mode };
-		const command = await input(ctx, "Executable for your check (no shell expression)", "npm", signal);
-		if (command === undefined) return;
-		const args = await input(ctx, "Explicit argv as a JSON array", '["run", "typecheck"]', signal);
-		if (args === undefined) return;
-		const inputs = await input(ctx, "Existing project-relative source paths as a JSON array (no globs)", '["src", "package.json"]', signal);
-		if (inputs === undefined) return;
-		return { mode, command, args: stringArray(args, "Arguments", true), inputs: stringArray(inputs, "Source paths", false) };
-	}
 	if (id === "knowledge") {
 		const mode = await choose(ctx, "Private knowledge base", [["initialize", "Prepare a private metadata layout (no books downloaded)"], ["ingest", "Prepare an indexing command for my local books"]], signal);
 		if (!mode) return;
@@ -201,13 +178,11 @@ export async function runCapabilityWizard(ctx: WizardContext, id: CapabilityId, 
 	const selected = await ctx.ui.select(`${CAPABILITIES.find(item => item.id === id)!.label} — ${report.status}`, choices, { signal });
 	if (signal.aborted || !selected || !choices.includes(selected) || selected === "Done / cancel") return;
 	if (selected === apply) {
-		if (id === "development" && !ctx.isProjectTrusted?.()) throw new Error("Project trust is required; nothing was written.");
 		const warning = id === "mcp"
 			? "Creates a missing native MCP config and narrowly updates this profile's adapter/built-in selection, with private backups. Existing native config is not overwritten. Review all compatibility warnings; avoid concurrent settings edits and restart this profile after applying. No servers or credential commands are executed."
-			: "Existing files will not be overwritten. No commands are executed, and no project or verification trust is granted.";
+			: "Existing files will not be overwritten. No commands are executed, and no project trust is granted.";
 		const approved = await ctx.ui.confirm(id === "mcp" ? "Migrate exactly this MCP configuration?" : "Create exactly this configuration?", `${formatCapabilityReport(report)}\n\n${warning}`, { signal });
 		if (signal.aborted || !approved) return;
-		if (id === "development" && !ctx.isProjectTrusted?.()) throw new Error("Project trust changed; nothing was written.");
 		const applied = await run("apply", options, ["--yes", "--expected-plan", report.planId!]);
 		if (!signal.aborted) ctx.ui.notify(formatCapabilityReport(applied), applied.ok ? "info" : "warning");
 		return;

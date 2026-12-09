@@ -32,6 +32,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool(structuredTool(defineTool({
 		name: "dev_doctor",
 		label: "Environment Doctor",
+		exposure: "deferred",
 		description:
 			"Inspect Pi environment evidence. Static by default; installed/configured is not loaded, active, or ready. " +
 			"Explicit probeImports executes trusted profile extension initializers (possible side effects); probeBrowser performs " +

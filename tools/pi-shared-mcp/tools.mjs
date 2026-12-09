@@ -206,49 +206,12 @@ export const TOOL_DEFINITIONS = [
 		call: async (args, ctx) => (await global()).piJobs(args, ctx),
 	},
 	{
-		name: "pi_code_intel",
-		profile: "global",
-		description: "Read-only TS/JS code intelligence (needs a trusted project with .pi/code-intel.json). 1-based line/column; path is workspace-relative.",
-		inputSchema: object({
-			action: oneOf(["status", "definition", "references", "hover", "diagnostics"]),
-			cwd: CWD,
-			path: str(),
-			line: int(1),
-			column: int(1),
-		}, ["action"]),
-		annotations: READ_ONLY,
-		serial: true,
-		call: async (args, ctx) => (await global()).piCodeIntel(args, ctx),
-	},
-	{
-		name: "pi_verify",
-		profile: "global",
-		description: "Explicit .pi/verification.json checks: list, result (id), or run (check). run needs a trusted project and a user-approved config SHA256.",
-		inputSchema: object({ action: oneOf(["list", "result", "run"]), cwd: CWD, check: str(), id: str() }, ["action"]),
-		serial: true,
-		call: async (args, ctx) => (await global()).piVerify(args, ctx),
-	},
-	{
 		name: "pi_app",
 		profile: "global",
 		description: "Local/private app testing: inspect = app_inspect (persistent authenticated browser), test = app_test (fresh context, explicit steps). params are that tool's arguments.",
 		inputSchema: object({ action: oneOf(["inspect", "test"]), params: { type: "object", description: "Arguments for app_inspect/app_test, e.g. {\"action\":\"open\",\"url\":\"/\"}." } }, ["action", "params"]),
 		serial: true,
 		call: async (args, ctx) => (await global()).piApp(args, ctx),
-	},
-	{
-		name: "pi_pptx",
-		profile: "global",
-		description: "Render a .pptx to PNG previews (LibreOffice + poppler) and return image paths, or clean up old previews.",
-		inputSchema: object({
-			action: oneOf(["preview", "cleanup"]),
-			cwd: CWD,
-			path: str("preview: .pptx path."),
-			slideNumber: int(1),
-			dpi: int(30, 600),
-			olderThanHours: { type: "number", minimum: 0 },
-		}, ["action"]),
-		call: async (args, ctx) => (await global()).piPptx(args, ctx),
 	},
 	{
 		name: "pi_dev_doctor",
@@ -381,8 +344,8 @@ export async function callTool(name, args, { profile = "all", signal, env = proc
 	}
 }
 
-/** Release browsers, LSP servers and verification engines held by loaded extensions. */
+/** Release browsers and other resources held by loaded extensions. */
 export async function shutdownTools() {
-	const [{ shutdownExtensions }, { closeCodeIntel }] = await Promise.all([import("./host.mjs"), import("./handlers/global.mjs")]);
-	await Promise.allSettled([shutdownExtensions(baseCwd()), closeCodeIntel()]);
+	const { shutdownExtensions } = await import("./host.mjs");
+	await Promise.allSettled([shutdownExtensions(baseCwd())]);
 }

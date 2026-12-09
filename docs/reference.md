@@ -10,11 +10,10 @@ manual symlinks and sourcing `pi-launchers.zsh` are not required for that path.
 ## Contents
 
 - `AGENTS.md` — shared global pi instructions; symlink to `~/.pi/agent/AGENTS.md`.
-- `extensions/` — shared pi extensions, including oversized tool-result summarization (`tool_result_recall`, `/tool-summary`), project memory (`memory_read`, `memory_write`, `/memory`), native subagents (`subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, `/subagents`), workflow orchestration (`workflow`, `/workflows`), same-process fresh-session handoff (`/self-handoff`), machine-local peer coordination (`peer_sessions`, `peer_send`, `peer_message_status`, `peer_acknowledge`), model-panel second opinions (`/panel`, `panel_models`, `panel_select`), local-search MCP-backed web search/fetch (`web_search`, `web_fetch`), `software-kb` tools (`kb_search`, `kb_read`, `kb_sources`), and commands (`/kb-search`, `/kb-sources`).
+- `extensions/` — shared pi extensions, including oversized tool-result summarization (`tool_result_recall`, `/tool-summary`), project memory (`memory_read`, `memory_write`, `/memory`), native subagents (`subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, `/subagents`), same-process fresh-session handoff (`/self-handoff`), machine-local peer coordination (`peer_sessions`, `peer_send`, `peer_message_status`, `peer_acknowledge`), model-panel second opinions (`/panel`, `panel_models`, `panel_select`), local-search MCP-backed web search/fetch (`web_search`, `web_fetch`), `software-kb` tools (`kb_search`, `kb_read`, `kb_sources`), and commands (`/kb-search`, `/kb-sources`).
 - `knowledge/software-engineering/` — shared source catalog/editorial cards plus optional private, page-cited PDF search. `kb_sources` distinguishes catalog availability from locally indexed content. Book originals/extracted text stay ignored and are not distributed; see [KB ingestion and verification](../knowledge/software-engineering/README.md).
 - `skills/` — shared skills only; local-only skills should live outside this repo, preferably under `~/local_code/pi-databricks/skills`.
 - `prompts/` — shared prompt templates.
-- `workflows/` — saved JavaScript workflows for the `workflow` tool (`<name>.js` invocable as `workflow({ name })`). Shared, committed; project workflows live under `.pi/workflows/`.
 - `themes/` — shared themes.
 - [Development tooling roadmap](../docs/plans/development-tooling-roadmap.md) — proposed implementation sequence, tool contracts, acceptance criteria, and first delivery slice.
 - `bin/pi-vanilla` — recovery launcher for a vanilla Pi session when shared/local harness resources break normal startup.
@@ -35,18 +34,13 @@ verification, and activation prerequisites for the development-tooling roadmap.
 |---|---|
 | `command_start`, `command_status`, `command_list`, `command_logs`, `command_cancel` | Bounded local commands, logs, and explicit process outcomes |
 | `wait_for_condition`, `wait_for_jobs`, `wait_for_ready` | Shell predicates, job completion, and fixed command-readiness waits |
-| `verify` | Reviewed project checks with TAP/JUnit/exit evidence and source freshness |
-| `code_intel` | Read-only TypeScript/JavaScript navigation and diagnostics |
 | `dev_doctor` / `bin/pi-doctor` | Static environment inspection with explicitly selected probes |
 | `tool_result_recall` | Exact text recall and lossless JSON Pointer selection |
 | `app_test` | Isolated local/private browser contexts, assertions and failure evidence |
 | `subagent_worktree` | Retained, committed-base single-worker Git isolation |
-| `enterprise_list_bundles` | Bounded discovery without overriding user tool exclusions |
-| `safe_edit` | Exact single-file preview/apply with stale-input rejection |
 
-Existing `bash`, `read`, `edit`, persistent `app_inspect`, and public browser-worker tools
-remain available. Reload/restart is a user action; verification trust and language-
-server configuration are not granted automatically. None of these tools is an OS
+Existing `bash`, `read`, `edit`, `codemode`, persistent `app_inspect`, and public browser-worker tools
+remain available. Reload/restart is a user action. None of these tools is an OS
 sandbox, and process completion is not the same as test success or service readiness.
 
 ### Job API migration
@@ -481,7 +475,7 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
   - parallel tasks and chain steps may specify task-level `model`, `thinking`, `agentDir`, and `outputSchema` overrides; child thinking defaults explicitly to `high`
   - bundled shared agents: `scout`, `planner`, `reviewer`, `worker`, `panelist`, `skill-runner`, `antigravity`
   - model `antigravity` or `antigravity/<agy slug>` runs the unmodified Antigravity CLI (`agy`) headless on the user's Antigravity plan instead of a Pi child, for any one-shot agent; read-only roles get agy's file-write tool denied, and `subagent_interactive` refuses it
-  - default fan-out is 16 tasks with a host-wide 8-child concurrency lease shared by the subagent tools, `workflow`, background jobs, and independent Pi processes; foreground priority, starvation aging, and optional provider pools keep the queue responsive
+  - default fan-out is 16 tasks with a host-wide 8-child concurrency lease shared by the subagent tools, background jobs, and independent Pi processes; foreground priority, starvation aging, and optional provider pools keep the queue responsive
   - background job completion is a UI notification in interactive/RPC sessions, never an injected LLM-context message; fetch/list/cancel jobs with `subagent_status({jobId})` / `subagent_list({})` / `subagent_cancel({jobId})`
   - `wait_for_jobs({jobs:["sub_…"],timeout:3600})` wakes on `awaiting_answer` as well as terminal completion, preventing parent/child wait deadlocks
   - background records use locked, atomic, owner-leased persistence so one Pi process cannot falsely fail or overwrite another process's live jobs
@@ -494,23 +488,6 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
   - when a text-only model omits an image, the agent can delegate the accessible local path to a vision-capable panelist and consume bounded textual observations without putting image bytes in the parent request history
   - when `agy` is installed and signed in, its models are listed as `antigravity/<slug>` (text-only); Gemini panel choices prefer them over API-billed Gemini
   - optional model preferences/exclusions live in `~/.pi/panel-config.json` or project `.pi/panel-config.json`; trusted `modelProfileDirs` overrides are honored only from `~/.pi/panel-config.json`
-- `extensions/workflow` — trusted JS workflow runner on top of Pi subagents:
-  - `workflow` runs a JavaScript workflow body (inline `script`, saved `name`, or `scriptPath`) whose primitives are Pi subagent calls
-  - workflow globals: `agent(prompt, opts?)`, `parallel(thunks)`, `phase(title)`, `log(message)`, `args`, `cwd`; workflow-level and per-agent `thinking` overrides default to `high`
-  - shared agents only in v1 (`scout`, `planner`, `reviewer`, `worker`, `panelist`); each `agent()` call uses the same scheduler, managed process lifecycle, model/profile routing, and bounds as `subagent_run`
-  - saved workflows: `pi-shared/workflows/<name>.js` (shared, committed) or `.pi/workflows/<name>.js` (project, requires trust); `/workflows` lists them
-  - inline JavaScript always requires explicit interactive approval; noninteractive workflow use must resolve to a trusted or allowlisted file
-  - use for repeatable, multi-phase, scriptable orchestration; use `subagent_run`, `subagent_parallel`, or `subagent_chain` for ordinary one-off single/parallel/chain delegation
-  - resume-by-replay journals are context-bound, exact, locked, and atomic; stale, corrupt, colliding, or oversized replay data fails closed
-  - v1 scope: Pi-backed subagents only and no workflow-level structured-output schema validation
-- `extensions/integration-bundles` — conservative schema selection driven by a profile-local `master_integration_list.yaml`:
-  - keeps essential/non-bundle tools selected and loads optional capabilities on demand; does not import extensions or start services
-  - injects an `<available_bundles>` block so the model can discover configured bundles
-  - optional regex triggers and per-model caps come only from user configuration; no hardcoded provider limits or eager-load policy
-  - exposes `enterprise_load_bundle`, `enterprise_unload_bundle`, `enterprise_list_bundles` and `/bundles` when activation is configured
-  - explicit tool exclusions remain authoritative; loading does not grant permission
-  - configuration resolves from `$PI_INTEGRATION_LIST` or `<agent-dir>/master_integration_list.yaml`; missing configuration leaves discovery only
-  - ships an opt-in [conservative preset](../extensions/integration-bundles/presets/conservative.yaml); existing machine/enterprise policies are never overwritten. See [activation and rollback](../extensions/integration-bundles/README.md).
 
 ## Included shared skills
 
@@ -753,7 +730,7 @@ Example:
 git clone https://github.com/GeorgeTheo99/pi-shared.git ~/local_code/pi-shared
 ~/local_code/pi-shared/install.sh --no-catalog   # safe settings/context wiring + locked extension deps
 python3 ~/local_code/pi-shared/bin/pi-doctor     # static evidence; not service readiness
-~/local_code/pi-shared/bin/pi-shared-check-deps   # verify: yaml, patchright, playwright resolve
+~/local_code/pi-shared/bin/pi-shared-check-deps   # verify: patchright, playwright resolve
 
 # Optional recovery launcher that bypasses shared/local Pi resources
 mkdir -p ~/.local/bin

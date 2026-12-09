@@ -19,7 +19,7 @@ test('additive result fields load on pre-codemode Pi without changing text/detai
     fs.mkdirSync(path.join(dir, 'kb')); fs.writeFileSync(path.join(dir, 'kb/sources.json'), JSON.stringify({ version: 1, sources: [] }));
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: path.join(dir, 'profile'), settingsManager: SettingsManager.inMemory({}),
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-      additionalExtensionPaths: ['command-jobs', 'spawn-subagent', 'wait-for', 'memory', 'software-kb', 'websearch', 'verification'].map(name => path.join(repo, 'extensions', name, 'index.ts')) });
+      additionalExtensionPaths: ['command-jobs', 'spawn-subagent', 'wait-for', 'memory', 'software-kb', 'websearch'].map(name => path.join(repo, 'extensions', name, 'index.ts')) });
     await loader.reload(); const loaded = loader.getExtensions(); extensions = loaded.extensions; assert.deepEqual(loaded.errors, []);
     const tools = new Map<string, any>(extensions.flatMap(e => [...e.tools.values()].map((tool: any) => [tool.definition.name, tool.definition])));
     const ctx = { cwd: dir, isProjectTrusted: () => true, hasUI: false };

@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { structuredTool } from "../_shared/structured-result.ts";
 import { Text } from "@earendil-works/pi-tui";
-import { inspectChildHandoffOrientation, latestWorkPlanState } from "../_shared/handoff-state.ts";
+import { inspectChildHandoffOrientation, latestGoalState } from "../_shared/handoff-state.ts";
 import {
 	adoptSessionInboxMessages,
 	claimRequestReply,
@@ -249,9 +249,10 @@ async function durableSessionMessageIds(
 
 function deriveStatus(ctx: ExtensionContext, explicitStatus: string | undefined, activity: PeerPresence["activity"]): string {
 	if (explicitStatus) return explicitStatus;
-	const plan = latestWorkPlanState(ctx.sessionManager.getBranch());
-	const active = plan?.activeId === undefined ? undefined : plan.items.find((item) => item.id === plan.activeId);
-	if (active?.title) return sanitizeStatus(active.title) ?? (activity === "busy" ? "Working" : "Idle");
+	const goal = latestGoalState(ctx.sessionManager.getBranch());
+	if (goal?.status === "active" && goal.objective) {
+		return sanitizeStatus(goal.objective) ?? (activity === "busy" ? "Working" : "Idle");
+	}
 	return activity === "busy" ? "Working" : "Idle";
 }
 

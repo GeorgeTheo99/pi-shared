@@ -396,6 +396,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "panel_models",
     label: "Panel Models",
+    exposure: "deferred",
     description: "List available Pi models, plus Antigravity (agy) models when agy is installed and signed in, grouped by model family for the /panel second-opinion workflow.",
     parameters: Type.Object({
       search: Type.Optional(Type.String({ description: "Optional model/provider/family search pattern" })),
@@ -412,6 +413,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "panel_select",
     label: "Panel Select",
+    exposure: "deferred",
     description: "Select alternate models for the /panel second-opinion workflow using runtime model discovery, optional panel config, and an image-capability requirement for vision tasks.",
     parameters: Type.Object({
       mode: Type.Optional(Type.String({ description: "single or compare. Defaults to single." })),

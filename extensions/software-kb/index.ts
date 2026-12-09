@@ -325,6 +325,7 @@ export default function softwareKnowledgeBase(pi: ExtensionAPI) {
 	pi.registerTool(structuredTool(defineTool({
 		name: "kb_search",
 		label: "Software KB Search",
+		exposure: "deferred",
 		description: "Search software-engineering source cards/catalog and available private extracted book pages. Returns source IDs, PDF page citations, content kind, and local-index status; availability is not completeness.",
 		promptSnippet: "Search curated software-engineering classic texts, source cards, and metadata.",
 		promptGuidelines: [
@@ -387,6 +388,7 @@ export default function softwareKnowledgeBase(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "kb_read",
 		label: "Software KB Page",
+		exposure: "deferred",
 		description: "Read one privately indexed software-book page found by kb_search. Page numbers are physical PDF pages, not printed book labels. Never implies complete books or verified editions.",
 		promptSnippet: "Read a cited private software-KB page after kb_search.",
 		parameters: Type.Object({
@@ -417,6 +419,7 @@ export default function softwareKnowledgeBase(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "kb_sources",
 		label: "Software KB Sources",
+		exposure: "deferred",
 		description: "List software-engineering sources, catalog access policies, and actual private local indexing status. Online availability and local page counts never establish book completeness.",
 		promptSnippet: "List software KB source catalog and access status.",
 		promptGuidelines: ["Use kb_sources to inspect which software-engineering classics are full-text/public-web versus metadata-only."],

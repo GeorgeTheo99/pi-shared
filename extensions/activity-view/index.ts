@@ -16,15 +16,10 @@ import {
 } from "../_shared/activity-format.ts";
 import {
 	type ActivityBackgroundSubagentJob,
-	type ActivityPlanSnapshot,
-	type ActivityPlanStep,
 	type ActivitySubagentChild,
 	type ActivitySubagentStatus,
 	getBackgroundSubagentJobs,
-	getWorkPlanSnapshot,
-	setUnifiedActivityWidgetActive,
 	subscribeBackgroundSubagentJobs,
-	subscribeWorkPlanSnapshot,
 } from "../_shared/activity-state.ts";
 import { ANTIGRAVITY_PROVIDER } from "../_shared/antigravity.ts";
 
@@ -32,11 +27,9 @@ export { classifyToolKind, formatToolTitle, type ActivityToolKind };
 
 export const ACTIVITY_WIDGET_KEY = "activity-view";
 export const ACTIVITY_ENTRY_TYPE = "compact-activity";
-export const MAX_WIDGET_STEP_LINES = 6;
 export const MAX_WIDGET_TOOL_LINES = 6;
 export const MAX_WIDGET_SUBAGENT_LINES = 6;
 
-const WORK_PLAN_ENTRY_TYPE = "pi-work-plan-state";
 const MAX_WORKING_MESSAGE_CHARS = 72;
 const MAX_FAILED_PREVIEW_LINES = 2;
 const MAX_TRACKED_INVALIDATORS = 500;
@@ -61,21 +54,16 @@ export interface ActivityToolItem {
 
 export interface CompactActivityEntryData {
 	tools: ActivityToolItem[];
-	steps: Array<{ title: string; status: string }>;
+	/** Optional legacy field from historical session transcripts. */
+	steps?: Array<{ title: string; status: string }>;
 }
 
 export interface ActivityWidgetState {
 	running: boolean;
-	steps: ActivityPlanStep[];
-	activeStepId?: number;
 	tools: ActivityToolItem[];
 	backgroundJobs?: ActivityBackgroundSubagentJob[];
 	liveThinking?: string;
 }
-
-type VisibleStepRow =
-	| { kind: "summary"; count: number }
-	| { kind: "step"; step: ActivityPlanStep; isActive: boolean };
 
 const EMPTY_COMPONENT: Component = {
 	invalidate() {},
@@ -225,65 +213,6 @@ export function extractLiveThinkingFromMessage(message: unknown): string | undef
 	return extractThinkingHeadline(latestThinking, 80, { latest: true }) || undefined;
 }
 
-export function buildVisibleStepRows(
-	steps: ActivityPlanStep[],
-	activeStepId?: number,
-	maxLines = MAX_WIDGET_STEP_LINES,
-): { rows: VisibleStepRow[]; hiddenAfter: number } {
-	if (steps.length === 0) return { rows: [], hiddenAfter: 0 };
-	const isActiveStep = (step: ActivityPlanStep) => activeStepId === step.id || step.status === "active";
-
-	if (steps.length <= maxLines) {
-		return {
-			rows: steps.map((step) => ({ kind: "step", step, isActive: isActiveStep(step) })),
-			hiddenAfter: 0,
-		};
-	}
-
-	const focusIndex = steps.findIndex((step) => isActiveStep(step));
-	const firstOpenIndex = focusIndex >= 0 ? focusIndex : steps.findIndex((step) => step.status !== "done");
-
-	// All items are done: show the first maxLines and indicate remaining count (matches screenshot).
-	if (firstOpenIndex < 0) {
-		return {
-			rows: steps.slice(0, maxLines).map((step) => ({ kind: "step", step, isActive: false })),
-			hiddenAfter: steps.length - maxLines,
-		};
-	}
-
-	// If the focused/open step is already within the first maxLines, show from the top.
-	if (firstOpenIndex < maxLines) {
-		return {
-			rows: steps.slice(0, maxLines).map((step) => ({ kind: "step", step, isActive: isActiveStep(step) })),
-			hiddenAfter: steps.length - maxLines,
-		};
-	}
-
-	// Condense earlier done items so the active/open step is always visible.
-	const leadingDoneCount = steps.slice(0, firstOpenIndex).filter((step) => step.status === "done").length;
-	const keepContextBefore = leadingDoneCount > 0 ? 1 : 0;
-	const startIndex = Math.max(0, firstOpenIndex - keepContextBefore);
-	const hiddenBefore = startIndex;
-	const rows: VisibleStepRow[] = [];
-	if (hiddenBefore > 0) {
-		rows.push({ kind: "summary", count: hiddenBefore });
-	}
-	const remainingSlots = Math.max(1, maxLines - rows.length);
-	const slice = steps.slice(startIndex, startIndex + remainingSlots);
-	for (const step of slice) {
-		rows.push({ kind: "step", step, isActive: isActiveStep(step) });
-	}
-	const hiddenAfter = Math.max(0, steps.length - (startIndex + slice.length));
-	return { rows, hiddenAfter };
-}
-
-function stepIcon(status: string, isActive: boolean): { icon: string; color: "success" | "accent" | "warning" | "muted" } {
-	if (status === "done" || status === "completed") return { icon: "✓", color: "success" };
-	if (status === "blocked") return { icon: "○", color: "warning" };
-	if (isActive || status === "active" || status === "in_progress") return { icon: "●", color: "accent" };
-	return { icon: "○", color: "muted" };
-}
-
 function toolIcon(status: ActivityToolStatus): { icon: string; color: "success" | "error" | "warning" } {
 	if (status === "completed") return { icon: "✓", color: "success" };
 	if (status === "error") return { icon: "✗", color: "error" };
@@ -377,10 +306,6 @@ export function formatWorkingMessage(state: ActivityWidgetState): string | undef
 	if (state.liveThinking) {
 		return `${collapseLine(`Thinking: ${state.liveThinking}`, MAX_WORKING_MESSAGE_CHARS)}…`;
 	}
-	const activeStep = state.steps.find((step) => state.activeStepId === step.id || step.status === "active");
-	if (activeStep) {
-		return `${collapseLine(activeStep.title, MAX_WORKING_MESSAGE_CHARS)}…`;
-	}
 	return undefined;
 }
 
@@ -391,46 +316,21 @@ export function renderActivityWidgetLines(
 	nowMs = Date.now(),
 ): string[] {
 	const bgJobs = state.backgroundJobs ?? [];
-	if (state.steps.length === 0 && state.tools.length === 0 && bgJobs.length === 0 && !state.liveThinking) {
+	if (state.tools.length === 0 && bgJobs.length === 0 && !state.liveThinking) {
 		return [];
 	}
 
 	const lines: string[] = [];
 	const activeTool = [...state.tools].reverse().find((tool) => tool.status === "in_progress");
-	const activeStep = state.steps.find((step) => state.activeStepId === step.id || step.status === "active");
 
 	const header = activeTool
 		? `Activity: ${activeTool.title}`
 		: state.liveThinking
 			? `Activity: Thinking — ${state.liveThinking}`
-			: activeStep
-				? `Work plan: ${activeStep.title}`
-				: state.tools.length > 0
-					? "Activity"
-					: bgJobs.length > 0
-						? `Background subagents (${bgJobs.length})`
-						: "Work plan";
+			: state.tools.length > 0
+				? "Activity"
+				: `Background subagents (${bgJobs.length})`;
 	lines.push(truncateToWidth(theme.fg("accent", header), width));
-
-	if (state.steps.length > 0) {
-		const { rows, hiddenAfter } = buildVisibleStepRows(state.steps, state.activeStepId, MAX_WIDGET_STEP_LINES);
-		for (const row of rows) {
-			if (row.kind === "summary") {
-				lines.push(truncateToWidth(theme.fg("dim", `  ✓ ${row.count} earlier steps done`), width));
-				continue;
-			}
-			const { icon, color } = stepIcon(row.step.status, row.isActive);
-			const blocked = row.step.blockedBy.length > 0
-				? ` › blocked by ${row.step.blockedBy.map((id) => `#${id}`).join(", ")}`
-				: "";
-			const note = row.step.note ? ` — ${row.step.note}` : "";
-			const tail = blocked || note ? theme.fg("dim", `${blocked}${note}`) : "";
-			lines.push(truncateToWidth(`  ${theme.fg(color, icon)} ${row.step.title}${tail}`, width));
-		}
-		if (hiddenAfter > 0) {
-			lines.push(truncateToWidth(theme.fg("dim", `  +${hiddenAfter} more steps`), width));
-		}
-	}
 
 	if (state.tools.length > 0) {
 		const visibleTools = state.tools.slice(-MAX_WIDGET_TOOL_LINES);
@@ -492,7 +392,7 @@ export function formatActivityEntrySummary(data: CompactActivityEntryData): stri
 		const failed = data.tools.filter((tool) => tool.status === "error").length;
 		parts.push(`${data.tools.length} tool${data.tools.length === 1 ? "" : "s"}${failed ? ` (${failed} failed)` : ""}`);
 	}
-	if (data.steps.length > 0) {
+	if (data.steps && data.steps.length > 0) {
 		const done = data.steps.filter((step) => step.status === "done" || step.status === "completed").length;
 		parts.push(`${done}/${data.steps.length} steps done`);
 	}
@@ -521,38 +421,6 @@ export function renderActivityEntryLines(
 		}
 	}
 	return lines;
-}
-
-function readWorkPlanFromBranch(ctx: ExtensionContext): ActivityPlanSnapshot {
-	const entries = ctx.sessionManager.getBranch();
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== WORK_PLAN_ENTRY_TYPE) continue;
-		const data = entry.data as { items?: unknown; activeId?: unknown } | undefined;
-		if (!data || !Array.isArray(data.items)) return { items: [] };
-		const items: ActivityPlanStep[] = [];
-		for (const raw of data.items) {
-			if (!raw || typeof raw !== "object") continue;
-			const item = raw as Record<string, unknown>;
-			if (typeof item.id !== "number" || typeof item.title !== "string") continue;
-			const status = item.status === "done" || item.status === "active" || item.status === "blocked" ? item.status : "todo";
-			const blockedBy = Array.isArray(item.blockedBy)
-				? item.blockedBy.filter((value): value is number => typeof value === "number")
-				: [];
-			items.push({
-				id: item.id,
-				title: item.title,
-				status,
-				blockedBy,
-				note: typeof item.note === "string" ? item.note : undefined,
-			});
-		}
-		return {
-			items,
-			activeId: typeof data.activeId === "number" ? data.activeId : undefined,
-		};
-	}
-	return { items: [] };
 }
 
 function formatFallbackCallComponent(toolName: string, args: unknown, theme: Theme): Component {
@@ -707,7 +575,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	let activeProvider: string | undefined;
 	let running = false;
 	let liveThinking: string | undefined;
-	let planSnapshot: ActivityPlanSnapshot = getWorkPlanSnapshot();
 	let backgroundJobs: ActivityBackgroundSubagentJob[] = getBackgroundSubagentJobs();
 	const runTools = new Map<string, ActivityToolItem>();
 	const toolInvalidators = new Map<string, () => void>();
@@ -782,8 +649,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	const currentWidgetState = (): ActivityWidgetState => ({
 		running,
-		steps: planSnapshot.items,
-		activeStepId: planSnapshot.activeId,
 		tools: [...runTools.values()],
 		backgroundJobs,
 		liveThinking,
@@ -800,8 +665,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	const syncUi = (ctx: ExtensionContext | undefined, options?: { touchWorkingMessage?: boolean }) => {
 		const own = shouldOwnUi(ctx);
-		const suppressStandaloneWorkPlan = Boolean(ctx?.hasUI) && mode === "compact" && !isSubagentProcess();
-		setUnifiedActivityWidgetActive(suppressStandaloneWorkPlan);
 
 		if (!own) {
 			unmountWidget(ctx);
@@ -817,7 +680,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		}
 
 		if (
-			state.steps.length === 0 &&
 			state.tools.length === 0 &&
 			(state.backgroundJobs?.length ?? 0) === 0 &&
 			!state.liveThinking
@@ -853,15 +715,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		syncSubagentTicker();
 		widgetRequestRender?.();
 	};
-
-	const syncPlanFromSession = (ctx: ExtensionContext) => {
-		planSnapshot = readWorkPlanFromBranch(ctx);
-	};
-
-	const unsubscribePlan = subscribeWorkPlanSnapshot((snapshot) => {
-		planSnapshot = snapshot;
-		syncUi(currentCtx, { touchWorkingMessage: running });
-	});
 
 	const unsubscribeBackgroundJobs = subscribeBackgroundSubagentJobs((jobs) => {
 		backgroundJobs = jobs;
@@ -988,7 +841,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		widgetMounted = false;
 		widgetRequestRender = undefined;
 		stopSubagentTicker();
-		syncPlanFromSession(ctx);
 		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
@@ -999,7 +851,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		running = false;
 		liveThinking = undefined;
 		runTools.clear();
-		syncPlanFromSession(ctx);
 		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
@@ -1044,7 +895,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		currentCtx = ctx;
 		if (event.parentToolCallId) return;
 		if (!shouldOwnUi(ctx)) return;
-		if (event.toolName === "work_plan" || PASSTHROUGH_TOOLS.has(event.toolName)) return;
+		if (PASSTHROUGH_TOOLS.has(event.toolName)) return;
 
 		running = true;
 		liveThinking = undefined;
@@ -1063,7 +914,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		currentCtx = ctx;
 		if (event.parentToolCallId) return;
 		if (!shouldOwnUi(ctx)) return;
-		if (event.toolName === "work_plan" || PASSTHROUGH_TOOLS.has(event.toolName)) return;
+		if (PASSTHROUGH_TOOLS.has(event.toolName)) return;
 
 		const children = extractSubagentChildren(event.partialResult?.details);
 		if (!children) return;
@@ -1090,10 +941,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		if (event.parentToolCallId) return;
 		if (!shouldOwnUi(ctx)) return;
 		if (PASSTHROUGH_TOOLS.has(event.toolName)) return;
-
-		if (event.toolName === "work_plan" && !event.isError) {
-			return;
-		}
 
 		const children = extractSubagentChildren(event.result?.details);
 		const existing = runTools.get(event.toolCallId);
@@ -1131,11 +978,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			title: tool.title,
 			status: tool.status === "in_progress" ? unfinishedStatus : tool.status,
 		}));
-		const finishedSteps = planSnapshot.items.map((step) => ({
-			title: step.title,
-			status: step.status,
-		}));
-
 		running = false;
 		liveThinking = undefined;
 		runTools.clear();
@@ -1145,15 +987,12 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		if (own && finishedTools.length > 0) {
 			pi.appendEntry<CompactActivityEntryData>(ACTIVITY_ENTRY_TYPE, {
 				tools: finishedTools,
-				steps: finishedSteps,
 			});
 		}
 	});
 
 	pi.on("session_shutdown", () => {
-		unsubscribePlan();
 		unsubscribeBackgroundJobs();
-		setUnifiedActivityWidgetActive(false);
 		unmountWidget(currentCtx);
 		running = false;
 		liveThinking = undefined;

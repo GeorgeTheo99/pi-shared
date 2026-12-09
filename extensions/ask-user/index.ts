@@ -59,17 +59,11 @@ const askUserTool = defineTool({
 	name: "ask_user",
 	label: "Ask User",
 	description:
-		`Ask the user an interactive multiple-choice question and return their answer. Use only when progress is blocked by a necessary user decision, preference, missing fact, or approval, or by a step only the user can perform. The user sees only this call's question, details, and options, never your reasoning or tool output, so the call must stand alone: when it asks the user to run, do, or approve something, put the exact commands or steps in details. Keep the dialog short (at most ${MAX_DIALOG_LINES} lines and ${MAX_DIALOG_CHARS} characters across question, details and custom_prompt): when the user needs a longer explanation, write it as your normal reply and end the turn by asking them to reply "proceed", with any adjustments, instead of calling this tool. If the user declines, dismisses, or times out the prompt, the agent loop is aborted and control is returned to the user — the agent must wait for the user's next message and must NEVER assume an answer or continue the prior task.`,
-	promptSnippet: "ask_user to ask the user a structured question with selectable options",
+		`Ask the user an interactive multiple-choice question (max ${MAX_DIALOG_LINES} lines / ${MAX_DIALOG_CHARS} chars across question, details, and custom_prompt). Stand-alone only: include any exact commands/steps in details. For longer explanations, write a normal reply ending with 'Reply "proceed"'. Dismissing or timing out aborts the agent loop — never assume an answer.`,
+	promptSnippet: "Ask the user a short standalone question with selectable options",
 	promptGuidelines: [
-		"Use ask_user when you genuinely need a user decision to proceed and the choices can be made explicit.",
-		"Use ask_user for irreversible tradeoffs, or for product/design decisions where you have no defensible recommendation. For a reversible choice with a clear recommendation, take it and keep working instead of asking.",
-		"Do not use ask_user for routine status updates, rhetorical questions, or information you can safely discover with available tools.",
-		`Keep ask_user dialogs short: at most ${MAX_DIALOG_LINES} lines and ${MAX_DIALOG_CHARS} characters across question, details and custom_prompt, or the call is refused. When a decision needs a substantial explanation (a plan, tradeoffs, several commands), do not call ask_user: write the explanation as your normal reply and end it with "Reply \"proceed\" (with any adjustments) when you want me to do this.", then end the turn.`,
-		"Provide concise, mutually exclusive options. Include a safe/cancel/no-op option when relevant.",
-		"The user sees only the ask_user dialog, not your reasoning or tool output. When the question asks the user to run, do, or approve something, write the exact commands or steps in details. Never ask whether the user ran \"it\" or wants \"this\" run when the call does not spell out what that is.",
-		"If the user dismisses or times out an ask_user prompt, the agent loop is aborted automatically. Do not assume a default answer, do not pick an option on the user's behalf, and do not continue the prior task. Wait for the user's next message before doing anything.",
-		"ALWAYS invoke ask_user via the native tool-call channel. NEVER emit `<ask_user>`, `<question>`, `<options>`, `<allow_custom>`, or any other XML/HTML-style tag in assistant text to represent a question — that syntax is from a different harness and will render as raw markup to the user instead of opening an interactive prompt. If you want to ask the user, call the ask_user tool; otherwise just write the question as plain prose.",
+		`Use ask_user only when blocked on an explicit user decision or user-only action (keep within ${MAX_DIALOG_LINES} lines / ${MAX_DIALOG_CHARS} chars; put exact commands in details). For longer plans, reply in prose asking for 'proceed'.`,
+		"Call ask_user via native tool calls only (never emit `<ask_user>` XML). If dismissed/timed out, stop and wait for the next user message.",
 	],
 	parameters: Type.Object({
 		question: Type.String({

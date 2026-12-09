@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, unlinkSync } from "node:fs";
 
 export const GOAL_STATE_TYPE = "pi-goal-state";
-export const WORK_PLAN_STATE_TYPE = "pi-work-plan-state";
 
 export const SELF_HANDOFF_BEGIN_EVENT = "pi-shared:self-handoff:begin";
 export const SELF_HANDOFF_ROLLBACK_EVENT = "pi-shared:self-handoff:rollback";
@@ -89,7 +88,8 @@ export type SelfHandoffRequest = {
 	kickoffHash?: string;
 	goalTransferred: boolean;
 	goalId?: string;
-	workPlanTransferred: boolean;
+	/** Optional legacy field retained for backward compatibility with older session logs. */
+	workPlanTransferred?: boolean;
 };
 
 export type SelfHandoffRecord = {
@@ -136,32 +136,8 @@ export type GoalStateSnapshot = Record<string, unknown> & {
 	handoffTargetSessionFile?: string;
 };
 
-export type WorkPlanItemSnapshot = Record<string, unknown> & {
-	id: number;
-	title: string;
-	status: string;
-	blockedBy: number[];
-	note?: string;
-	createdAt: number;
-	updatedAt: number;
-	startedAt?: number;
-	completedAt?: number;
-	activeMs?: number;
-	runStartedAt?: number;
-};
-
-export type WorkPlanStateSnapshot = Record<string, unknown> & {
-	version: 1;
-	items: WorkPlanItemSnapshot[];
-	nextId: number;
-	activeId?: number;
-	createdAt: number;
-	updatedAt: number;
-};
-
 export type TransferState = {
 	goal?: GoalStateSnapshot;
-	workPlan?: WorkPlanStateSnapshot;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -196,7 +172,6 @@ const GOAL_STATUSES = new Set([
 	"transferring",
 	"transferred",
 ]);
-const PLAN_STATUSES = new Set(["todo", "active", "done", "blocked"]);
 
 function finiteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
@@ -210,32 +185,6 @@ function validGoalLog(value: unknown) {
 		GOAL_STATUSES.has(value.status) &&
 		typeof value.note === "string" &&
 		(value.evidence === undefined || typeof value.evidence === "string")
-	);
-}
-
-function validPlanItem(
-	value: unknown,
-): value is WorkPlanStateSnapshot["items"][number] {
-	return (
-		isRecord(value) &&
-		Number.isInteger(value.id) &&
-		(value.id as number) > 0 &&
-		typeof value.title === "string" &&
-		value.title.length > 0 &&
-		typeof value.status === "string" &&
-		PLAN_STATUSES.has(value.status) &&
-		Array.isArray(value.blockedBy) &&
-		value.blockedBy.every(
-			(id) => typeof id === "number" && Number.isInteger(id) && id > 0,
-		) &&
-		(value.note === undefined || typeof value.note === "string") &&
-		finiteNumber(value.createdAt) &&
-		finiteNumber(value.updatedAt) &&
-		(value.startedAt === undefined || finiteNumber(value.startedAt)) &&
-		(value.completedAt === undefined || finiteNumber(value.completedAt)) &&
-		(value.activeMs === undefined ||
-			(finiteNumber(value.activeMs) && value.activeMs >= 0)) &&
-		(value.runStartedAt === undefined || finiteNumber(value.runStartedAt))
 	);
 }
 
@@ -279,45 +228,6 @@ export function latestGoalState(
 		return undefined;
 	}
 	return clone(value as GoalStateSnapshot);
-}
-
-export function latestWorkPlanState(
-	entries: readonly SessionEntryLike[],
-): WorkPlanStateSnapshot | undefined {
-	const value = latestCustomEntryData(entries, WORK_PLAN_STATE_TYPE);
-	if (
-		!isRecord(value) ||
-		value.version !== 1 ||
-		!Array.isArray(value.items) ||
-		!value.items.every(validPlanItem) ||
-		!Number.isInteger(value.nextId) ||
-		(value.nextId as number) <= 0 ||
-		(value.activeId !== undefined &&
-			(!Number.isInteger(value.activeId) || (value.activeId as number) <= 0)) ||
-		!finiteNumber(value.createdAt) ||
-		!finiteNumber(value.updatedAt)
-	) {
-		return undefined;
-	}
-	const items = value.items as WorkPlanStateSnapshot["items"];
-	const ids = new Set(items.map((item) => item.id));
-	const activeItems = items.filter((item) => item.status === "active");
-	const maxId = items.reduce((max, item) => Math.max(max, item.id), 0);
-	if (
-		ids.size !== items.length ||
-		(value.nextId as number) <= maxId ||
-		items.some((item) =>
-			item.blockedBy.some(
-				(dependencyId) => dependencyId === item.id || !ids.has(dependencyId),
-			),
-		) ||
-		(value.activeId === undefined
-			? activeItems.length !== 0
-			: activeItems.length !== 1 || activeItems[0]?.id !== value.activeId)
-	) {
-		return undefined;
-	}
-	return clone(value as WorkPlanStateSnapshot);
 }
 
 const HANDOFF_STATUSES = new Set<SelfHandoffStatus>([
@@ -366,7 +276,8 @@ function parseSelfHandoffRecord(value: unknown): SelfHandoffRecord | undefined {
 		(request.goalTransferred
 			? typeof request.goalId !== "string" || request.goalId.length === 0
 			: request.goalId !== undefined) ||
-		typeof request.workPlanTransferred !== "boolean" ||
+		(request.workPlanTransferred !== undefined &&
+			typeof request.workPlanTransferred !== "boolean") ||
 		typeof value.status !== "string" ||
 		!HANDOFF_STATUSES.has(value.status as SelfHandoffStatus) ||
 		!finiteNumber(value.updatedAt) ||
@@ -450,7 +361,7 @@ export function sameSelfHandoffRequest(
 		left.kickoffHash === right.kickoffHash &&
 		left.goalTransferred === right.goalTransferred &&
 		left.goalId === right.goalId &&
-		left.workPlanTransferred === right.workPlanTransferred
+		Boolean(left.workPlanTransferred) === Boolean(right.workPlanTransferred)
 	);
 }
 
@@ -754,17 +665,10 @@ export function collectTransferState(
 	entries: readonly SessionEntryLike[],
 ): TransferState {
 	const latestGoal = latestGoalState(entries);
-	const latestPlan = latestWorkPlanState(entries);
 	const transfer: TransferState = {};
 
 	if (latestGoal?.status === "active") {
 		transfer.goal = latestGoal;
-	}
-
-	if (latestPlan && latestPlan.items.length > 0) {
-		const plan = clone(latestPlan);
-		for (const item of plan.items) delete item.runStartedAt;
-		transfer.workPlan = plan;
 	}
 
 	return transfer;
@@ -942,16 +846,9 @@ export function buildKickoffPrompt(
 	peerWarning?: string,
 ): string {
 	const delimiter = `SELF-HANDOFF-${request.contextNonce}`;
-	const transferred = [
-		request.goalTransferred
-			? "- The active durable /goal state and its remaining turn budget were transferred."
-			: undefined,
-		request.workPlanTransferred
-			? "- The non-empty work plan was transferred."
-			: undefined,
-	]
-		.filter(Boolean)
-		.join("\n");
+	const transferred = request.goalTransferred
+		? "- The active durable /goal state and its remaining turn budget were transferred."
+		: "";
 
 	return `Orient the user in this fresh Pi session after an explicit user-requested self-handoff.
 
@@ -962,7 +859,7 @@ ${redactSensitiveText(generatedPrompt.trim())}
 --- END ${delimiter} ---
 
 Transferred durable state:
-${transferred || "- No active goal or non-empty work plan was transferred."}
+${transferred || "- No active goal was transferred."}
 
 ${peerWarning ? `${peerWarning}\n\n` : ""}Orientation checkpoint — this first turn only:
 - Do not call tools, change files, run commands, update durable state, or begin implementation.

@@ -28,7 +28,6 @@ import {
 	transferredGoal,
 	transferringGoal,
 	validateGoalTransfer,
-	WORK_PLAN_STATE_TYPE,
 	withSelfHandoffLock,
 } from "../extensions/_shared/handoff-state.ts";
 
@@ -48,7 +47,6 @@ function request(
 		contextNonce: "nonce-1234567890abcdef",
 		goalTransferred: true,
 		goalId: "goal-1",
-		workPlanTransferred: true,
 		...overrides,
 	};
 }
@@ -62,26 +60,7 @@ test("latest custom entry treats a later null as authoritative", () => {
 	assert.deepEqual(collectTransferState(entries), {});
 });
 
-test("collectTransferState copies only the latest active goal and non-empty plan", () => {
-	const originalPlan = {
-		version: 1,
-		nextId: 2,
-		activeId: 1,
-		createdAt: 1,
-		updatedAt: 1,
-		items: [
-			{
-				id: 1,
-				title: "Implement",
-				status: "active",
-				blockedBy: [],
-				createdAt: 1,
-				updatedAt: 1,
-				runStartedAt: 123,
-				activeMs: 50,
-			},
-		],
-	};
+test("collectTransferState copies only the latest active goal", () => {
 	const entries = [
 		custom(GOAL_STATE_TYPE, { id: "old", status: "complete" }),
 		custom(GOAL_STATE_TYPE, {
@@ -94,21 +73,13 @@ test("collectTransferState copies only the latest active goal and non-empty plan
 			maxTurns: 10,
 			progressLog: [],
 		}),
-		custom(WORK_PLAN_STATE_TYPE, originalPlan),
 	];
 	const transfer = collectTransferState(entries);
 	assert.equal(transfer.goal?.id, "goal-1");
 	assert.equal(transfer.goal?.turnsCompleted, 4);
-	assert.equal(transfer.workPlan?.items.length, 1);
-	assert.equal(transfer.workPlan?.items[0].runStartedAt, undefined);
-	assert.equal(
-		originalPlan.items[0].runStartedAt,
-		123,
-		"selection must not mutate parent state",
-	);
 });
 
-test("collectTransferState does not resurrect paused goals or cleared plans", () => {
+test("collectTransferState does not resurrect paused goals", () => {
 	const entries = [
 		custom(GOAL_STATE_TYPE, {
 			id: "goal-1",
@@ -130,29 +101,6 @@ test("collectTransferState does not resurrect paused goals or cleared plans", ()
 			maxTurns: 5,
 			progressLog: [],
 		}),
-		custom(WORK_PLAN_STATE_TYPE, {
-			version: 1,
-			items: [
-				{
-					id: 1,
-					title: "Old",
-					status: "todo",
-					blockedBy: [],
-					createdAt: 1,
-					updatedAt: 1,
-				},
-			],
-			nextId: 2,
-			createdAt: 1,
-			updatedAt: 1,
-		}),
-		custom(WORK_PLAN_STATE_TYPE, {
-			version: 1,
-			items: [],
-			nextId: 1,
-			createdAt: 1,
-			updatedAt: 1,
-		}),
 	];
 	assert.deepEqual(collectTransferState(entries), {});
 });
@@ -172,39 +120,6 @@ test("malformed goal retry metadata is not treated as transferable state", () =>
 		}),
 	];
 	assert.deepEqual(collectTransferState(entries), {});
-});
-
-test("malformed work-plan items are not treated as transferable state", () => {
-	const entries = [
-		custom(WORK_PLAN_STATE_TYPE, {
-			version: 1,
-			items: [null],
-			nextId: 2,
-			createdAt: 1,
-			updatedAt: 1,
-		}),
-	];
-	assert.deepEqual(collectTransferState(entries), {});
-
-	const inconsistentIdentity = [
-		custom(WORK_PLAN_STATE_TYPE, {
-			version: 1,
-			items: [
-				{
-					id: 1,
-					title: "Active",
-					status: "active",
-					blockedBy: [],
-					createdAt: 1,
-					updatedAt: 1,
-				},
-			],
-			nextId: 1,
-			createdAt: 1,
-			updatedAt: 1,
-		}),
-	];
-	assert.deepEqual(collectTransferState(inconsistentIdentity), {});
 });
 
 test("active goal transfer preserves identity and budget while terminalizing the parent", () => {
@@ -276,7 +191,6 @@ test("kickoff prompt labels context and requires a waiting orientation", () => {
 	assert.match(prompt, /SELF-HANDOFF-nonce-1234567890abcdef/);
 	assert.match(prompt, /Run the focused test/);
 	assert.match(prompt, /remaining turn budget were transferred/);
-	assert.match(prompt, /non-empty work plan was transferred/);
 	assert.match(prompt, /## Handoff summary/);
 	assert.match(prompt, /numbered "## Proposed next steps" list/);
 	assert.match(prompt, /reply "Proceed" or provide adjustments/);
@@ -732,14 +646,9 @@ test("implementation is a stock command with a settled orientation gate", async 
 		import.meta.url,
 	);
 	const goalUrl = new URL("../extensions/goal/index.ts", import.meta.url);
-	const workPlanUrl = new URL(
-		"../extensions/work-plan/index.ts",
-		import.meta.url,
-	);
-	const [source, goalSource, workPlanSource] = await Promise.all([
+	const [source, goalSource] = await Promise.all([
 		readFile(indexUrl, "utf8"),
 		readFile(goalUrl, "utf8"),
-		readFile(workPlanUrl, "utf8"),
 	]);
 	assert.match(source, /registerCommand\("self-handoff"/);
 	assert.match(source, /ctx\.mode !== "tui"/);
@@ -791,9 +700,4 @@ test("implementation is a stock command with a settled orientation gate", async 
 		/orientation\.status !== "none"\) return/,
 	);
 	assert.match(goalSource, /Goal changes are held until the self-handoff/);
-	assert.match(workPlanSource, /if \(selfHandoffPending\(ctx\)\) return/);
-	assert.match(
-		workPlanSource,
-		/Work-plan changes are held until the self-handoff/,
-	);
 });

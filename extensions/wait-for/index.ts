@@ -514,13 +514,13 @@ const timingParameters = {
 export const waitForConditionTool = structuredWait(operationTool(defineTool({
 	name: "wait_for_condition",
 	label: "Wait For Condition",
+	exposure: "deferred",
 	executionMode: "sequential",
 	constrainedSampling: { type: "json_schema", strict: "prefer" },
-	description: "Block without token usage until a read-only shell predicate exits 0. Configured fatal exit codes fail promptly; other nonzero exits retry. Supports live progress, timeout, and abort. Each shell evaluation is capped at 30 seconds and the remaining deadline, plus bounded cleanup grace.",
-	promptSnippet: "Block until a shell condition is met instead of polling with repeated tool calls",
+	description: "Block without token usage until a read-only shell predicate exits 0 (fatal exit codes fail immediately; other nonzero exits retry until timeout).",
+	promptSnippet: "Block until a shell predicate exits 0 instead of polling",
 	promptGuidelines: [
-		"Use wait_for_condition after independent prep work, as a single blocking gate for a detached task. The predicate must test the actual outcome, not just successful execution of a status query. Watch a DONE marker or use `! pgrep -f process >/dev/null 2>&1` for completion; plain pgrep is true while running.",
-		"For wait_for_condition, exit 0 means met; failure_exit_codes means fatal (default [126,127]); other nonzero exits mean pending. Map terminal deployment/auth failures to an explicit fatal code. Provide progress for live TUI updates. Never launch background work from a predicate: its process group is cleaned up.",
+		"Test the actual outcome in condition (exit 0 = met; failure_exit_codes default [126,127] = fatal; other nonzero = pending); never launch background processes inside the predicate.",
 	],
 	parameters: Type.Object({
 		condition: Type.String({ minLength: 1, pattern: "\\S", description: "Read-only predicate run with sh -c in the session cwd. Exit 0 = met; fatal exit codes = error; other nonzero = pending." }),
@@ -557,11 +557,10 @@ export const waitForJobsTool = structuredWait(operationTool(defineTool({
 	label: "Wait For Jobs",
 	executionMode: "sequential",
 	constrainedSampling: { type: "json_schema", strict: "prefer" },
-	description: "Block without token usage for command or background subagent jobs. Default all waits for all terminal, not all successful. Any awaiting_answer job wakes immediately regardless of mode. Unknown IDs and impossible outcomes fail promptly. Abort leaves jobs running.",
-	promptSnippet: "Block for background job completion or an interactive subagent question",
+	description: "Block without token usage for command or background subagent jobs (default mode=all waits for terminal, not success; awaiting_answer wakes immediately; abort leaves jobs running).",
+	promptSnippet: "Block for background job completion or subagent question",
 	promptGuidelines: [
-		"Use wait_for_jobs once independent work is complete for background jobs from subagent_run, subagent_parallel, or subagent_chain, and managed command jobs. Inspect results with subagent_status({jobId}) or command_status({id}); terminal does not imply successful.",
-		"wait_for_jobs wakes immediately for awaiting_answer in every mode. Fetch the current question with subagent_status({jobId}), answer using subagent_answer({jobId,questionId,answer}), then wait_for_jobs again. Cancel jobs explicitly with subagent_cancel({jobId}) or command_cancel({id}); aborting the wait does not cancel them.",
+		"After wait_for_jobs returns, inspect outcomes via subagent_status({jobId}) or command_status({id}) (or answer awaiting_answer via subagent_answer); cancel explicitly with subagent_cancel/command_cancel.",
 	],
 	parameters: Type.Object({
 		jobs: Type.Array(Type.String({ minLength: 1, pattern: "\\S" }), { minItems: 1, maxItems: 64, description: "Command cmd_ IDs and/or background subagent job IDs." }),
@@ -587,12 +586,13 @@ export const waitForJobsTool = structuredWait(operationTool(defineTool({
 export const waitForReadyTool = structuredWait(operationTool(defineTool({
 	name: "wait_for_ready",
 	label: "Wait For Ready",
+	exposure: "deferred",
 	executionMode: "sequential",
 	constrainedSampling: { type: "json_schema", strict: "prefer" },
-	description: "Block without token usage until all listed command jobs pass configured readiness probes while still running. Accepts only cmd_ IDs. Readiness is not completion. Missing/failed probes or stopped commands fail promptly. Abort leaves commands running.",
-	promptSnippet: "Block until all managed command readiness probes pass",
+	description: "Block without token usage until listed running cmd_ jobs pass configured readiness probes (readiness is not completion; abort leaves commands running).",
+	promptSnippet: "Block until managed command readiness probes pass",
 	promptGuidelines: [
-		"Use wait_for_ready for command service readiness, not completion; use wait_for_jobs for terminal outcomes. Inspect with command_status({id}) and cancel with command_cancel({id}).",
+		"Use wait_for_ready only for service readiness of cmd_ jobs with configured probes; use wait_for_jobs for terminal completion.",
 	],
 	parameters: Type.Object({
 		jobs: Type.Array(Type.String({ pattern: "^cmd_\\S+$" }), { minItems: 1, maxItems: 64, description: "Command cmd_ IDs with configured readiness probes; all must become ready while running." }),

@@ -20,7 +20,6 @@ continue using text results; structured script returns require the newer runtime
 Reading a failed job can succeed with `status: "ok"`; inspect `data.job.status`,
 its exit code and cleanup separately. A wait reaching its terminal condition does
 not mean all jobs passed. A doctor inspection does not certify service readiness.
-A schema-valid verification report can still contain a failing verdict.
 
 Some failures still throw, including invalid arguments, authorization failures,
 missing jobs and cancellation paths that already threw. Codemode rejects those
@@ -39,13 +38,11 @@ convert exceptions, missing data or unknown states into successful empty results
 | `kb_search` | Search results with source identifiers, citations and availability evidence |
 | `web_search` | Results and explicit search outcome; not private broker configuration |
 | `peer_sessions` | Bounded advisory peer metadata; not authentication or permission |
-| `verify` | Check inventory and verdict evidence; not executable argv |
 | `dev_doctor` | Inspection outcomes, capability evidence and MCP registration inventory |
 
 Other tools retain their existing contracts. In particular, the subagent **input**
 parameter `outputSchema` validates a child's final JSON; it is not a declaration
-of the parent tool's script return type. This release does not replace the
-subagent execution engine or remove `subagent_chain`/`workflow`.
+of the parent tool's script return type.
 
 Example (read-only; does not wait or cancel):
 
@@ -59,8 +56,7 @@ return result.data.jobs
 
 Do not repeatedly call status tools to poll. Use the blocking waits or completion
 wake-ups; putting a polling loop in codemode does not improve lifecycle correctness.
-Load optional tool bundles before use where needed. Model-only tools such as
-`ask_user` and `ask_parent` remain excluded from scripts.
+Model-only tools such as `ask_user` and `ask_parent` remain excluded from scripts.
 
 ## Implementation and limits
 

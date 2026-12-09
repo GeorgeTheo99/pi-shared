@@ -38,7 +38,7 @@ const needsSdk = { skip: SDK_DIR ? false : "Pi runtime SDK (@earendil-works/pi-c
 const SESSION_TOOLS = ["memory_read", "memory_write", "ask_pi_model", "pi_peers"];
 const GLOBAL_TOOLS = [
 	"web_search", "web_fetch", "deep_research", "browser_fetch", "browser_inspect", "pi_kb", "pi_jobs",
-	"pi_code_intel", "pi_verify", "pi_app", "pi_pptx", "pi_dev_doctor", "pi_panel",
+	"pi_app", "pi_dev_doctor", "pi_panel",
 ];
 
 // ---------------------------------------------------------------------------
@@ -185,7 +185,7 @@ test("callTool never throws: unknown tools, profile scoping, bad cwd and handler
 	const scoped = await tools.callTool("web_search", { query: "x" }, { profile: "session" });
 	assert.equal(scoped.isError, true);
 	assert.match(text(scoped), /not in the session profile/);
-	const badCwd = await tools.callTool("pi_verify", { action: "list", cwd: path.join(scratch, "missing") });
+	const badCwd = await tools.callTool("pi_kb", { action: "sources", cwd: path.join(scratch, "missing") });
 	assert.equal(badCwd.isError, true);
 	assert.match(text(badCwd), /cwd does not exist/);
 	const badAction = await tools.callTool("pi_kb", { action: "write" });
@@ -633,65 +633,6 @@ test("web_search and web_fetch reuse the websearch extension against the local-s
 	assert.equal(text(fetched), "Fetched https://example.com (5000 chars max)");
 });
 
-test("pi_verify: list/result are read-only; run fails closed without project trust and the exact approved digest", { ...posixOnly, ...needsSdk }, async (t) => {
-	const dir = tempDir(t, "pi-shared-mcp-verify-");
-	const home = path.join(dir, "home");
-	const verifyProject = path.join(dir, "project");
-	const verifyAgent = path.join(dir, "agent");
-	fs.mkdirSync(path.join(verifyProject, ".pi"), { recursive: true });
-	fs.mkdirSync(path.join(verifyProject, "src"), { recursive: true });
-	fs.mkdirSync(verifyAgent, { recursive: true });
-	fs.mkdirSync(home, { recursive: true });
-	fs.writeFileSync(path.join(verifyProject, "src", "a.txt"), "a");
-	const marker = path.join(dir, "ran.txt");
-	fs.writeFileSync(path.join(verifyProject, ".pi", "verification.json"), JSON.stringify({
-		version: 1,
-		checks: [{
-			id: "smoke",
-			command: process.execPath,
-			args: ["-e", `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "ran\\n")`],
-			cwd: ".",
-			timeoutSeconds: 30,
-			inputs: { paths: ["src"], exclude: [], untracked: "include" },
-			report: { format: "exit" },
-		}],
-	}));
-	const baseEnv = { HOME: home, PI_CODING_AGENT_DIR: verifyAgent, PI_COMMAND_STATE_DIR: path.join(dir, "jobs") };
-
-	const untrusted = startServer(t, { profile: "global", env: baseEnv });
-	const list = await untrusted.call("pi_verify", { action: "list", cwd: verifyProject });
-	assert.equal(list.isError, undefined, text(list));
-	const digest = /config SHA256 ([a-f0-9]{64})/.exec(text(list))?.[1];
-	assert.ok(digest, text(list));
-	const noProjectTrust = await untrusted.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject });
-	assert.equal(noProjectTrust.isError, true);
-	assert.match(text(noProjectTrust), /Trust this Pi project before running verification commands/);
-	const argTrust = await untrusted.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject, sha256: digest } as any);
-	assert.equal(argTrust.isError, true, "tool arguments can never grant trust");
-	await untrusted.close();
-
-	fs.writeFileSync(path.join(verifyAgent, "trust.json"), JSON.stringify({ [verifyProject]: true }));
-	for (const approved of [undefined, "0".repeat(64)]) {
-		const server = startServer(t, { profile: "global", env: { ...baseEnv, PI_SHARED_MCP_VERIFICATION_TRUST: approved } });
-		const refused = await server.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject });
-		assert.equal(refused.isError, true);
-		assert.match(text(refused), /not trusted at this exact digest/);
-		await server.close();
-	}
-	assert.equal(fs.existsSync(marker), false, "no unapproved command ever ran");
-
-	const approved = startServer(t, { profile: "global", env: { ...baseEnv, PI_SHARED_MCP_VERIFICATION_TRUST: digest } });
-	const ran = await approved.call("pi_verify", { action: "run", check: "smoke", cwd: verifyProject });
-	assert.equal(ran.isError, undefined, text(ran));
-	assert.match(text(ran), /^smoke: passed \(/);
-	assert.equal(fs.readFileSync(marker, "utf8"), "ran\n");
-	const id = /\(([^)]+)\)/.exec(text(ran))?.[1];
-	const result = await approved.call("pi_verify", { action: "result", id, cwd: verifyProject });
-	assert.equal(result.isError, undefined, text(result));
-	assert.match(text(result), /^smoke: passed/);
-	assert.equal(fs.readFileSync(marker, "utf8"), "ran\n", "result never re-runs the check");
-});
-
 test("pi_kb searches, reads and lists the software KB through the extension", needsSdk, async () => {
 	const sources = await tools.callTool("pi_kb", { action: "sources" });
 	assert.equal(sources.isError, undefined, text(sources));
@@ -738,9 +679,4 @@ test("unattended-unsafe options and malformed arguments are refused", needsSdk, 
 	assert.match(text(appParams), /params must be an object/);
 	const appInvalid = await tools.callTool("pi_app", { action: "test", params: { action: "explode" } });
 	assert.equal(appInvalid.isError, true, "app_test schema validation still applies");
-	const pptx = await tools.callTool("pi_pptx", { action: "preview", path: "missing.pptx" });
-	assert.equal(pptx.isError, true);
-	assert.match(text(pptx), new RegExp(`File not found: ${path.join(project, "missing.pptx").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-	const codeIntel = await tools.callTool("pi_code_intel", { action: "definition", path: "a.ts", line: 1, column: 1 });
-	assert.equal(codeIntel.isError, true, "code intelligence fails closed for an untrusted, unconfigured project");
 });

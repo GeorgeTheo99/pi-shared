@@ -23,6 +23,7 @@ export const API_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_LOG_TAIL = 4_000;
 const TOOL_DEFAULTS = {
+	exposure: "deferred",
 	executionMode: "sequential",
 	constrainedSampling: { type: "json_schema", strict: "prefer" },
 } as const;

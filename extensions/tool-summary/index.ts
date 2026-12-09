@@ -849,6 +849,7 @@ export default function toolSummaryExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "tool_result_recall",
 		label: "Tool Result Recall",
+		exposure: "deferred",
 		description: "Recall an original active-branch tool result by exact toolCallId using search, head, tail, line-range, or json-pointer. JSON Pointer requires explicit source=text plus original contentIndex (zero-based), or source=details. JSON text preserves number lexemes; details fidelity is limited to stored JavaScript values. Cannot recover upstream truncation. Output is never summarized recursively; JSON recall is bounded to 50,000 serialized characters/bytes and 2,000 lines, with oversized selections refused.",
 		promptSnippet: "Recall exact text from a summarized tool result by toolCallId",
 		promptGuidelines: [

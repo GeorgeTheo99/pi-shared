@@ -1,6 +1,6 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
-export type ActivityToolKind = "execute" | "read" | "edit" | "search" | "agent" | "browser" | "plan" | "tool";
+export type ActivityToolKind = "execute" | "read" | "edit" | "search" | "agent" | "browser" | "tool";
 
 const DEFAULT_MAX_TITLE_CHARS = 100;
 const MAX_JOINED_HEADINGS = 3;
@@ -47,16 +47,13 @@ function numberArg(args: Record<string, unknown>, key: string): number | undefin
 
 export function classifyToolKind(toolName: string): ActivityToolKind {
 	const name = toolName.trim().toLowerCase();
-	if (name === "work_plan") return "plan";
 	if (
 		name === "bash" ||
 		name === "powershell" ||
 		name === "run_command" ||
 		name.startsWith("command_") ||
 		name === "jobs_run" ||
-		name === "jobs_ship" ||
-		name === "verify" ||
-		name.startsWith("verify_")
+		name === "jobs_ship"
 	) {
 		return "execute";
 	}
@@ -90,16 +87,16 @@ export function classifyToolKind(toolName: string): ActivityToolKind {
 		name === "deep_research" ||
 		name === "tool_search" ||
 		name.startsWith("software_kb") ||
-		name.startsWith("code_intel")
+		name.startsWith("kb_")
 	) {
 		return "search";
 	}
 	if (
 		name.startsWith("subagent_") ||
 		name.startsWith("panel_") ||
-		name.startsWith("workflow") ||
 		name === "send_to_session" ||
 		name === "list_sessions" ||
+		name.startsWith("peer_") ||
 		name.startsWith("wait_for")
 	) {
 		return "agent";
@@ -195,10 +192,6 @@ export function formatToolTitle(toolName: string, rawArgs: unknown, cwd?: string
 			const section = stringArg(args, "section");
 			const detail = [action, section].filter(Boolean).join(" ");
 			return detail ? collapseLine(`${name}: ${detail}`) : name;
-		}
-		case "work_plan": {
-			const action = stringArg(args, "action");
-			return action ? `work_plan ${action}` : "work_plan";
 		}
 		default: {
 			const detail = stringArg(

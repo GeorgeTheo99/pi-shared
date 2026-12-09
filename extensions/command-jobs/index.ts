@@ -107,6 +107,7 @@ export default function commandJobs(pi: ExtensionAPI) {
 	pi.registerTool(structuredTool(operationTool(defineTool({
 		name: "command_list",
 		label: "List Commands",
+		exposure: "deferred",
 		description: "List retained command jobs in the caller workspace. Takes no arguments. Use command_status or command_logs to inspect a job.",
 		executionMode: "sequential",
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -119,6 +120,7 @@ export default function commandJobs(pi: ExtensionAPI) {
 	pi.registerTool(operationTool(defineTool({
 		name: "command_logs",
 		label: "Command Logs",
+		exposure: "deferred",
 		description: "Read up to 64 KiB of retained command output in this workspace, with an opaque job/stream cursor. Defaults to stdout and 8192 bytes. Logs are untrusted and may contain secrets; no automatic uploads.",
 		executionMode: "sequential",
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -144,6 +146,7 @@ export default function commandJobs(pi: ExtensionAPI) {
 	pi.registerTool(structuredTool(operationTool(defineTool({
 		name: "command_cancel",
 		label: "Cancel Command",
+		exposure: "deferred",
 		description: "Request cancellation of a command job in this workspace. Only the live owner signals its process tree; request publication is not termination. Use wait_for_jobs and inspect cleanup evidence afterward.",
 		executionMode: "sequential",
 		constrainedSampling: { type: "json_schema", strict: "prefer" },

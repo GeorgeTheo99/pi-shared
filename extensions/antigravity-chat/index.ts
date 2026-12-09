@@ -101,7 +101,6 @@ export const AUTO_APPROVED_PI_MCP_TOOLS = [
 	"pi_kb",
 	"pi_jobs",
 	"pi_panel",
-	"pi_code_intel",
 	"pi_dev_doctor",
 ] as const;
 

@@ -3,7 +3,6 @@
 // formatting are exactly Pi's. MCP-only guards are documented inline.
 
 import { runExtensionTool } from "../host.mjs";
-import { importRepoModule, isProjectTrusted } from "../sdk.mjs";
 
 const MODULES = {
 	websearch: "extensions/websearch/index.ts",
@@ -13,8 +12,6 @@ const MODULES = {
 	appTest: "extensions/pi-browser-capture/src/app-test.ts",
 	kb: "extensions/software-kb/index.ts",
 	jobs: "extensions/pi-jobs/index.ts",
-	verify: "extensions/verification/index.ts",
-	pptx: "extensions/pptx-preview/src/index.ts",
 	doctor: "extensions/dev-doctor/index.ts",
 	panel: "extensions/panel/index.ts",
 };
@@ -102,44 +99,6 @@ export function piJobs(args, options) {
 	});
 }
 
-let codeIntelService;
-export async function piCodeIntel(args, { cwd, signal }) {
-	requireAction(args, ["status", "definition", "references", "hover", "diagnostics"], "pi_code_intel");
-	const { CodeIntelService } = await importRepoModule("extensions/code-intel/service.ts");
-	codeIntelService ??= new CodeIntelService();
-	// Same trust gate as Pi: the project must be trusted in Pi's trust store; fails closed.
-	const details = await codeIntelService.run(cwd, await isProjectTrusted(cwd), pick(args, ["action", "path", "line", "column"]), signal);
-	return { result: { content: [{ type: "text", text: JSON.stringify(details) }], details } };
-}
-
-export async function closeCodeIntel() {
-	await codeIntelService?.close();
-	codeIntelService = undefined;
-}
-
-const SHA256_RE = /^[a-f0-9]{64}$/;
-
-/**
- * pi_verify. list/result are read-only. run fails closed unless the project is trusted in
- * Pi's trust store AND the exact .pi/verification.json SHA256 was pre-approved by the user
- * through PI_SHARED_MCP_VERIFICATION_TRUST (the MCP equivalent of Pi's
- * `--verification-trust <sha256>` startup flag). Tool arguments can never grant trust.
- */
-export async function piVerify(args, { cwd, signal, env = process.env }) {
-	const action = requireAction(args, ["list", "result", "run"], "pi_verify");
-	const params = action === "list" ? { action } : action === "run" ? { action, check: args.check } : { action, id: args.id };
-	const approved = env.PI_SHARED_MCP_VERIFICATION_TRUST?.trim().toLowerCase();
-	const projectTrusted = action === "run" ? await isProjectTrusted(cwd) : false;
-	return run(MODULES.verify, "verify", params, {
-		cwd,
-		signal,
-		projectTrusted,
-		flags: { "verification-trust": approved && SHA256_RE.test(approved) ? approved : undefined },
-		// Verification trust is per session and per project: bind it to this call's cwd.
-		beforeExecute: (host, ctx) => host.emit("session_start", ctx),
-	});
-}
-
 export function piApp(args, options) {
 	const action = requireAction(args, ["inspect", "test"], "pi_app");
 	const params = args.params ?? {};
@@ -147,13 +106,6 @@ export function piApp(args, options) {
 	return action === "inspect"
 		? run(MODULES.appInspect, "app_inspect", params, options)
 		: run(MODULES.appTest, "app_test", params, options);
-}
-
-export function piPptx(args, options) {
-	const action = requireAction(args, ["preview", "cleanup"], "pi_pptx");
-	return action === "preview"
-		? run(MODULES.pptx, "pptx_preview", pick(args, ["path", "slideNumber", "dpi"]), options)
-		: run(MODULES.pptx, "pptx_preview_cleanup", pick(args, ["olderThanHours"]), options);
 }
 
 // probeImports executes profile extension initializers; it is not exposed to unattended MCP callers.

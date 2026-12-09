@@ -11,7 +11,7 @@ live so they load only in the projects that use them.
 | CLI on `PATH` | None | Not needed |
 | MCP server with `codemode` exposure | One `mcp_servers` line | Project `.pi/mcp.json` enable override |
 | Skill | Name and description | Project `.agents/skills/` |
-| Extension tool | Full JSON schema | [integration bundles](../extensions/integration-bundles/README.md) |
+| Extension tool | Full JSON schema | Keep only essential shared extensions; disable per run via `--exclude-tools` |
 
 Prefer a CLI over an MCP server, and an MCP server over a skill, when each would do
 the job equally well. Global skills cost context in every session and every subagent.

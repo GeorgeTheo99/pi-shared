@@ -7,11 +7,10 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
 ## What it does
 
 - **Unified live widget above the editor**:
-  - Accent header showing the currently running tool, live thinking headline, or active `work_plan` step.
-  - Compact `work_plan` checklist (up to 6 visible lines, condensing earlier completed steps so the active step stays visible) without duplicating `work-plan`'s standalone widget.
+  - Accent header showing the currently running tool, live thinking headline, or active background subagents.
   - Rolling tail of the last 6 tool calls (`… N earlier tools`, `✓`/`✗`/`⋯`, `[kind]` tag, concise single-line title), updated in place without tearing down the widget on every event.
   - **Live subagent visibility**: expands active `subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, and background subagent jobs into nested per-child status rows showing model, active tool + args (or child thinking headline), turn/tool counts, and elapsed time.
-  - Updates Pi's working bar (`setWorkingMessage`) with the active tool, subagent progress, thinking headline, or step.
+  - Updates Pi's working bar (`setWorkingMessage`) with the active tool, subagent progress, or thinking headline.
 - **Optional compact 1-line thought headlines**:
   - Full uncondensed thinking blocks are shown by default.
   - When enabled (`/thinking compact` or `PI_THINKING_VIEW=compact`), condenses visible `assistant-thinking` blocks in the transcript into a single line (`Thinking: <headline>`) using Gemini bold headings when present or the first sentence otherwise, updating live while streaming.

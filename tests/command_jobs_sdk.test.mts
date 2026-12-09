@@ -20,7 +20,7 @@ function installedSdk(): string | undefined {
 	} catch {}
 }
 
-test("installed Pi finalizes failed waits/subagents as errors, and safe_edit uses actual SDK APIs", { timeout: 30000 }, async t => {
+test("installed Pi finalizes failed waits and subagents as errors", { timeout: 30000 }, async t => {
 	const sdkPath=installedSdk();
 	if (!sdkPath) { t.skip("Installed Pi SDK unavailable; set PI_INSTALL_DIR to run compatibility smoke"); return; }
 	const sdk=await import(pathToFileURL(sdkPath).href);
@@ -50,7 +50,7 @@ test("installed Pi finalizes failed waits/subagents as errors, and safe_edit use
 		for(const [name,value] of previousEnv) { if(value===undefined) delete process.env[name]; else process.env[name]=value; }
 		fs.rmSync(dir,{recursive:true,force:true});
 	});
-	fs.writeFileSync(path.join(agentDir,"settings.json"),JSON.stringify({packages:[],extensions:["command-jobs","wait-for","safe-edit","spawn-subagent"].map(n=>path.resolve("extensions",n,"index.ts"))}));
+	fs.writeFileSync(path.join(agentDir,"settings.json"),JSON.stringify({packages:[],extensions:["command-jobs","wait-for","spawn-subagent"].map(n=>path.resolve("extensions",n,"index.ts"))}));
 	const settingsManager=sdk.SettingsManager.create(dir,agentDir,{projectTrusted:false});
 	const loader=new sdk.DefaultResourceLoader({cwd:dir,agentDir,settingsManager,noContextFiles:true});
 	await loader.reload(); const loaded=loader.getExtensions();
@@ -102,9 +102,4 @@ test("installed Pi finalizes failed waits/subagents as errors, and safe_edit use
 	assert.equal(failedWorktree?.isError,true); // Non-Git disposable cwd fails before any child/model execution.
 	const invalidNormal=await finalized({agent:"worker"},"subagent_run");
 	assert.equal(invalidNormal?.isError,true);
-	fs.writeFileSync(path.join(dir,"text.txt"),"before\n");
-	const preview=await invoke("safe_edit",{action:"preview",path:"text.txt",edits:[{oldText:"before",newText:"after"}]});
-	assert.match(preview.details.patch,/-before/);
-	const applied=await invoke("safe_edit",{action:"apply",preview_id:preview.details.preview_id,expected_sha256:preview.details.expected_sha256});
-	assert.equal(applied.details.applied,true); assert.equal(fs.readFileSync(path.join(dir,"text.txt"),"utf8"),"after\n");
 });

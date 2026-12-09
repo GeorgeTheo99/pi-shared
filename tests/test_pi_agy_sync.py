@@ -72,20 +72,18 @@ def test_oversized_rule_fails_instead_of_being_truncated():
 def test_real_agents_md_rule_fits_and_keeps_preferences_only():
     rule = sync.render_rule((SHARED_ROOT / "AGENTS.md").read_text())
     size = len(rule.encode("utf-8"))
-    assert 10_000 < size < 20_000, size  # Comfortable headroom under agy's 24,000-byte cap.
+    assert 2_000 < size < 10_000, size  # Lean prompt well under agy's 24,000-byte cap.
     assert rule.startswith(
         "---\ntrigger: always_on\n"
         "description: Shared user preferences, safety boundaries, and routing rules from pi-shared\n---\n\n"
     )
     for kept in ("Always use Peekaboo", "| Need | Tool | Boundary |", "Never print a credential",
-                 "Never leave touched repositories", "Standing authorization", "Work outcome-first",
-                 "Simplicity first", "Surgical changes", "native query language", "## Code Change Loop",
-                 "## Response Style", "## Final Response Formatting", "Skill cross-loading",
-                 "derive a concise checklist", "update it if new information changes the plan."):
+                 "check `git status --short`", "Standing authorization", "Default to action",
+                 "Simplicity & surgical changes", "native query language", "## Response Style",
+                 "Skill cross-loading"):
         assert kept in rule, kept
-    for omitted in ("agy:omit", "start_goal", "update_goal", "/self-handoff", "autopilot", "`work_plan`",
-                    "interactive-question XML", "subagent_run", "subagent_worktree", "panel_select",
-                    "wait_for_condition", "wait_for_jobs", "Block, Don't Poll"):
+    for omitted in ("agy:omit", "start_goal", "update_goal", "/self-handoff", "`work_plan`",
+                    "subagent_run", "panel_select", "wait_for_condition", "wait_for_jobs"):
         assert omitted not in rule, omitted
     assert "\n\n\n" not in rule
 

@@ -14,7 +14,7 @@ import { structuredTool } from '../extensions/_shared/structured-result.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const commandId = 'cmd_00000000-0000-0000-0000-000000000001';
-const names = ['command_start', 'command_cancel', 'command_status', 'command_list', 'subagent_status', 'subagent_list', 'wait_for_jobs', 'wait_for_ready', 'wait_for_condition', 'memory_read', 'kb_search', 'web_search', 'verify', 'dev_doctor', 'peer_sessions'];
+const names = ['command_start', 'command_cancel', 'command_status', 'command_list', 'subagent_status', 'subagent_list', 'wait_for_jobs', 'wait_for_ready', 'wait_for_condition', 'memory_read', 'kb_search', 'web_search', 'dev_doctor', 'peer_sessions'];
 
 test('structured helper preserves text/details/isError and exceptions, and projects nested fields', async () => {
   const details = { rendererOnly: 'private' };
@@ -75,13 +75,10 @@ test('priority tools: real schemas, outcomes, privacy projections and SDK codemo
         results: [{ agent: 'worker', agentSource: 'shared', task: 'DO_NOT_EXPORT', exitCode: 1, stderr: 'DO_NOT_EXPORT', usage: {}, output: 'child output', status: 'failed', structuredOutput: { answer: 42 } }] } },
     }] });
     writeJson(path.join(dir, 'kb/sources.json'), { version: 1, sources: [{ id: 'fixture', title: 'Fixture reliability', tags: ['reliability'], access: 'metadata_only' }] });
-    fs.writeFileSync(path.join(dir, 'input'), 'fixture');
-    writeJson(path.join(dir, '.pi/verification.json'), { version: 1, checks: [0, 1].map(code => ({ id: `exit-${code}`, command: process.execPath, args: ['-e', `process.exit(${code})`], cwd: '.', timeoutSeconds: 5,
-      inputs: { paths: ['input'], exclude: [], untracked: 'include' }, report: { format: 'exit' } })) });
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, defaultTools: ['+codemode'] });
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: path.join(dir, 'profile'), settingsManager,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-      additionalExtensionPaths: ['command-jobs', 'spawn-subagent', 'wait-for', 'memory', 'software-kb', 'websearch', 'verification', 'dev-doctor', 'session-coordinator'].map(name => path.join(repo, 'extensions', name, 'index.ts')),
+      additionalExtensionPaths: ['command-jobs', 'spawn-subagent', 'wait-for', 'memory', 'software-kb', 'websearch', 'dev-doctor', 'session-coordinator'].map(name => path.join(repo, 'extensions', name, 'index.ts')),
       extensionFactories: [createCodemodeExtension({ mode: 'on' }), (pi: any) => {
         pi.registerTool(structuredTool({ name: 'structured_failure_fixture', label: 'Failure', description: 'In-process error fixture', parameters: Type.Object({}),
           async execute() { return { content: [{ type: 'text', text: 'fixture failure' }], details: {}, isError: true }; } }, Type.Object({ reason: Type.String() }), () => ({ data: { reason: 'fixture' } })));
@@ -103,7 +100,6 @@ test('priority tools: real schemas, outcomes, privacy projections and SDK codemo
       assert.equal(peers.structuredContent.data.available, false);
       assert.deepEqual(peers.structuredContent.data.peers, []);
     });
-    let passedId: string, failedId: string;
     await t.test('domain outcomes stay distinct; no owner/path/task metadata leaks', async () => {
       const status = await call('command_status', { id: commandId });
       assert.equal(status.structuredContent.status, 'ok'); assert.equal(status.structuredContent.data.job.status, 'failed');
@@ -167,18 +163,6 @@ test('priority tools: real schemas, outcomes, privacy projections and SDK codemo
       const abort = new AbortController(); abort.abort();
       await assert.rejects(call('web_search', { query: 'fixture' }, abort.signal), /abort/i);
     });
-    await t.test('verification lists and verdicts are typed without argv or internal evidence', async () => {
-      assert.equal((await call('verify', { action: 'list' })).structuredContent.data.checks.length, 2);
-      await assert.rejects(call('verify', { action: 'run', check: 'exit-0' }), /not trusted/);
-      const command = extensions.flatMap(e => [...e.commands.values()]).find((c: any) => c.name === 'verification-trust');
-      assert(command); await command.handler('', ctx);
-      const passed = await call('verify', { action: 'run', check: 'exit-0' }); passedId = passed.details.id;
-      const failed = await call('verify', { action: 'run', check: 'exit-1' }); failedId = failed.details.id;
-      assert.equal(passed.structuredContent.status, 'ok'); assert.equal(failed.structuredContent.status, 'error');
-      assert.equal(failed.structuredContent.data.verdict, 'failed'); assert.equal(failed.structuredContent.data.process.exitCode, 1);
-      assert.equal(passed.structuredContent.data.command, undefined); assert.equal(passed.structuredContent.data.check.args, undefined);
-      assert.equal((await call('verify', { action: 'result', id: passedId })).structuredContent.data.verdict, 'passed');
-    });
     await t.test('real SDK codemode reads objects directly, resolves explicit error payloads, rejects thrown failures', async () => {
       const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: path.join(dir, 'models.json'), modelsStorePath: path.join(dir, 'model-store.json'), allowModelNetwork: false });
       const model = runtime.getModel('openai', 'gpt-4o'); assert(model); await runtime.setRuntimeApiKey('openai', 'fixture-not-a-key');
@@ -200,13 +184,10 @@ test('priority tools: real schemas, outcomes, privacy projections and SDK codemo
         check((await tools.kb_search({query:'reliability'})).data.results[0].source_id === 'fixture', 'KB object');
         check((await tools.web_search({query:'fixture',num_results:1})).data.results[0].url === 'https://example.com/', 'search object');
         check((await tools.web_search({query:'failure'})).status === 'error', 'search failure');
-        check((await tools.verify({action:'list'})).data.checks.length === 2, 'verification list');
         const doctor = await tools.dev_doctor({});
         check(doctor.version === 1 && doctor.data.mcp_connections.native.service_readiness === 'not_probed', 'doctor object');
         const peers = await tools.peer_sessions({scope:'project'});
         check(peers.version === 1 && peers.data.available && Array.isArray(peers.data.peers), 'peer object');
-        check((await tools.verify({action:'result',id:${JSON.stringify(passedId!)}})).data.verdict === 'passed', 'passed verdict');
-        check((await tools.verify({action:'result',id:${JSON.stringify(failedId!)}})).status === 'error', 'failed verdict');
         check((await tools.structured_failure_fixture({})).status === 'error', 'isError payload must be explicit');
         let rejected = false;
         try { await tools.subagent_status({jobId:'sub_missing'}); } catch { rejected = true; }

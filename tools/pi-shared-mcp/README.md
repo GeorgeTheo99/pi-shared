@@ -13,7 +13,7 @@ Each tool runs the **unmodified** pi-shared extension code through a small headl
 | Profile | Tools | Intended registration |
 |---|---|---|
 | `session` | `memory_read`, `memory_write`, `ask_pi_model`, `pi_peers` | Per Pi session, for one project (set `PI_SHARED_MCP_CWD` or `PI_ANTIGRAVITY_CWD`) |
-| `global` | `web_search`, `web_fetch`, `deep_research`, `browser_fetch`, `browser_inspect`, `pi_kb`, `pi_jobs`, `pi_code_intel`, `pi_verify`, `pi_app`, `pi_pptx`, `pi_dev_doctor`, `pi_panel` | Once per client (for example the Antigravity `pi-shared` plugin `mcp_config.json`), so it also works in standalone `agy` and its subagents |
+| `global` | `web_search`, `web_fetch`, `deep_research`, `browser_fetch`, `browser_inspect`, `pi_kb`, `pi_jobs`, `pi_app`, `pi_dev_doctor`, `pi_panel` | Once per client (for example the Antigravity `pi-shared` plugin `mcp_config.json`), so it also works in standalone `agy` and its subagents |
 | `all` | both | Single-registration clients |
 
 `--profile` can also come from `PI_SHARED_MCP_PROFILE`. Tools that take `cwd` default to the server's project directory.
@@ -30,10 +30,7 @@ Each tool runs the **unmodified** pi-shared extension code through a small headl
 | `browser_fetch`, `browser_inspect` | `pi-browser-capture` browser-worker client | Probes browser-worker (`:8890`) first; signed-out and public-only |
 | `pi_kb` | `software-kb` (`kb_search`, `kb_read`, `kb_sources`) | `search` / `read` / `sources` |
 | `pi_jobs` | `pi-jobs` (`jobs_list`, `jobs_runs`) | **Read-only.** `create`, `update`, `run`, `approve` and `ship` are refused before any request: they need interactive confirmation in Pi or the pi-jobs UI |
-| `pi_code_intel` | `code-intel/service.ts` | Requires the project to be trusted in Pi's trust store and `.pi/code-intel.json` |
-| `pi_verify` | `verification` extension | `list` and `result` are read-only. `run` needs the project trusted in Pi's trust store **and** the exact `.pi/verification.json` SHA256 approved by the user in `PI_SHARED_MCP_VERIFICATION_TRUST` (the MCP counterpart of `pi --verification-trust <sha256>`). Tool arguments never grant trust |
 | `pi_app` | `app_inspect` / `app_test` | `params` are that tool's own arguments |
-| `pi_pptx` | `pptx-preview` | `preview` (`path`, `slideNumber`, `dpi`) or `cleanup` (`olderThanHours`) |
 | `pi_dev_doctor` | `dev-doctor` (`bin/pi-doctor`) | `probeImports` is refused because it runs profile extension code |
 | `pi_panel` | `panel` (`panel_models`, `panel_select`) | Discovers models from Pi profiles and `agy`; there is no current session model |
 
@@ -47,7 +44,6 @@ A tool whose service is not configured or not running (pi-jobs, local-search, br
 | `PI_SHARED_MCP_SDK_DIR` | Installed `@earendil-works/pi-coding-agent` package directory, when not auto-detected |
 | `PI_SHARED_MCP_PI_BIN` (or `PI_ANTIGRAVITY_PI_BIN`) | `pi` binary for `ask_pi_model` |
 | `PI_SHARED_MCP_ASK_TIMEOUT_MS` (or `PI_ANTIGRAVITY_ASK_TIMEOUT_MS`) | `ask_pi_model` timeout, default 600 s |
-| `PI_SHARED_MCP_VERIFICATION_TRUST` | User-approved SHA256 of the project's `.pi/verification.json` for `pi_verify run` |
 | `PI_SHARED_MCP_SESSION_NAME` | Sender name shown to peers by `pi_peers send` |
 
 Each extension's own configuration (`~/.pi/research/config.json`, `PI_JOBS_URL`, `BROWSER_WORKER_MCP_URL`, …) applies unchanged.
@@ -59,7 +55,7 @@ Each extension's own configuration (`~/.pi/research/config.json`, `PI_JOBS_URL`,
 
 ## Protocol
 
-Handles `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` and `notifications/cancelled`. Any other method, such as `agy`'s `server/discover` probe, returns JSON-RPC `-32601`. Tool failures are returned as `{ isError: true, content: [...] }` results. Text output is capped at 100,000 characters. When stdin closes, in-flight calls finish, then browsers, language servers and verification jobs are released.
+Handles `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` and `notifications/cancelled`. Any other method, such as `agy`'s `server/discover` probe, returns JSON-RPC `-32601`. Tool failures are returned as `{ isError: true, content: [...] }` results. Text output is capped at 100,000 characters. When stdin closes, in-flight calls finish, then loaded extension resources are released.
 
 ## Tests
 

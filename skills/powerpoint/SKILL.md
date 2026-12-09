@@ -22,7 +22,7 @@ Use the vendored helpers when their extra machinery improves a deck; do not copy
 - `helpers/text.js`: `autoFontSize`, `calcTextBox`, and `calcTextBoxHeightSimple` for measured text fitting. Copy it into the deck workspace, install `skia-canvas`, `linebreak`, and `fontkit` there (`npm install skia-canvas linebreak fontkit`), and ensure Fontconfig's `fc-match` is on `PATH`. Do not import it until those dependencies are available because they load eagerly.
 - `scripts/detect_font.py`: reports fonts missing from the system or substituted by LibreOffice. It uses Python's standard library plus the installed `soffice`/LibreOffice and Fontconfig's `fc-list` commands.
 
-Import the dependency-free CommonJS layout helper directly from this skill directory or copy it into the task workspace. Copy the text helper into the workspace with its dependencies as described above. For generated or substantially edited PptxGenJS slides, run `warnIfSlideHasOverlaps(slide, pptx)` and `warnIfSlideElementsOutOfBounds(slide, pptx)` after adding slide elements. Fix unintended warnings; document intentional overlaps near the relevant code. Text measurements remain estimates, so always confirm them with `pptx_preview`.
+Import the dependency-free CommonJS layout helper directly from this skill directory or copy it into the task workspace. Copy the text helper into the workspace with its dependencies as described above. For generated or substantially edited PptxGenJS slides, run `warnIfSlideHasOverlaps(slide, pptx)` and `warnIfSlideElementsOutOfBounds(slide, pptx)` after adding slide elements. Fix unintended warnings; document intentional overlaps near the relevant code. Text measurements remain estimates, so always confirm them by rendering slide PNG previews via LibreOffice (`soffice --headless --convert-to pdf`) and Poppler (`pdftoppm -png`).
 
 The upstream origin and Apache-2.0 license for vendored files are recorded under `third_party/openai-slides/`.
 
@@ -33,7 +33,7 @@ The upstream origin and Apache-2.0 license for vendored files are recorded under
 3. Prefer real editable PowerPoint objects: native text, shapes, connectors, tables, charts, and speaker notes.
 4. Avoid image-rendered charts unless the requested visualization has no native PowerPoint representation.
 5. Generate or substantially edit the `.pptx`; run the geometry helpers for those PptxGenJS slides, and run `scripts/detect_font.py` when custom or QA-unreliable fonts are present.
-6. Use `pptx_preview` to inspect the rendered slides visually. This is mandatory even if helper checks pass.
+6. Render the `.pptx` to PNGs in a temporary directory (`soffice --headless --convert-to pdf deck.pptx --outdir "$TMPDIR/pptx-qa" && pdftoppm -png -r 150 "$TMPDIR/pptx-qa/deck.pdf" "$TMPDIR/pptx-qa/slide"`), inspect the rendered slides visually, and remove the temporary preview directory when finished. This is mandatory even if helper checks pass.
 7. Fix user-visible layout, clipping, spacing, contrast, placeholder, file-size, font-substitution, or corruption issues and preview again when needed.
 
 ## Design guidance

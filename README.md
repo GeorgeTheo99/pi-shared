@@ -48,12 +48,12 @@ service-removal or arbitrary MCP-configuration wizard.
 ### In-Pi capability setup
 
 `/setup` opens a guided menu for search/research, public and private-app browsers,
-MCP, project development tools, PowerPoint/document prerequisites, Apple development,
+MCP, PowerPoint/document prerequisites, Apple development,
 a private knowledge base, models/connections, diagnostics, and Peekaboo. Each entry
 also has a direct subcommand, such as `/setup search` or `/setup diagnostics`.
 
-The hub previews evidence and changes first. Project config and private KB metadata
-creation require exact-plan approval and never overwrite existing files. Broad
+The hub previews evidence and changes first. Private KB metadata
+creation requires exact-plan approval and never overwrites existing files. Broad
 service/package installs and indexing use explicit **terminal handoffs** to their
 existing owners; slash-command handoffs are prepared but never auto-submitted.
 Requires the `pi-setup` capability backend in **Homebrew 0.1.22+**; an older CLI receives an upgrade
@@ -275,19 +275,12 @@ or timing out a question aborts the agent loop rather than guessing an answer.
 It is not a headless approval mechanism.
 [Question tool](extensions/ask-user/README.md).
 
-### Visible work plans
-
-`work_plan` and `/plan` maintain a session-persisted checklist with active, done,
-and blocked tasks and dependency links. They display declared progress; they do
-not execute tasks or verify that an agent's completion claim is true.
-[Work-plan behavior](extensions/work-plan/README.md).
-
 ### Compact activity view
 
 Interactive Pi sessions collapse tool calls out of the chat transcript by
 default so previous user and assistant messages stay visible without live
-scroll/redraw jitter. Active `work_plan` steps and a rolling tail of recent tool
-calls render in a single widget above the editor, with a collapsible summary
+scroll/redraw jitter. A rolling tail of recent tool calls and live subagents
+render in a single widget above the editor, with a collapsible summary
 entry appended when a run finishes (`Ctrl+O` expands every tool card in full).
 Use `/activity` to switch between `compact` and `verbose` inline tool cards, or
 set `PI_ACTIVITY_VIEW=verbose`. Yields to Antigravity chat when that provider is
@@ -346,18 +339,6 @@ uses subagents to obtain opinions. It needs usable alternate-model authenticatio
 vision-required selection excludes text-only models. Selection alone does not
 call or health-check a provider. [Panel tools](extensions/panel/README.md).
 
-### Scripted workflows
-
-`workflow` runs trusted JavaScript orchestration; `/workflows` lists saved scripts.
-Replay journals are opt-in, inline scripts require approval, and execution is not
-sandboxed. [Workflow contract](extensions/workflow/README.md).
-
-- [research-fanout](workflows/research-fanout.js): parallel scouts, then planner synthesis.
-- [supervisor](workflows/supervisor.js): a bounded worker/reviewer revision loop.
-- [implement](workflows/implement.js): optional reconnaissance, planning, implementation,
-  and review. Its worker defaults to a ChatGPT subscription model; sign in with
-  `/login openai` or override `workerModel`. Reaching the round limit is not acceptance.
-
 ### Peer-session coordination
 
 `peer_sessions`, `peer_send`, and receipt tools coordinate live sessions on the
@@ -378,7 +359,7 @@ cross-machine memory service. Do not store secrets.
 ### Fresh-session handoff
 
 `/self-handoff` creates a reviewable checkpoint, switches to a fresh session in the
-same process, transfers the active goal, and copies the plan. It requires TUI and
+same process, and transfers the active goal. It requires TUI and
 a persisted session; the child summarizes and waits for user input before resuming.
 Redaction is best effort; this is a user command, not a model tool.
 [Handoff contract](extensions/self-handoff/README.md).
@@ -438,30 +419,6 @@ and delegated children never wake. Jobs still end with their owner session; this
 is not a scheduler.
 [Wake behavior](extensions/wait-for/README.md#completion-wake-ups).
 
-### Explicit verification
-
-`verify` runs declared `.pi/verification.json` checks only after project trust and
-approval of the exact config digest. It evaluates TAP/JUnit/exit evidence plus
-source/report freshness; it does not invent tests or infer success from prose.
-Commands retain normal machine permissions, not a test sandbox.
-[Verification setup](extensions/verification/README.md).
-
-### TypeScript and JavaScript intelligence
-
-`code_intel` provides definitions, references, hover, and per-file diagnostics.
-It requires trusted `.pi/code-intel.json` and installed/configured language-server
-executables. Queries inspect on-disk files with bounded freshness checks—not
-unsaved editor buffers—and cannot rename or edit code.
-[Code-intelligence setup](extensions/code-intel/README.md).
-
-### Exact edit previews
-
-`safe_edit` previews exact replacements in one UTF-8 workspace file, then applies
-by preview/hash with stale-input checks. Apply requires project trust; this is
-an opt-in companion to normal `edit`, not fuzzy matching, a multi-file transaction,
-or protection against every external-editor race.
-[Safe-edit contract](extensions/safe-edit/README.md).
-
 ### Environment diagnostics
 
 `dev_doctor` and `pi-doctor` inspect configuration statically by default. Optional
@@ -479,17 +436,6 @@ Scripts can inspect fields without parsing prose. Check envelope status **and**
 domain outcomes: a successfully inspected job can have failed, and a completed
 wait is not a passing test. Official MCP returns its own `CallToolResult` envelope,
 not this format. [Covered tools, examples and limits](docs/structured-results.md).
-
-### Tool discovery and bundles
-
-`enterprise_list_bundles` discovers registered capabilities; load/unload tools
-select configured groups of active tool schemas. Bundle activation requires the
-machine-local configuration and already-registered tools. It does not install
-integrations, start services, or grant access. An opt-in
-[conservative preset](extensions/integration-bundles/presets/conservative.yaml)
-keeps essential tools selected and groups optional capabilities for explicit
-loading. Configuration is per profile; no existing policy is overwritten.
-[Bundle configuration, preset activation and rollback](extensions/integration-bundles/README.md).
 
 ### Tool-result summaries and exact recall
 
@@ -538,11 +484,10 @@ Unsupported claims are flagged instead of written.
 ### PowerPoint creation and previews
 
 The [powerpoint skill](skills/powerpoint/SKILL.md) guides `.pptx`/`.potx` creation,
-inspection, and editing, with layout/text/font helpers and task-specific dependencies.
-Separately, `pptx_preview` converts `.pptx` to PNG via LibreOffice and Poppler;
-`pptx_preview_cleanup` removes old previews. Install those system tools separately;
-preview rendering is not guaranteed identical to Microsoft PowerPoint.
-[Preview implementation](extensions/pptx-preview/src/index.ts).
+inspection, and editing, with layout/text/font helpers and mandatory rendered-slide
+PNG verification via LibreOffice (`soffice --headless --convert-to pdf`) and Poppler
+(`pdftoppm -png`). Install those system tools separately; preview rendering is not
+guaranteed identical to Microsoft PowerPoint.
 
 ### iOS screenshots, TestFlight and Mac distribution
 

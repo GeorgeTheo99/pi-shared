@@ -63,7 +63,7 @@ An automatic turn is an opportunity to answer, not proof of an answer. The claim
 | `/peer-status <text>` | Override the short status published to peers. |
 | `/peer-status clear` | Return to the automatically derived status. |
 
-Without an explicit status, the coordinator publishes the active work-plan item when one exists, otherwise `Working` or `Idle`.
+Without an explicit status, the coordinator publishes the active durable goal objective when one exists, otherwise `Working` or `Idle`.
 
 ## Repository identity
 

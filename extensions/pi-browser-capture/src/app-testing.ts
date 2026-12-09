@@ -790,6 +790,7 @@ const appInspect = defineTool({
 		const { text, details } = await runAppInspect(params as AppInspectParams);
 		return { content: [{ type: "text" as const, text }], details };
 	},
+	exposure: "deferred",
 });
 
 // ---------------------------------------------------------------------------

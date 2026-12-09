@@ -25,7 +25,6 @@ import {
 import activityView, {
 	ACTIVITY_ENTRY_TYPE,
 	ACTIVITY_WIDGET_KEY,
-	buildVisibleStepRows,
 	classifyToolKind,
 	createCompactToolRenderer,
 	extractLiveThinkingFromMessage,
@@ -40,7 +39,6 @@ import activityView, {
 	renderActivityEntryLines,
 	renderActivityWidgetLines,
 } from "../extensions/activity-view/index.ts";
-import workPlan from "../extensions/work-plan/index.ts";
 
 const fakeTheme: any = {
 	fg: (_color: string, text: string) => text,
@@ -89,7 +87,6 @@ test("pure helpers: mode parsing, tool kind classification, and concise tool tit
 	assert.equal(classifyToolKind("grep"), "search");
 	assert.equal(classifyToolKind("subagent_run"), "agent");
 	assert.equal(classifyToolKind("browser_inspect"), "browser");
-	assert.equal(classifyToolKind("work_plan"), "plan");
 	assert.equal(classifyToolKind("custom_mcp_tool"), "tool");
 
 	assert.equal(formatToolTitle("bash", { command: "# comment\nnpm run test:docs\necho done" }), "npm run test:docs");
@@ -214,7 +211,6 @@ test("pure helpers: live subagent tree rendering for foreground and background s
 
 	const state = {
 		running: true,
-		steps: [],
 		tools: [
 			{
 				id: "sub-1",
@@ -269,7 +265,6 @@ test("pure helpers: live subagent tree rendering for foreground and background s
 	const overflowLines = renderActivityWidgetLines(
 		{
 			running: true,
-			steps: [],
 			tools: [
 				{
 					id: "sub-many",
@@ -289,20 +284,7 @@ test("pure helpers: live subagent tree rendering for foreground and background s
 	assert.equal(overflowLines.some((line) => line.includes("+2 more subagents")), true);
 });
 
-test("pure helpers: smart step windowing keeps active step visible and respects width truncation", () => {
-	const steps = Array.from({ length: 9 }, (_, i) => ({
-		id: i + 1,
-		title: `Step ${i + 1} with a long descriptive label for testing truncation`,
-		status: (i < 6 ? "done" : i === 6 ? "active" : "todo") as "done" | "active" | "todo",
-		blockedBy: i === 8 ? [7] : [],
-	}));
-
-	const { rows, hiddenAfter } = buildVisibleStepRows(steps, 7, 6);
-	assert.equal(rows[0].kind, "summary");
-	if (rows[0].kind === "summary") assert.equal(rows[0].count, 5);
-	assert.equal(rows.some((r) => r.kind === "step" && r.step.id === 7 && r.isActive), true);
-	assert.equal(hiddenAfter, 0);
-
+test("pure helpers: rolling tool tail respects width truncation", () => {
 	const tools = Array.from({ length: 10 }, (_, i) => ({
 		id: `t-${i + 1}`,
 		name: "bash",
@@ -311,12 +293,11 @@ test("pure helpers: smart step windowing keeps active step visible and respects 
 		status: (i === 9 ? "in_progress" : i === 7 ? "error" : "completed") as "in_progress" | "error" | "completed",
 	}));
 
-	const state = { running: true, steps, activeStepId: 7, tools };
+	const state = { running: true, tools };
 	assert.equal(formatWorkingMessage(state), "[execute] Run verification command number 10…");
 
 	const lines = renderActivityWidgetLines(state, fakeTheme, 50);
 	assert.match(lines[0], /^Activity: Run verification command number 10/);
-	assert.equal(lines.some((line) => line.includes("✓ 5 earlier steps done")), true);
 	assert.equal(lines.some((line) => line.includes("… 4 earlier tools")), true);
 	assert.equal(lines.some((line) => line.includes("✗ [execute] Run verification command number 8")), true);
 	assert.equal(lines.some((line) => line.includes("⋯ [execute] Run verification command number 10")), true);
@@ -434,7 +415,7 @@ test("createCompactToolRenderer hides collapsed calls, preserves lastComponent w
 	assert.match(verboseCall.render(80).join("\n"), /\$ echo verbose/);
 });
 
-test("real SDK: unified widget combines work_plan + rolling tool tail, persists summary, and /activity toggles cleanly", { timeout: 20000 }, async () => {
+test("real SDK: unified widget shows rolling tool tail, persists summary, and /activity toggles cleanly", { timeout: 20000 }, async () => {
 	resetActivityStateForTests();
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-sdk-")));
 	writeFileSync(join(dir, "sample.txt"), "hello world\n");
@@ -518,7 +499,7 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 			noPromptTemplates: true,
 			noThemes: true,
 			noContextFiles: true,
-			extensionFactories: [workPlan, activityView],
+			extensionFactories: [activityView],
 		});
 		await loader.reload();
 
@@ -533,28 +514,12 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 		}));
 		await session.bindExtensions({ uiContext: ui, onError: (error: any) => errors.push(error) });
 
-		// Capture widget snapshot during a multi-tool run (8 reads + work_plan)
+		// Capture widget snapshot during a multi-tool run (8 reads)
 		let midRunLines: string[] = [];
 		let turn = 0;
 		session.agent.streamFunction = (m: any) => {
 			turn++;
 			if (turn === 1) {
-				return completion(m, [
-					{
-						type: "toolCall",
-						id: "plan-1",
-						name: "work_plan",
-						arguments: {
-							action: "set",
-							items: [
-								{ title: "Inspect sample file", status: "active" },
-								{ title: "Summarize findings", status: "todo" },
-							],
-						},
-					},
-				]);
-			}
-			if (turn === 2) {
 				return completion(
 					m,
 					Array.from({ length: 8 }, (_, idx) => ({
@@ -565,32 +530,19 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 					})),
 				);
 			}
-			if (turn === 3) {
-				// Snapshot the unified widget right after tools finished, before final answer closes the run
-				const activeWidget = widgets.get(ACTIVITY_WIDGET_KEY);
-				if (activeWidget) {
-					midRunLines = activeWidget.render(80);
-				}
-				return completion(m, [
-					{
-						type: "toolCall",
-						id: "plan-2",
-						name: "work_plan",
-						arguments: { action: "complete", ids: [1, 2] },
-					},
-				]);
+			const activeWidget = widgets.get(ACTIVITY_WIDGET_KEY);
+			if (activeWidget) {
+				midRunLines = activeWidget.render(80);
 			}
 			return completion(m, [{ type: "text", text: "All done." }]);
 		};
 
 		await session.prompt("Inspect sample.txt");
 
-		// No duplicate standalone work-plan widget while unified activity widget is active
-		assert.equal(widgets.has("work-plan"), false);
-		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), true);
+		// Widget unmounts cleanly once run tools finish and no background jobs remain
+		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
 
-		// Mid-run widget had both work plan steps AND rolling tool tail (8 reads -> "… 2 earlier tools" + 6 visible)
-		assert.equal(midRunLines.some((line) => line.includes("Inspect sample file")), true);
+		// Mid-run widget had rolling tool tail (8 reads -> "… 2 earlier tools" + 6 visible)
 		assert.equal(midRunLines.some((line) => line.includes("… 2 earlier tools")), true);
 		assert.equal(midRunLines.filter((line) => line.includes("[read] sample.txt")).length, 6);
 		// Widget mounted once and updated via requestRender (no teardown/recreate churn per tool)
@@ -602,11 +554,10 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 		assert.equal(workingMessages.some((msg) => typeof msg === "string" && msg.includes("[read] sample.txt")), true);
 		assert.equal(workingMessages.at(-1), undefined);
 
-		// Persisted compact-activity entry appended with all 8 read tools (work_plan calls excluded from tool tail)
+		// Persisted compact-activity entry appended with all 8 read tools
 		const activityEntries = session.sessionManager.getEntries().filter((entry: any) => entry.customType === ACTIVITY_ENTRY_TYPE);
 		assert.equal(activityEntries.length, 1);
 		assert.equal(activityEntries[0].data.tools.length, 8);
-		assert.equal(activityEntries[0].data.steps.length, 2);
 
 		// Resolved tool renderer wraps built-in tools cleanly and leaves ask_user untouched
 		const resolvedBash = session.extensionRunner.resolveToolRenderers("bash", () => ({
@@ -619,7 +570,19 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 		}));
 		assert.equal(resolvedAskUser?.renderShell, undefined);
 
-		// Toggling /activity verbose hands widget ownership back to work-plan
+		// Keep a background job active to verify /activity verbose <-> compact widget mount toggling
+		publishBackgroundSubagentJobs([
+			{
+				id: "sub_toggle",
+				mode: "single",
+				status: "running",
+				label: "scout: toggle test",
+				startedAt: new Date().toISOString(),
+				children: [],
+			},
+		]);
+		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), true);
+
 		const activityCmd = session.extensionRunner.getCommand("activity");
 		assert.ok(activityCmd);
 		await activityCmd.handler("verbose", {
@@ -630,9 +593,7 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 			ui,
 		} as any);
 		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
-		assert.equal(widgets.has("work-plan"), true);
 
-		// Toggling back to compact reclaims unified widget ownership cleanly
 		await activityCmd.handler("compact", {
 			cwd: dir,
 			hasUI: true,
@@ -641,7 +602,6 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 			ui,
 		} as any);
 		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), true);
-		assert.equal(widgets.has("work-plan"), false);
 
 		// Switching model to antigravity yields widget cleanly
 		await session.extensionRunner.emit({
@@ -651,7 +611,6 @@ test("real SDK: unified widget combines work_plan + rolling tool tail, persists 
 			source: "set",
 		});
 		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
-		assert.equal(widgets.has("work-plan"), false);
 		assert.deepEqual(errors, []);
 	} finally {
 		if (session) {

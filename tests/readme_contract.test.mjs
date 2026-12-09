@@ -51,13 +51,10 @@ test("README names every bundled agent role", () => {
   }
 });
 
-test("README links every bundled skill and saved workflow", () => {
+test("README links every bundled skill", () => {
   for (const entry of readdirSync(join(root, "skills"), { withFileTypes: true })) {
     if (entry.isDirectory() && existsSync(join(root, "skills", entry.name, "SKILL.md"))) {
       assert.ok(documented(`skills/${entry.name}`), `Missing README skill: ${entry.name}`);
     }
-  }
-  for (const name of readdirSync(join(root, "workflows"))) {
-    if (name.endsWith(".js")) assert.ok(documented(`workflows/${name}`), `Missing README workflow: ${name}`);
   }
 });

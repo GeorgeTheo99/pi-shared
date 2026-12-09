@@ -193,4 +193,4 @@ def test_check_deps_reports_real_checkout_state():
     result = subprocess.run([str(SHARED_ROOT / "bin" / "pi-shared-check-deps")], capture_output=True, text=True)
     if result.returncode != 0:
         pytest.skip(f"extension deps not installed in this checkout:\n{result.stderr}")
-    assert "ok    integration-bundles -> yaml" in result.stdout
+    assert "ok    pi-browser-capture -> playwright" in result.stdout

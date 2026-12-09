@@ -21,8 +21,6 @@ function ui(selections: (string | undefined)[] = [], inputs: (string | undefined
   } as any };
 }
 const signal = () => new AbortController().signal;
-const codeIntel = 'TypeScript/JavaScript code intelligence';
-const verify = 'Declare a verification command (do not execute it)';
 const initKb = 'Prepare a private metadata layout (no books downloaded)';
 const defaultKb = 'Use the configured/default machine-local location';
 const apply = 'Review and create the missing configuration';
@@ -36,7 +34,7 @@ test('all capability IDs have slash completions and menu entries; no startup pro
   assert.equal(command.getArgumentCompletions('not-a-capability'), null);
   const mock = ui([undefined]);
   await command.handler('', { ...mock.ctx, mode: 'tui', isIdle: () => true });
-  assert.equal(mock.menus[0].length, 11);
+  assert.equal(mock.menus[0].length, 10);
   for (const item of CAPABILITIES) assert.ok(mock.menus[0].includes(item.label));
   assert.equal(mock.notices.length, 0);
 });
@@ -100,8 +98,8 @@ test('all option flows terminate on cancellation without backend invocation', as
     ['search', [undefined], []], ['search', ['Local Brave-backed search'], [undefined]],
     ['search', ['Local Brave-backed search'], ['/private/brave', undefined]],
     ['search', ['Connect an existing compatible search endpoint'], ['https://search.example/mcp', undefined]],
-    ['browser', [undefined], []], ['mcp', [undefined], []], ['development', [undefined], []], ['development', [verify], ['npm', undefined]],
-    ['development', [verify], ['npm', '[]', undefined]], ['knowledge', [undefined], []], ['knowledge', [initKb, undefined], []],
+    ['browser', [undefined], []], ['mcp', [undefined], []],
+    ['knowledge', [undefined], []], ['knowledge', [initKb, undefined], []],
     ['knowledge', [initKb, 'Choose a custom absolute location'], [undefined]], ['models', [undefined], []],
   ];
   for (const [id, selections, inputs] of cases) {
@@ -113,33 +111,18 @@ test('all option flows terminate on cancellation without backend invocation', as
   assert.equal(await collectCapabilityOptions(ui().ctx, 'documents', aborted.signal), undefined);
 });
 
-test('development requires project trust and explicit verification argv/source paths', async () => {
-  const mock = ui([verify], ['npm', '["run","typecheck"]', '["src","package.json"]']);
-  assert.deepEqual(await collectCapabilityOptions(mock.ctx, 'development', signal()), {
-    mode: 'verification', command: 'npm', args: ['run', 'typecheck'], inputs: ['src', 'package.json'],
-  });
-  const untrusted = ui([codeIntel]); untrusted.ctx.isProjectTrusted = () => false;
-  await assert.rejects(collectCapabilityOptions(untrusted.ctx, 'development', signal()), /project trust/);
-  for (const args of ['echo command', '{}', '[1]', '["line\\nbreak"]']) {
-    await assert.rejects(collectCapabilityOptions(ui([verify], ['node', args, '["src"]']).ctx, 'development', signal()), /JSON array/);
-  }
-  await assert.rejects(collectCapabilityOptions(ui([verify], ['node', '[]', '[]']).ctx, 'development', signal()), /nonempty/);
-});
-
 test('safe scaffold uses the exact approval digest and never auto-checks', async () => {
-  for (const id of ['development', 'knowledge'] as const) {
-    const mock = ui(id === 'development' ? [codeIntel, apply] : [initKb, defaultKb, apply], [], true);
-    const calls: any[] = [];
-    await runCapabilityWizard(mock.ctx, id, async (action, options, extra) => {
-      calls.push([action, options, extra]); return { ...report(id, action), planId: 'b'.repeat(64), actions: ['Create missing config'] };
-    });
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1][0], 'apply');
-    assert.deepEqual(calls[1][2], ['--yes', '--expected-plan', 'b'.repeat(64)]);
-    assert.deepEqual(calls[0][1], calls[1][1]);
-    assert.match(mock.confirmations[0], /Existing files will not be overwritten/);
-    assert.match(mock.confirmations[0], /no project or verification trust is granted/);
-  }
+  const mock = ui([initKb, defaultKb, apply], [], true);
+  const calls: any[] = [];
+  await runCapabilityWizard(mock.ctx, 'knowledge', async (action, options, extra) => {
+    calls.push([action, options, extra]); return { ...report('knowledge', action), planId: 'b'.repeat(64), actions: ['Create missing config'] };
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][0], 'apply');
+  assert.deepEqual(calls[1][2], ['--yes', '--expected-plan', 'b'.repeat(64)]);
+  assert.deepEqual(calls[0][1], calls[1][1]);
+  assert.match(mock.confirmations[0], /Existing files will not be overwritten/);
+  assert.match(mock.confirmations[0], /no project trust is granted/);
 });
 
 test('MCP migration requires exact approval and describes settings changes and restart', async () => {
@@ -163,16 +146,14 @@ test('MCP migration requires exact approval and describes settings changes and r
   assert.deepEqual(calls, [['plan', {mode: 'migrate'}], ['check', {}]]);
 });
 
-test('declined approval, shutdown and lost project trust cannot create files', async () => {
-  for (const variant of ['declined', 'aborted', 'trust-changed']) {
-    const controller = new AbortController(); const mock = ui([codeIntel, apply]); let calls = 0;
+test('declined approval and shutdown cannot create files', async () => {
+  for (const variant of ['declined', 'aborted']) {
+    const controller = new AbortController(); const mock = ui([initKb, defaultKb, apply]); let calls = 0;
     mock.ctx.ui.confirm = async () => {
       if (variant === 'aborted') controller.abort();
-      if (variant === 'trust-changed') mock.ctx.isProjectTrusted = () => false;
       return variant !== 'declined';
     };
-    const operation = runCapabilityWizard(mock.ctx, 'development', async action => { calls++; return { ...report('development', action), planId: 'a'.repeat(64) }; }, controller.signal);
-    if (variant === 'trust-changed') await assert.rejects(operation, /trust changed/); else await operation;
+    await runCapabilityWizard(mock.ctx, 'knowledge', async action => { calls++; return { ...report('knowledge', action), planId: 'a'.repeat(64) }; }, controller.signal);
     assert.equal(calls, 1);
   }
 });

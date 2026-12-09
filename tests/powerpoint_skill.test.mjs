@@ -28,7 +28,7 @@ test("only powerpoint is registered for local PowerPoint work", () => {
 test("powerpoint keeps PptxGenJS and mandatory preview guidance", () => {
   const skill = readFileSync(join(skillDir, "SKILL.md"), "utf8");
   assert.match(skill, /PptxGenJS/);
-  assert.match(skill, /Use `pptx_preview`[^\n]*This is mandatory/);
+  assert.match(skill, /soffice --headless --convert-to pdf[^\n]*pdftoppm -png[^\n]*This is mandatory/);
   assert.match(skill, /Do not use it for Google Slides URLs/);
 });
 

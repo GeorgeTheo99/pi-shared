@@ -27,13 +27,13 @@ try {
 	extension({ registerTool: (definition) => { tools.set(definition.name, definition); }, registerCommand() {}, on: (event, callback) => events.set(event, callback), events: { on: () => () => undefined } });
 	const promptEvent = (selectedTools) => ({ systemPrompt: "fixture", systemPromptOptions: { cwd: root, selectedTools } });
 	const singlePrompt = await events.get("before_agent_start")(promptEvent(["subagent_run"]), context);
-	assert.match(singlePrompt.systemPrompt, /subagent_run/);
+	assert.match(singlePrompt.systemPrompt, /Subagents available:/);
 	assert.doesNotMatch(singlePrompt.systemPrompt, /subagent_parallel|subagent_chain|subagent_interactive|subagent_worktree|wait_for_jobs/);
 	for (const selected of [[], ["subagent_status"], ["subagent_cancel"]]) {
 		assert.equal(await events.get("before_agent_start")(promptEvent(selected), context), undefined);
 	}
 	const worktreePrompt = await events.get("before_agent_start")(promptEvent(["subagent_worktree"]), context);
-	assert.match(worktreePrompt.systemPrompt, /subagent_worktree/);
+	assert.match(worktreePrompt.systemPrompt, /Subagents available:/);
 	assert.doesNotMatch(worktreePrompt.systemPrompt, /subagent_run|subagent_parallel|subagent_chain|subagent_interactive|wait_for_jobs/);
 	let invocations = 0;
 	let outcome = "completed";
