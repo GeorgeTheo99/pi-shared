@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { ai, dependency, loopCall, sdk, sourceModule } from "./fixtures/job_tools_sdk.mjs";
+import { ai, dependency, loopCall, root as sdkRoot, sdk, sourceModule } from "./fixtures/job_tools_sdk.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const secret = "contract-private-command-prompt-answer";
@@ -43,6 +43,11 @@ const validate = (tool: any, args: unknown) => ai.validateToolArguments(tool, { 
 const call = (name: string, args: any) => tools.get(name).execute("fixture", args, undefined, undefined, ctx);
 const wire = (value: any) => JSON.parse(JSON.stringify(value));
 const fallbackTools = new Set(["subagent_run", "subagent_parallel", "subagent_chain", "subagent_worktree"]);
+const sdkVersion = JSON.parse(fs.readFileSync(path.join(sdkRoot, "package.json"), "utf8")).version.split(".").map(Number);
+const sdkAtLeast = (...wanted: number[]) => {
+	for (const [index, part] of wanted.entries()) if (sdkVersion[index] !== part) return sdkVersion[index] > part;
+	return true;
+};
 
 // No personal profiles/configuration, child invocations, credentials, or model requests.
 test.before(async () => {
@@ -326,8 +331,14 @@ test("Anthropic public stream serializes tools before any network call", async (
 			assert.equal(serialized.strict, isStrict ? true : undefined, tool.name);
 			// Installed Anthropic fallback intentionally sends only these root
 			// keys. Closed-object enforcement still happens locally for every call.
+			// Pi 1.5.1 keeps root $defs/definitions (#9557); Pi 1.6.0 also forwards
+			// root additionalProperties so the model sees extra arguments are forbidden (#12067).
+			const { additionalProperties, $defs, definitions } = tool.parameters;
 			const expected = isStrict ? strict.makeStrictJsonSchema(tool.parameters) : {
 				type: "object", properties: tool.parameters.properties, required: tool.parameters.required ?? [],
+				...(sdkAtLeast(1, 6, 0) && additionalProperties !== undefined ? { additionalProperties } : {}),
+				...(sdkAtLeast(1, 5, 1) && $defs !== undefined ? { $defs } : {}),
+				...(sdkAtLeast(1, 5, 1) && definitions !== undefined ? { definitions } : {}),
 			};
 			assert.deepEqual(serialized.input_schema, wire(expected), tool.name);
 		}

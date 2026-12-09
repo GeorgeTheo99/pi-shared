@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -12,7 +12,9 @@ import { resolveKnowledgeRoot } from "../extensions/software-kb/paths.ts";
 
 const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 function fixture(t: any) {
-  const root = mkdtempSync(join(tmpdir(), "software-kb-"));
+  // Pi >= 1.5.1 imports extensions by real path, so the package fallback reports
+  // canonical paths (macOS tmpdir /var is a symlink to /private/var).
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "software-kb-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const kb = join(root, "knowledge/software-engineering");
   mkdirSync(join(kb, "corpus/pdf-downloads"), { recursive: true });
