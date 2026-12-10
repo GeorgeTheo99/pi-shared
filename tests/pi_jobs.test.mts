@@ -59,8 +59,7 @@ async function fakeServer(t: any, options: { apiVersion?: number; preview?: bool
 		if (url.pathname === "/api/runs/10/approve") return send(200, { ...waiting, status: "queued" });
 		if (url.pathname === "/api/runs/10/cancel") return send(200, { ...waiting, status: "canceled" });
 		if (url.pathname === "/api/runs/9/ship" || url.pathname === "/api/runs/9/release") {
-			const releases = Boolean(jobs.get(1)?.releaseInstructions);
-			return send(200, { ...run, id: 11, status: "queued", mode: releases ? "release" : "ship", followUpOf: 9 });
+			return send(200, { ...run, id: 11, status: "queued", mode: "release", followUpOf: 9 });
 		}
 		// Servers from 0.9.0 preview a release; older ones don't have the route.
 		if (url.pathname === "/api/runs/9/release-preview" && options.preview) {
@@ -301,17 +300,16 @@ test("watch commands and approval round-trip; waiting runs are approved or dismi
 	await assert.rejects(call(tools, "jobs_approve", { runId: 10, decision: "approve" }, ctx(checkout)), /not available to subagents/);
 });
 
-test("ship commands round-trip; jobs_ship needs a ship command and an interactive confirmation, even with auto-approve", async (t) => {
+test("jobs_ship needs releaseInstructions and an interactive confirmation, even with auto-approve", async (t) => {
 	const server = await fakeServer(t);
 	const { tools, checkout } = await load(t, { PI_JOBS_URL: `http://127.0.0.1:${server.port}`, PI_JOBS_TOKEN: TOKEN, PI_JOBS_RUN_ID: undefined, PI_SUBAGENT_DEPTH: undefined, PI_JOBS_AUTO_APPROVE: "1" });
 	await call(tools, "jobs_create", { name: "Release", prompt: "P" }, ctx(checkout));
-	await assert.rejects(call(tools, "jobs_ship", { runId: 9 }, ctx(checkout, { hasUI: true, ui: { confirm: async () => true } })), /has no release instructions or ship command/);
+	await assert.rejects(call(tools, "jobs_ship", { runId: 9 }, ctx(checkout, { hasUI: true, ui: { confirm: async () => true } })), /has no release instructions/);
 
-	const updated = await call(tools, "jobs_update", { jobId: 1, shipCommand: "scripts/ship.sh" }, ctx(checkout));
-	assert.equal(updated.structuredContent.data.job.shipCommand, "scripts/ship.sh");
+	const updated = await call(tools, "jobs_update", { jobId: 1, releaseInstructions: "Run scripts/ship.sh" }, ctx(checkout));
+	assert.equal(updated.structuredContent.data.job.releaseInstructions, "Run scripts/ship.sh");
 	await call(tools, "jobs_update", { jobId: 1, name: "Release 2" }, ctx(checkout));
-	assert.equal(server.received.filter((r) => r.method === "PUT").at(-1)!.body.shipCommand, "scripts/ship.sh", "updates keep it");
-	assert.match((await call(tools, "jobs_list", { jobId: 1 }, ctx(checkout))).content[0].text, /Ship command \(only when the owner releases an item/);
+	assert.equal(server.received.filter((r) => r.method === "PUT").at(-1)!.body.releaseInstructions, "Run scripts/ship.sh", "updates keep it");
 
 	await assert.rejects(call(tools, "jobs_ship", { runId: 9 }, ctx(checkout)), /needs the user's confirmation in an interactive session/);
 	const prompts: string[] = [];
@@ -321,8 +319,8 @@ test("ship commands round-trip; jobs_ship needs a ship command and an interactiv
 	assert.match(prompts[0]!, /scripts\/ship\.sh/);
 	assert.ok(!server.received.some((r) => r.path === "/api/runs/9/ship"));
 	const shipped = await call(tools, "jobs_ship", { runId: 9 }, ctx(checkout, ui(true)));
-	assert.equal(shipped.structuredContent.data.run.mode, "ship");
-	assert.match(shipped.content[0].text, /Run #11 of job #1 \(ship\): queued/);
+	assert.equal(shipped.structuredContent.data.run.mode, "release");
+	assert.match(shipped.content[0].text, /Run #11 of job #1 \(release, pi\): queued/);
 	process.env.PI_SUBAGENT_DEPTH = "1";
 	await assert.rejects(call(tools, "jobs_ship", { runId: 9 }, ctx(checkout, ui(true))), /not available to subagents/);
 });

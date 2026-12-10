@@ -138,8 +138,6 @@ interface Job {
 	/** Absent on servers from before watch commands and approval. */
 	watchCommand?: string | null;
 	approveRuns?: boolean;
-	/** Absent on servers from before Ship (pi-jobs 0.6.0). */
-	shipCommand?: string | null;
 	/** Absent on servers from before agent releases (pi-jobs 0.8.0). */
 	releaseInstructions?: string | null;
 	autoRelease?: boolean;
@@ -155,7 +153,7 @@ interface Run {
 	trigger: string;
 	status: string;
 	agent: string;
-	/** "change", "ask", "ship" or "release"; absent on older servers. */
+	/** "change", "ask", "propose", "command" or "release"; absent on older servers. */
 	mode?: string;
 	followUpOf?: number | null;
 	itemId?: number;
@@ -174,7 +172,7 @@ const jobSchema = Type.Object({
 	agent: Type.String(), schedule: Type.String({ type: ["string", "null"] }), nextRunAt: Type.String({ type: ["string", "null"] }),
 	webhook: Type.Boolean(), timeoutMinutes: Type.Integer(), checkCommand: Type.String({ type: ["string", "null"] }),
 	pushBranch: Type.Boolean(), watchCommand: Type.String({ type: ["string", "null"] }), approveRuns: Type.Boolean(),
-	shipCommand: Type.String({ type: ["string", "null"] }), releaseInstructions: Type.String({ type: ["string", "null"] }),
+	releaseInstructions: Type.String({ type: ["string", "null"] }),
 	autoRelease: Type.Boolean(), verifyCommand: Type.String({ type: ["string", "null"] }),
 	enabled: Type.Boolean(), lastRunStatus: Type.String({ type: ["string", "null"] }), url: Type.String(),
 }, { additionalProperties: false });
@@ -192,7 +190,7 @@ const jobData = (client: PiJobsClient, job: Job) => ({
 	id: job.id, name: job.name, repoPath: job.repoPath, baseRef: job.baseRef, prompt: job.prompt, agent: job.effectiveAgent,
 	schedule: job.schedule, nextRunAt: job.nextRunAt, webhook: job.webhookToken !== null, timeoutMinutes: job.timeoutMinutes,
 	checkCommand: job.checkCommand, pushBranch: job.pushBranch, watchCommand: job.watchCommand ?? null, approveRuns: job.approveRuns ?? false,
-	shipCommand: job.shipCommand ?? null, releaseInstructions: job.releaseInstructions ?? null, autoRelease: job.autoRelease ?? false,
+	releaseInstructions: job.releaseInstructions ?? null, autoRelease: job.autoRelease ?? false,
 	verifyCommand: job.verifyCommand ?? null,
 	enabled: job.enabled, lastRunStatus: job.lastRun?.status ?? null,
 	url: client.link(`/jobs/${job.id}`),
@@ -210,7 +208,7 @@ function jobLine(client: PiJobsClient, job: Job): string {
 		job.webhookToken ? "webhook" : null,
 		job.watchCommand ? "watch" : null,
 	].filter(Boolean).join(", ") || "manual only";
-	const releases = job.releaseInstructions || job.shipCommand ? (job.autoRelease ? ", releases automatically" : ", releases when approved") : "";
+	const releases = job.releaseInstructions ? (job.autoRelease ? ", releases automatically" : ", releases when approved") : "";
 	const approval = `${job.approveRuns ? ", approve before running" : ""}${releases}`;
 	const last = job.lastRun ? `last run #${job.lastRun.id} ${job.lastRun.status}` : "never run";
 	return `#${job.id} ${job.name}${job.enabled ? "" : " [paused]"}: ${job.repoPath} @ ${job.baseRef}, ${job.effectiveAgent}, ${triggers}${approval}; ${last}. ${client.link(`/jobs/${job.id}`)}`;
@@ -223,7 +221,6 @@ function jobDetail(client: PiJobsClient, job: Job): string {
 		...(job.watchCommand ? [`Watch command (on each scheduled time, instead of the agent): ${job.watchCommand}`] : []),
 		...(job.releaseInstructions ? [`Release instructions (the agent follows them, and may push, when ${job.autoRelease ? "a run succeeds with changes, automatically" : "the owner releases an item with jobs_ship or the UI"}):`, job.releaseInstructions] : []),
 		...(job.verifyCommand ? [`Verify command (must pass after a release): ${job.verifyCommand}`] : []),
-		...(job.shipCommand ? [`Ship command (${job.autoRelease ? "runs automatically when a run succeeds with changes" : "only when the owner releases an item, with jobs_ship or the UI"}): ${job.shipCommand}`] : []),
 		...(job.webhookToken ? [`Webhook: POST ${client.link(job.webhookPath)} with "Authorization: Bearer <job webhook token>" (shown on the job page).`] : []),
 		"Instructions:",
 		job.prompt,
@@ -233,7 +230,7 @@ function jobDetail(client: PiJobsClient, job: Job): string {
 function runLine(client: PiJobsClient, run: Run): string {
 	const outcome = run.branch ? `${run.commits ?? 0} commit(s) on ${run.branch}${run.pushedTo ? ` (pushed to ${run.pushedTo})` : ""}` : run.status === "succeeded" ? "no changes" : (run.error ?? "");
 	const check = run.checkStatus ? `, check ${run.checkStatus}` : "";
-	const kind = run.mode === "ship" ? "ship" : run.mode === "release" ? `release, ${run.agent}` : `${run.trigger}, ${run.agent}`;
+	const kind = run.mode === "release" ? `release, ${run.agent}` : `${run.trigger}, ${run.agent}`;
 	return `Run #${run.id} of job #${run.jobId} (${kind}): ${run.status}${check}${outcome ? `; ${outcome}` : ""}. ${client.link(`/runs/${run.id}`)}`;
 }
 
@@ -292,7 +289,7 @@ const declined = (what: string) => ({ content: text(`The user declined; the ${wh
 
 const jobFields = {
 	name: Type.Optional(Type.String({ minLength: 1, maxLength: 80, description: "Short job name, e.g. \"Gateway model check\"." })),
-	prompt: Type.Optional(Type.String({ minLength: 1, description: "Complete, self-contained instructions for the unattended agent: what to check or change, how to verify it, and what to leave alone. It runs in a fresh worktree with no memory of this conversation." })),
+	prompt: Type.Optional(Type.String({ minLength: 1, description: "Brief, goal-oriented instructions for the unattended agent (aim for 5-10 lines): the goal, hard boundaries (what not to touch), and pointers to repository docs or scripts (AGENTS.md, docs/, scripts/) instead of pasting runbooks inline. Runs in a fresh worktree at baseRef." })),
 	schedule: Type.Optional(Type.String({ description: "Five-field cron expression in the server's local time, e.g. \"0 6 * * *\" (daily 06:00) or \"0 9 * * 1-5\" (weekdays 09:00). Empty string removes the schedule." })),
 	agent: Type.Optional(Type.String({ minLength: 1, description: "Agent to run: pi, claude, codex, \"pi:<alias>\" for Pi on one of the server's model aliases (jobs_list shows them; \"pi:claude\" is the Claude bridge), or an agent added in the server's Settings. \"default\" follows the server's default agent." })),
 	baseRef: Type.Optional(Type.String({ description: "Branch runs start from (its pushed tip on origin). Default main." })),
@@ -300,12 +297,11 @@ const jobFields = {
 	timeoutMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1440, description: "Run time limit. Default 30." })),
 	webhook: Type.Optional(Type.Boolean({ description: "Let other services start runs by POSTing to the job's webhook URL. The body becomes {{payload}} in the instructions." })),
 	pushBranch: Type.Optional(Type.Boolean({ description: "Push a succeeded run's branch to the repository's origin so other machines can fetch it." })),
-	watchCommand: Type.Optional(Type.String({ description: "Shell command run in the repository on each scheduled time instead of the agent. Each JSON line it prints with an \"id\" not seen before starts one run with that line as {{payload}}. For sources that can't send webhooks. Empty string removes it." })),
+	watchCommand: Type.Optional(Type.String({ description: "Shell command (prefer a versioned repo script, e.g. \"node scripts/watch.mjs\") run in a clean detached checkout of baseRef on each scheduled time instead of the agent. Each JSON line it prints with an \"id\" not seen before starts one run with that line as {{payload}}. Empty string removes it." })),
 	approveRuns: Type.Optional(Type.Boolean({ description: "Runs from the schedule, webhook or watch wait as Needs approval until approved with jobs_approve or in the UI. Manual runs start right away." })),
-	shipCommand: Type.Optional(Type.String({ description: "The repository's own merge/release/deploy command, e.g. \"scripts/ship.sh\". It runs only when the owner ships a finished item (jobs_ship or Ship in the UI), in a checkout of the item's result with PI_JOBS_SHIP_COMMIT, PI_JOBS_SHIP_BRANCH, PI_JOBS_BASE_REF and PI_JOBS_REPO set; it should fail closed before anything irreversible. Empty string removes it. Needs pi-jobs 0.6.0." })),
-	releaseInstructions: Type.Optional(Type.String({ description: "How the job's agent releases a finished item when the owner approves it (jobs_ship or Approve & release in the UI): in that run only it may merge, push, deploy and publish. Say how the repository releases, or point to its AGENTS.md, e.g. \"Release the way AGENTS.md says, then check /api/health\". Use this or shipCommand, not both. Empty string removes it. Needs pi-jobs 0.8.0." })),
-	autoRelease: Type.Optional(Type.Boolean({ description: "Release a run at once, without the owner's approval, when its check passed and its report says the work was implemented or fixed. Needs releaseInstructions or shipCommand, and a checkCommand (pi-jobs 0.9.0). Default off." })),
-	verifyCommand: Type.Optional(Type.String({ description: "Shell command run after a release (a health check, say); the release fails unless it exits 0. Needs releaseInstructions or shipCommand. Empty string removes it. Needs pi-jobs 0.9.0." })),
+	releaseInstructions: Type.Optional(Type.String({ description: "How the job's agent releases a finished item when the owner approves it (jobs_ship or Approve & release in the UI): in that run only it may merge, push, deploy and publish. Keep it brief and point to AGENTS.md or a repo release script, e.g. \"Release the way AGENTS.md says, or run scripts/release.sh\". Empty string removes it." })),
+	autoRelease: Type.Optional(Type.Boolean({ description: "Release a run at once, without the owner's approval, when its check passed and its verdict is implemented or fixed. Needs releaseInstructions, checkCommand and verifyCommand. Default off." })),
+	verifyCommand: Type.Optional(Type.String({ description: "Shell command run after a release (a live health/status check); the release fails unless it exits 0. Needs releaseInstructions. Empty string removes it." })),
 	enabled: Type.Optional(Type.Boolean({ description: "false pauses the schedule, webhook and watch." })),
 	repo: Type.Optional(Type.String({ description: "Local checkout the job is for. Default: the session's working directory." })),
 	serverRepoPath: Type.Optional(Type.String({ description: "Absolute path of the checkout on the pi-jobs server. Only needed when the server can't match repo by its git remotes." })),
@@ -313,7 +309,7 @@ const jobFields = {
 
 interface JobChanges {
 	name?: string; prompt?: string; schedule?: string; agent?: string; baseRef?: string; checkCommand?: string;
-	timeoutMinutes?: number; webhook?: boolean; pushBranch?: boolean; watchCommand?: string; approveRuns?: boolean; shipCommand?: string;
+	timeoutMinutes?: number; webhook?: boolean; pushBranch?: boolean; watchCommand?: string; approveRuns?: boolean;
 	releaseInstructions?: string; autoRelease?: boolean; verifyCommand?: string; enabled?: boolean;
 	repo?: string; serverRepoPath?: string;
 }
@@ -335,7 +331,6 @@ async function buildDraft(client: PiJobsClient, ctx: ExtensionContext, changes: 
 		pushBranch: changes.pushBranch ?? existing?.pushBranch ?? false,
 		watchCommand: changes.watchCommand ?? existing?.watchCommand ?? "",
 		approveRuns: changes.approveRuns ?? existing?.approveRuns ?? false,
-		shipCommand: changes.shipCommand ?? existing?.shipCommand ?? "",
 		releaseInstructions: changes.releaseInstructions ?? existing?.releaseInstructions ?? "",
 		autoRelease: changes.autoRelease ?? existing?.autoRelease ?? false,
 		verifyCommand: changes.verifyCommand ?? existing?.verifyCommand ?? "",
@@ -370,7 +365,7 @@ function boundDialog(body: string): string {
 const DRAFT_LABELS: Record<keyof Draft, string> = {
 	name: "Name", repoPath: "Repository", baseRef: "Base branch", prompt: "Instructions", agent: "Agent", schedule: "Schedule",
 	webhookEnabled: "Webhook", timeoutMinutes: "Timeout (min)", checkCommand: "Check", pushBranch: "Push branch", watchCommand: "Watch",
-	approveRuns: "Approve automatic runs first", shipCommand: "Ship", releaseInstructions: "Release instructions",
+	approveRuns: "Approve automatic runs first", releaseInstructions: "Release instructions",
 	autoRelease: "Release automatically after each run that succeeds with changes", verifyCommand: "Verify", enabled: "Enabled",
 };
 
@@ -403,7 +398,6 @@ function describeDraft(draft: Draft): string {
 		...(draft.watchCommand ? [`Watch: ${draft.watchCommand}`] : []),
 		...(draft.approveRuns ? ["Runs from the schedule, webhook or watch wait for approval"] : []),
 		...(draft.releaseInstructions ? [`Release (the agent may push, ${draft.autoRelease ? "automatically after each run that succeeds with changes" : "only when the owner releases an item"}): ${excerpt(draft.releaseInstructions)}`] : []),
-		...(draft.shipCommand ? [`Ship (${draft.autoRelease ? "automatically after each run that succeeds with changes" : "only when the owner releases an item"}): ${draft.shipCommand}`] : []),
 		`Instructions: ${excerpt(draft.prompt)}`,
 	].join("\n");
 }
@@ -425,8 +419,8 @@ export default function piJobs(pi: ExtensionAPI) {
 		description: "List scheduled/webhook coding-agent jobs on the pi-jobs server, or show one job with its full instructions.",
 		promptSnippet: "jobs_list / jobs_create / jobs_update / jobs_run / jobs_runs / jobs_approve / jobs_ship to schedule, inspect, approve and release unattended coding-agent jobs (pi-jobs)",
 		promptGuidelines: [
-			"Use the jobs_* tools when the user wants recurring, scheduled or event-triggered (webhook) coding work, e.g. \"every morning check for new models\" or \"fix bugs as they are filed\". Jobs run unattended on the pi-jobs server in a fresh git worktree and leave changes on a branch, like a pull request; they never merge or deploy by themselves. A job with releaseInstructions (its agent releases the item the repository's way) or a shipCommand (the repository's own script) can release a finished item when the user asks: use jobs_ship, which the user confirms. autoRelease releases without asking; set it only when the user asks for it.",
-			"Before jobs_create, ground the job in the repository: learn its layout, AGENTS.md and real test command, then write self-contained instructions and a checkCommand. Offer jobs_run to try the job once before relying on its schedule.",
+			"Use the jobs_* tools when the user wants recurring, scheduled or event-triggered (webhook/watch) coding work, e.g. \"every morning check for new models\" or \"fix bugs as they are filed\". Jobs run unattended on the pi-jobs server in a fresh git worktree and leave changes on a branch, like a pull request; they never merge or deploy by themselves. A job with releaseInstructions (its agent merges, pushes, deploys or runs the repository's release script) can release a finished item when the user asks: use jobs_ship, which always confirms. autoRelease releases without asking once checkCommand and verifyCommand pass; set it only when the user asks for it.",
+			"Keep job prompts brief (5-10 lines): inspect the repository first (AGENTS.md, scripts, real test command), put durable runbooks or multi-line watch logic into versioned repository files rather than inline job fields, and write only the goal, hard boundaries, and checkCommand. Offer jobs_run to try the job once before relying on its schedule.",
 		],
 		parameters: Type.Object({ jobId: Type.Optional(Type.Integer({ minimum: 1, description: "Show this job in full." })) }, { additionalProperties: false }),
 		async execute(_id, args, signal) {
@@ -520,18 +514,15 @@ export default function piJobs(pi: ExtensionAPI) {
 		...TOOL_DEFAULTS,
 		name: "jobs_ship",
 		label: "Release Item",
-		description: "Release (ship) a finished pi-jobs item, like merging an approved pull request: the job's agent follows its releaseInstructions and may merge, push, deploy and publish, or its shipCommand runs, on the item's newest result. Only for jobs with either, once the item's work succeeded. It may do things that can't be undone, so it always needs the user's confirmation in an interactive session, even with PI_JOBS_AUTO_APPROVE. Returns immediately; follow it with jobs_runs. If it fails, the next follow-up on the item gets its output.",
+		description: "Release (ship) a finished pi-jobs item, like merging an approved pull request: the job's agent follows its releaseInstructions and may merge, push, deploy and publish on the item's newest result. Only for jobs with releaseInstructions, once the item's work succeeded. It may do things that can't be undone, so it always needs the user's confirmation in an interactive session, even with PI_JOBS_AUTO_APPROVE. Returns immediately; follow it with jobs_runs. If it fails, the next follow-up on the item gets its output.",
 		parameters: Type.Object({ runId: Type.Integer({ minimum: 1, description: "Any run of the item to ship." }) }, { additionalProperties: false }),
 		async execute(_id, args, signal, _update, ctx) {
 			refuseSubagents();
 			const run: Run = await client.request("GET", `/api/runs/${args.runId}`, undefined, signal);
 			const job: Job = await client.request("GET", `/api/jobs/${run.jobId}`, undefined, signal);
-			if (!job.releaseInstructions && !job.shipCommand) throw new PiJobsError(`Job #${job.id} has no release instructions or ship command; set releaseInstructions or shipCommand with jobs_update first.`);
+			if (!job.releaseInstructions) throw new PiJobsError(`Job #${job.id} has no release instructions; set releaseInstructions with jobs_update first.`);
 			if (!ctx.hasUI) throw new PiJobsError("Releasing needs the user's confirmation in an interactive session; release from the pi-jobs UI instead.");
-			const how = job.releaseInstructions
-				? `The job's agent (${job.effectiveAgent}) follows its release instructions:\n${excerpt(job.releaseInstructions)}`
-				: `Runs:\n${job.shipCommand}`;
-			// pi-jobs 0.9.0 says exactly what would go out, and refuses if the item moves on before it starts.
+			const how = `The job's agent (${job.effectiveAgent}) follows its release instructions:\n${excerpt(job.releaseInstructions)}`;
 			const preview: ReleasePreview | null = await client.request("GET", `/api/runs/${run.id}/release-preview`, undefined, signal).catch(() => null);
 			const facts = preview ? `\n\n${previewLines(preview).join("\n")}` : "";
 			const summary = `${runLine(client, run)}\nIt may merge, push, deploy or publish, and may not be undoable.${facts}\n\nOn this item's newest result, as the server's owner, with their credentials. ${how}`;
@@ -541,7 +532,7 @@ export default function piJobs(pi: ExtensionAPI) {
 			const shipped: Run = preview
 				? await client.request("POST", `/api/runs/${run.id}/release`, { expectedHead: preview.head }, signal)
 				: await client.request("POST", `/api/runs/${run.id}/ship`, {}, signal);
-			return { content: text(`Started ${shipped.mode === "release" ? "release" : "ship"} run #${shipped.id}.\n${fence(runLine(client, shipped))}`), details: { run: runData(client, shipped) } };
+			return { content: text(`Started release run #${shipped.id}.\n${fence(runLine(client, shipped))}`), details: { run: runData(client, shipped) } };
 		},
 	})), Type.Object({ run: Type.Optional(runSchema) }, { additionalProperties: false }), (result) => ({ data: result.details })));
 
