@@ -11,7 +11,7 @@ Uses Google's unmodified Antigravity CLI (`agy acp`) as an interactive chat prov
 ## Features
 
 - **Provider models**: Discovers models from `agy models` (collapsed to base slugs, preferring `gemini-4-neon` first, with a fallback entry if `agy models` is slow or unavailable at startup).
-- **Approval modes**: Defaults to `bypass`, which spawns `agy acp --dangerously-skip-permissions` and auto-approves any residual permission requests without prompting. Switch with `/agy-mode [bypass|auto|default|accept-edits|plan]` (toggling `bypass` restarts `agy acp` with or without `--dangerously-skip-permissions` and resumes the session). In `auto`, Pi still auto-approves its own `pi-session`/`pi-shared` MCP tools (`memory_read`, `memory_write`, `ask_pi_model`, `pi_peers`, `web_search`, `web_fetch`, `deep_research`, `browser_fetch`, `pi_kb`, `pi_jobs`, `pi_panel`, `pi_dev_doctor`) and plain `pi …` subagent commands (no shell operators, redirection or substitution) without prompting.
+- **Approval modes**: Defaults to `bypass`, which spawns `agy acp --dangerously-skip-permissions` and auto-approves any residual permission requests without prompting. Switch with `/agy-mode [bypass|auto|default|accept-edits|plan]` (toggling `bypass` restarts `agy acp` with or without `--dangerously-skip-permissions` and resumes the session). In `auto`, Pi still auto-approves its own `pi-session`/`pi-shared` MCP tools (`memory_read`, `memory_write`, `ask_pi_model`, `pi_peers`, `web_fetch`, `browser_fetch`, `pi_kb`, `pi_jobs`) and plain `pi …` subagent commands (no shell operators, redirection or substitution) without prompting.
 - **Context usage**: Pi's context % comes from `agy`'s `usage_update.used` (current context size); `agy`'s token counts are summed over every model call in a turn, so they are kept for stats only.
 - **Live activity & history**: Shows `agy` step checklists and tool calls in an above-editor widget while streaming, then persists a compact `antigravity-activity` entry expandable with `Ctrl+O`.
 - **Session resume**: Persists the ACP session ID in a custom `antigravity-session` entry so `/resume` calls `session/resume` and re-applies model, `thought_level`, and mode.
@@ -20,7 +20,7 @@ Uses Google's unmodified Antigravity CLI (`agy acp`) as an interactive chat prov
 
 | Layer | Scope | Source |
 |---|---|---|
-| `pi-shared` Antigravity plugin | Every `agy` session (also outside Pi) | `pi-agy-sync` writes `~/.gemini/config/plugins/pi-shared/` (shared tools, preferences and globally enabled MCP servers) |
+| `pi-shared` Antigravity plugin | Every `agy` session (also outside Pi) | `pi-agy-sync` writes `~/.gemini/config/plugins/pi-shared/` (`--profile=antigravity` tools, preferences and globally enabled MCP servers) |
 | `pi-session` MCP server | Each ACP session Pi starts | `tools/pi-shared-mcp/server.mjs --profile=session`, falling back to `mcp-server.mjs` when that is absent |
 | Project servers | ACP sessions in that repository | The nearest `.pi/mcp.json` (`project-mcp.ts`) |
 
@@ -36,7 +36,7 @@ Uses Google's unmodified Antigravity CLI (`agy acp`) as an interactive chat prov
 
 ## Usage
 
-- Launch directly with `pi antigravity` (when direct launchers are enabled and `agy` is installed; defaults to `antigravity/gemini-4-neon`), or with `pi --model antigravity/gemini-4-neon`, or pick an `antigravity/*` model via `/model`.
+- Launch directly with `pi agy` (when direct launchers are enabled and `agy` is installed; defaults to your saved Antigravity model or the first model from `agy models`), or pass a model selector from opening: `pi agy carbon`, `pi agy neon`, `pi agy hydrogen`, `pi agy opus`, `pi agy carbon:high`, or `pi agy carbon --default`. You can also pass `pi --model antigravity/gemini-4-neon`, run `pi agy --list-models`, or pick an `antigravity/*` model via `/model`.
 
 ## Prerequisites
 

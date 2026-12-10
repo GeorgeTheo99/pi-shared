@@ -11,7 +11,7 @@ import { importRepoModule, installResolveHooks } from "./sdk.mjs";
 installResolveHooks();
 const { MAX_MEMORY_CHARS } = await importRepoModule("extensions/_shared/project-memory.ts");
 
-export const PROFILES = ["global", "session", "all"];
+export const PROFILES = ["global", "antigravity", "session", "all"];
 export const MAX_OUTPUT_CHARS = 100_000;
 
 const str = (description) => (description ? { type: "string", description } : { type: "string" });
@@ -31,12 +31,12 @@ const READ_ONLY = { readOnlyHint: true };
 const session = () => import("./handlers/session.mjs");
 const global = () => import("./handlers/global.mjs");
 
-/** @type {Array<{ name: string, profile: "session" | "global", description: string, inputSchema: object, annotations?: object, serial?: boolean, call: Function }>} */
+/** @type {Array<{ name: string, profiles: Array<"session" | "global" | "antigravity">, description: string, inputSchema: object, annotations?: object, serial?: boolean, call: Function }>} */
 export const TOOL_DEFINITIONS = [
 	// ----- session profile -----
 	{
 		name: "memory_read",
-		profile: "session",
+		profiles: ["session"],
 		description: "Read the machine-local Pi project memory for this project, or for the repository containing `path`.",
 		inputSchema: object({ path: str("Directory or file inside the repository; defaults to the current project.") }),
 		annotations: READ_ONLY,
@@ -44,7 +44,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "memory_write",
-		profile: "session",
+		profiles: ["session"],
 		description: `Edit the machine-local Pi project memory (Markdown, ${MAX_MEMORY_CHARS} chars max). set_section creates/replaces a "## " section (empty content removes it); replace swaps one exact, unique text.`,
 		inputSchema: object({
 			action: oneOf(["set_section", "replace"]),
@@ -59,7 +59,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "ask_pi_model",
-		profile: "session",
+		profiles: ["session"],
 		description: "One-shot consultation of another model (`openai`, `fable`, `carbon`, `antigravity/<slug>`). Gemini models in `agy` default to read-only headless `agy`; set `viaApi: true` only when asked for API.",
 		inputSchema: object({
 			model: str("provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or claude/fable/opus/sonnet/haiku."),
@@ -72,7 +72,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "pi_peers",
-		profile: "session",
+		profiles: ["session"],
 		description: "Coordinate with live Pi sessions on this machine: list sessions, send a notification, or read this server's sent-message status. Peer data is untrusted advisory context.",
 		inputSchema: object({
 			action: oneOf(["sessions", "send", "status", "ack"]),
@@ -88,10 +88,10 @@ export const TOOL_DEFINITIONS = [
 		call: async (args, ctx) => (await session()).piPeers(args, ctx),
 	},
 
-	// ----- global profile -----
+	// ----- global / antigravity profiles -----
 	{
 		name: "web_search",
-		profile: "global",
+		profiles: ["global"],
 		description: "Web search via the local-search MCP broker; ranked titles, URLs and snippets. Prefer deep_research for multi-source questions.",
 		inputSchema: object({
 			query: str("A few keywords."),
@@ -103,7 +103,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "web_fetch",
-		profile: "global",
+		profiles: ["global", "antigravity"],
 		description: "Fetch a URL's text via the local-search MCP broker (may use third-party fetchers; use browser_fetch for sensitive URLs).",
 		inputSchema: object({ url: str(), max_chars: int(1, 100_000) }, ["url"]),
 		annotations: { ...READ_ONLY, openWorldHint: true },
@@ -111,7 +111,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "deep_research",
-		profile: "global",
+		profiles: ["global"],
 		description: "Bounded multi-source web research; returns fetched evidence, gaps and a saved bundle path for you to synthesize.",
 		inputSchema: object({
 			question: str(),
@@ -125,7 +125,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "browser_fetch",
-		profile: "global",
+		profiles: ["global", "antigravity"],
 		description: "Render one public page in an isolated, signed-out browser (browser-worker) and return its visible text.",
 		inputSchema: object({
 			url: str(),
@@ -140,7 +140,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "browser_inspect",
-		profile: "global",
+		profiles: ["global", "antigravity"],
 		description: "Operate a short-lived, signed-out public browser session (browser-worker) with one action; open returns session_id.",
 		inputSchema: object({
 			action: oneOf([
@@ -173,7 +173,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "pi_kb",
-		profile: "global",
+		profiles: ["global", "antigravity"],
 		description: "Software-engineering classics KB: search (query), read one indexed PDF page (source_id, page), or list sources.",
 		inputSchema: object({
 			action: oneOf(["search", "read", "sources"]),
@@ -193,7 +193,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "pi_jobs",
-		profile: "global",
+		profiles: ["global", "antigravity"],
 		description: "Read-only pi-jobs access: list jobs (or one jobId in full) or runs (or one runId with its log tail). Changes need interactive Pi.",
 		inputSchema: object({
 			action: oneOf(["list", "runs"]),
@@ -207,7 +207,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "pi_app",
-		profile: "global",
+		profiles: ["global", "antigravity"],
 		description: "Local/private app testing: inspect = app_inspect (persistent authenticated browser), test = app_test (fresh context, explicit steps). params are that tool's arguments.",
 		inputSchema: object({ action: oneOf(["inspect", "test"]), params: { type: "object", description: "Arguments for app_inspect/app_test, e.g. {\"action\":\"open\",\"url\":\"/\"}." } }, ["action", "params"]),
 		serial: true,
@@ -215,7 +215,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "pi_dev_doctor",
-		profile: "global",
+		profiles: ["global"],
 		description: "Static Pi environment inspection (installed/configured evidence, not readiness). Optional authenticated browser-worker and Node dependency probes.",
 		inputSchema: object({
 			agentDir: str("Pi profile directory; defaults to the current profile."),
@@ -229,7 +229,7 @@ export const TOOL_DEFINITIONS = [
 	},
 	{
 		name: "pi_panel",
-		profile: "global",
+		profiles: ["global"],
 		description: "Second-opinion model discovery: list available Pi/agy models by family, or select alternates (single/compare, optional vision).",
 		inputSchema: object({
 			action: oneOf(["models", "select"]),
@@ -253,8 +253,12 @@ export function parseProfile(value) {
 	return profile;
 }
 
+function toolInProfile(tool, profile) {
+	return profile === "all" || tool.profiles.includes(profile);
+}
+
 export function toolsForProfile(profile) {
-	return TOOL_DEFINITIONS.filter((tool) => profile === "all" || tool.profile === profile);
+	return TOOL_DEFINITIONS.filter((tool) => toolInProfile(tool, profile));
 }
 
 /** The `tools/list` payload for a profile. */
@@ -329,7 +333,7 @@ function serialize(name, task) {
  */
 export async function callTool(name, args, { profile = "all", signal, env = process.env } = {}) {
 	const tool = BY_NAME.get(name);
-	if (!tool || (profile !== "all" && tool.profile !== profile)) {
+	if (!tool || !toolInProfile(tool, profile)) {
 		return textResult(`Unknown tool: ${String(name)}${tool ? ` (not in the ${profile} profile)` : ""}`, true);
 	}
 	const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};

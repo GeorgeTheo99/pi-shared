@@ -2,12 +2,13 @@
 // Zero-dependency stdio JSON-RPC 2.0 MCP server exposing pi-shared tools to any
 // MCP client (Antigravity `agy`, standalone Codex/Claude, ...).
 //
-//   node tools/pi-shared-mcp/server.mjs [--profile=global|session|all]
+//   node tools/pi-shared-mcp/server.mjs [--profile=global|antigravity|session|all]
 //
-// global:  stateless research/browser/knowledge/dev tools (register once per client).
-// session: project memory, ask_pi_model and peer coordination for one project,
-//          configured with PI_SHARED_MCP_CWD (or PI_ANTIGRAVITY_CWD).
-// all:     both (default).
+// global:      stateless research/browser/knowledge/dev tools for generic MCP clients.
+// antigravity: curated global subset for `agy` (uses native `search_web` / `research`).
+// session:     project memory, ask_pi_model and peer coordination for one project,
+//              configured with PI_SHARED_MCP_CWD (or PI_ANTIGRAVITY_CWD).
+// all:         all session + global tools (default).
 
 import { createInterface } from "node:readline";
 import { installResolveHooks } from "./sdk.mjs";
@@ -22,7 +23,7 @@ function profileFromArgv(argv, env) {
 		const arg = argv[i];
 		if (arg.startsWith("--profile=")) value = arg.slice("--profile=".length);
 		else if (arg === "--profile") value = argv[++i];
-		else throw new Error(`Unknown argument: ${arg}. Usage: server.mjs [--profile=global|session|all]`);
+		else throw new Error(`Unknown argument: ${arg}. Usage: server.mjs [--profile=global|antigravity|session|all]`);
 	}
 	return parseProfile(value);
 }

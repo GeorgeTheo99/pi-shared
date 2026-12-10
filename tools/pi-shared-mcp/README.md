@@ -3,7 +3,7 @@
 A zero-dependency stdio JSON-RPC 2.0 [MCP](https://modelcontextprotocol.io) server that gives any MCP client (Antigravity `agy`, standalone Codex or Claude, …) pi-shared's tools without loading Pi.
 
 ```sh
-node tools/pi-shared-mcp/server.mjs [--profile=global|session|all]   # default: all
+node tools/pi-shared-mcp/server.mjs [--profile=global|antigravity|session|all]   # default: all
 ```
 
 Each tool runs the **unmodified** pi-shared extension code through a small headless host (`host.mjs`): Pi's own argument validation, safety checks and output formatting apply, and nothing is reimplemented. The host has no UI, so every interactive confirmation an extension asks for is declined.
@@ -13,8 +13,9 @@ Each tool runs the **unmodified** pi-shared extension code through a small headl
 | Profile | Tools | Intended registration |
 |---|---|---|
 | `session` | `memory_read`, `memory_write`, `ask_pi_model`, `pi_peers` | Per Pi session, for one project (set `PI_SHARED_MCP_CWD` or `PI_ANTIGRAVITY_CWD`) |
-| `global` | `web_search`, `web_fetch`, `deep_research`, `browser_fetch`, `browser_inspect`, `pi_kb`, `pi_jobs`, `pi_app`, `pi_dev_doctor`, `pi_panel` | Once per client (for example the Antigravity `pi-shared` plugin `mcp_config.json`), so it also works in standalone `agy` and its subagents |
-| `all` | both | Single-registration clients |
+| `antigravity` | `web_fetch`, `browser_fetch`, `browser_inspect`, `pi_kb`, `pi_jobs`, `pi_app` | Antigravity `pi-shared` plugin (`mcp_config.json` via `pi-agy-sync`); omits `web_search` / `deep_research` (covered natively by `agy`'s `search_web` and `research` subagent) and Pi-only `pi_panel` / `pi_dev_doctor` |
+| `global` | `web_search`, `web_fetch`, `deep_research`, `browser_fetch`, `browser_inspect`, `pi_kb`, `pi_jobs`, `pi_app`, `pi_dev_doctor`, `pi_panel` | Generic MCP clients (e.g. standalone Codex/Claude without Pi's search/panel stack) |
+| `all` | `session` + `global` | Single-registration clients |
 
 `--profile` can also come from `PI_SHARED_MCP_PROFILE`. Tools that take `cwd` default to the server's project directory.
 

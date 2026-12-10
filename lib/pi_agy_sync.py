@@ -59,6 +59,23 @@ _OMIT_LINES = re.compile(
 _OMIT_INLINE = re.compile(r"[ \t]*<!--\s*agy:omit:start\s*-->.*?<!--\s*agy:omit:end\s*-->", re.S)
 
 
+# Map Pi-harness tool references in AGENTS.md to Antigravity's native / MCP equivalents.
+AGY_RULE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "| Find information (no specific URL) | `web_search`; `deep_research` for multi-source synthesis |",
+        "| Find information (no specific URL) | `search_web` (built-in); `research` subagent for multi-source synthesis |",
+    ),
+    (
+        "| Explore or debug a local/private app | `app_inspect` |",
+        "| Explore or debug a local/private app | `pi_app` (`inspect`) |",
+    ),
+    (
+        "| Reproducible local/private app test | `app_test` |",
+        "| Reproducible local/private app test | `pi_app` (`test`) |",
+    ),
+)
+
+
 class SyncError(Exception):
     """A configuration problem that must be fixed before syncing."""
 
@@ -80,9 +97,11 @@ def _check_markers(text: str) -> None:
 
 
 def extract_rule_body(text: str) -> str:
-    """Return AGENTS.md without agy:omit sections, with blank-line runs collapsed."""
+    """Return AGENTS.md without agy:omit sections, adapted for Antigravity tools."""
     _check_markers(text)
     body = _OMIT_INLINE.sub("", _OMIT_LINES.sub("", text))
+    for source, target in AGY_RULE_REPLACEMENTS:
+        body = body.replace(source, target)
     body = re.sub(r"\n{3,}", "\n\n", body)
     return body.strip() + "\n"
 
@@ -182,7 +201,7 @@ def render_mcp_config(root: Path, pi_agent_dir: Path, node_bin: str) -> dict:
     servers: dict = {
         PLUGIN_NAME: {
             "command": node_bin,
-            "args": [str(root / "tools" / "pi-shared-mcp" / "server.mjs"), "--profile=global"],
+            "args": [str(root / "tools" / "pi-shared-mcp" / "server.mjs"), "--profile=antigravity"],
         }
     }
     pi_config = read_json(pi_agent_dir / "mcp.json", {})

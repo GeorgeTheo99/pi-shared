@@ -750,32 +750,154 @@ def native_model_file(config, profile):
 
 ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-neon"
 ANTIGRAVITY_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-ANTIGRAVITY_EFFORT_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$")
+ANTIGRAVITY_EFFORT_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$", re.IGNORECASE)
+ANTIGRAVITY_EFFORT_LABEL_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
+ANTIGRAVITY_THINKING_RE = re.compile(r":(off|minimal|low|medium|high|xhigh|max)$", re.IGNORECASE)
 
 
-def antigravity_first_model(env=None):
-    """Return the first base model slug listed by `agy models`, or None when unavailable."""
+def antigravity_models(env=None, *, timeout=10):
+    """Return `(raw_slug, base_slug, display_name)` entries from `agy models`."""
     binary = antigravity_binary(env)
     if not binary:
-        return None
+        return []
     try:
         result = subprocess.run(
             [binary, "models"],
             env=os.environ if env is None else env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return []
     if result.returncode != 0:
-        return None
+        return []
+    entries = []
     for line in result.stdout.splitlines():
         if "\t" not in line:
             continue
-        slug, name = line.split("\t", 1)
-        slug = slug.strip()
-        if slug and ANTIGRAVITY_SLUG_RE.fullmatch(slug) and name.strip():
-            return ANTIGRAVITY_EFFORT_RE.sub("", slug) or slug
-    return None
+        raw_slug, name = line.split("\t", 1)
+        raw_slug, name = raw_slug.strip(), name.strip()
+        if raw_slug and ANTIGRAVITY_SLUG_RE.fullmatch(raw_slug) and name:
+            base_slug = ANTIGRAVITY_EFFORT_RE.sub("", raw_slug) or raw_slug
+            entries.append((raw_slug, base_slug, name))
+    return entries
+
+
+def antigravity_models_payload(listed):
+    """Serialize parsed `agy models` entries as `<slug>\\t<name>` lines for startup reuse."""
+    return "\n".join(f"{raw_slug}\t{name}" for raw_slug, _base, name in listed)
+
+
+def antigravity_base_entries(listed):
+    """Deduplicated `(base_slug, clean_display_name)` pairs in `agy models` order."""
+    seen = set()
+    entries = []
+    for _raw, base, name in listed:
+        if base in seen:
+            continue
+        seen.add(base)
+        clean_name = ANTIGRAVITY_EFFORT_LABEL_RE.sub("", name).strip() or base
+        entries.append((base, clean_name))
+    return entries
+
+
+def antigravity_base_models(listed):
+    """Deduplicated base model slugs in `agy models` order."""
+    return [base for base, _name in antigravity_base_entries(listed)]
+
+
+def antigravity_short_selector(listed, base):
+    """Return the shortest unambiguous `pi agy <selector>` for `base`, falling back to `base`."""
+    candidates = []
+    claude_match = re.match(r"^claude-([a-z0-9]+)-(\d+)(?:-(\d+))?$", base.lower())
+    if claude_match:
+        candidates.append(claude_match.group(1))
+    else:
+        parts = base.lower().split("-")
+        if len(parts) >= 2:
+            candidates.append(parts[-1])
+        if "orchestrator" in parts and len(parts) >= 3:
+            idx = parts.index("orchestrator")
+            candidates.append("-".join(parts[idx:]))
+    for candidate in candidates:
+        try:
+            resolved, _thinking = pick_antigravity_model(listed, candidate)
+        except ValueError:
+            continue
+        if resolved == base:
+            return candidate
+    return base
+
+
+def antigravity_first_model(env=None):
+    """Return the first base model slug listed by `agy models`, or None when unavailable."""
+    listed = antigravity_models(env)
+    return listed[0][1] if listed else None
+
+
+def is_antigravity_selector(token):
+    """True when a positional argument after `pi agy` looks like a model selector."""
+    if not token or token.startswith(("-", "@")):
+        return False
+    base = ANTIGRAVITY_THINKING_RE.sub("", token)
+    return bool(base and ANTIGRAVITY_SLUG_RE.fullmatch(base))
+
+
+def pick_antigravity_model(listed, selector):
+    """Resolve an Antigravity model selector (full slug or short name) against `agy models`."""
+    thinking = None
+    raw_selector = selector
+    thinking_match = ANTIGRAVITY_THINKING_RE.search(raw_selector)
+    if thinking_match:
+        thinking = thinking_match.group(1).lower()
+        raw_selector = raw_selector[:thinking_match.start()]
+    target = raw_selector.lower()
+    bases = antigravity_base_models(listed)
+
+    for base in bases:
+        if base.lower() == target:
+            return base, thinking
+
+    for raw_slug, base, _name in listed:
+        if raw_slug.lower() == target:
+            if thinking is None:
+                effort = ANTIGRAVITY_EFFORT_RE.search(raw_slug)
+                if effort:
+                    thinking = effort.group(0)[1:].lower()
+            return base, thinking
+
+    allow_orchestrator = "orchestrator" in target
+    suffix_matches = [
+        base for base in bases
+        if (allow_orchestrator or "orchestrator" not in base.lower())
+        and base.lower().endswith("-" + target)
+    ]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0], thinking
+    if len(suffix_matches) > 1:
+        raise ValueError(f"pi agy: ambiguous model {selector!r}; matches: {', '.join(suffix_matches)}")
+
+    claude_pat = re.compile(rf"^claude-{re.escape(target)}-(\d+)(?:-(\d+))?$")
+    claude_matches = []
+    for base in bases:
+        m = claude_pat.match(base.lower())
+        if m:
+            claude_matches.append(((int(m.group(1)), int(m.group(2) or 0)), base))
+    if claude_matches:
+        claude_matches.sort(key=lambda item: item[0])
+        return claude_matches[-1][1], thinking
+
+    if not allow_orchestrator:
+        orch_matches = [base for base in bases if base.lower().endswith("-" + target)]
+        if len(orch_matches) == 1:
+            return orch_matches[0], thinking
+        if len(orch_matches) > 1:
+            raise ValueError(f"pi agy: ambiguous model {selector!r}; matches: {', '.join(orch_matches)}")
+
+    available = ", ".join(bases) if bases else "(none)"
+    raise ValueError(
+        f"pi agy: unknown model {selector!r}. Available: {available}. "
+        f"For a literal prompt, use pi agy -- {selector}"
+    )
 
 
 def antigravity_nesting_blocked(env=None):
@@ -798,7 +920,7 @@ def antigravity_binary(env=None):
 
 def antigravity_route(config, env=None):
     values = generation_values(config["generation"]["args"])
-    if "--direct-launchers" not in values or "antigravity" in config["routes"]:
+    if "--direct-launchers" not in values or "agy" in config["routes"]:
         return None
     if not antigravity_binary(env):
         return None
@@ -827,18 +949,22 @@ def model_listing(config):
         aliases = json.loads(raw) if raw else {}
     routes, rows, covered = config["routes"].copy(), [], set()
     native_profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
+    agy_listed = []
     if (ag := antigravity_route(config)) is not None:
-        routes["antigravity"] = ag
+        agy_listed = antigravity_models(timeout=3)
+        if agy_listed:
+            ag = {**ag, "model": agy_listed[0][1]}
+        routes["agy"] = ag
     if (cl := claude_route(config)) is not None:
         routes["claude"] = cl
     for alias, provider in (("openai", "openai"), ("anthropic", "anthropic"),
-                            ("antigravity", "antigravity"), ("claude", "claude-bridge")):
+                            ("agy", "antigravity"), ("claude", "claude-bridge")):
         if alias in routes and routes[alias]["provider"] == provider and not routes[alias]["gateway"]:
             routes[alias] = native_default_route(routes[alias], config, native_profile)
     default = saved_model_default(config)
 
-    def add(names, name, group):
-        route = routes[names[0]]
+    def add(names, name, group, route_override=None):
+        route = route_override if route_override is not None else routes[names[0]]
         profile = Path(os.environ.get("PI_CODING_AGENT_DIR") or route["profile"]
                        or Path.home() / ".pi/agent").expanduser().resolve()
         rows.append({"alias": names[0], "aliases": names[1:], "name": str(name),
@@ -860,9 +986,14 @@ def model_listing(config):
     for alias, route in sorted(routes.items()):
         if alias not in covered:
             label = {"openai": " · ChatGPT subscription", "anthropic": " · Claude (OAuth or API key)",
-                     "antigravity": " · Google Antigravity (agy)", "claude": " · Claude Code bridge (claude-bridge)"}
+                     "agy": " · Google Antigravity (agy)", "claude": " · Claude Code bridge (claude-bridge)"}
             add([alias], (route["model"] or "Pi default model") + (label.get(alias, "") if not route["gateway"] else ""),
                 "gateway" if route["gateway"] else "direct")
+    if agy_listed and "agy" in routes and routes["agy"]["provider"] == "antigravity" and not routes["agy"]["gateway"]:
+        for base, clean_name in antigravity_base_entries(agy_listed):
+            selector = antigravity_short_selector(agy_listed, base)
+            add([f"agy {selector}"], f"{clean_name} · Google Antigravity (agy)", "direct",
+                route_override={"provider": "antigravity", "model": base, "profile": None, "gateway": False})
     order = list(MODEL_GROUPS)
     rows.sort(key=lambda row: (order.index(row["group"]), row["alias"]))
     return {"version": 1, "models": rows, "savedDefault": default}
@@ -946,13 +1077,29 @@ def main(argv=None):
                   "  pi claude --list-models\n"
                   "  pi claude")
             return 0
+        if argv[:1] == ["agy"] and argv[1:] in (["--help"], ["-h"]):
+            print("Usage: pi agy [model] [Pi options] [prompt...]\n"
+                  "       pi agy [model] --default\n"
+                  "       pi agy --list-models [search]\n"
+                  "\n"
+                  "Launch Pi on Google Antigravity (agy) in the unified Pi profile (~/.pi/agent).\n"
+                  "[model] matches a base slug or short name from `agy models` (for example\n"
+                  "neon, carbon, hydrogen, opus, sonnet, gemini-4-carbon; optional :<thinking>).\n"
+                  "\n"
+                  "Examples:\n"
+                  "  pi agy\n"
+                  "  pi agy carbon\n"
+                  "  pi agy neon -p \"summarize this repo\"\n"
+                  "  pi agy carbon --default\n"
+                  "  pi agy -- \"single-word prompt\"")
+            return 0
         if argv == ["--launcher-help"]:
             print("pi <exact-alias> [Pi options] | pi <alias> --default (save and exit)\n"
                   "pi claude | pi fable|opus|sonnet|haiku: Claude Code bridge (when pi-claude-bridge installed)\n"
                   "pi openai: ChatGPT subscription preset (when direct routes enabled)\n"
                   "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
-                  "pi antigravity: Google Antigravity CLI chat preset (when direct routes enabled and agy installed)\n"
+                  "pi agy [model]: Google Antigravity CLI chat preset (e.g. pi agy carbon, pi agy neon; when direct routes enabled and agy installed)\n"
                   "pi models: grouped configured aliases (see pi models --help)\n"
                   "--launcher-list: legacy tab-separated alias/route output\n"
                   "--launcher-check | --launcher-refresh | --launcher-help\n"
@@ -1000,11 +1147,11 @@ def main(argv=None):
             if argv == ["--launcher-list"]:
                 listed = dict(config["routes"])
                 if (ag := antigravity_route(config)) is not None:
-                    listed["antigravity"] = ag
+                    listed["agy"] = ag
                 if (cl := claude_route(config)) is not None:
                     listed["claude"] = cl
                 for alias, route in sorted(listed.items()):
-                    if alias in ("openai", "anthropic", "antigravity", "claude") and not route["gateway"]:
+                    if alias in ("openai", "anthropic", "agy", "claude") and not route["gateway"]:
                         profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
                         route = native_default_route(route, config, profile)
                     print(f"{alias}\t{route['provider']}/{route['model'] or '(Pi default)'}")
@@ -1053,7 +1200,22 @@ def main(argv=None):
                         raise ValueError("Usage: pi claude --list-models [search]")
                     search = argv[2] if len(argv) == 3 else "claude-bridge"
                     os.execve(executable, [executable, "--list-models", search], env)
-        direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic", "antigravity"))
+        if argv[:1] == ["agy"] and len(argv) >= 2 and argv[1] == "--list-models":
+            agy_is_alias = False
+            if path.exists():
+                try:
+                    agy_is_alias = "agy" in load_config(path)["routes"]
+                except (OSError, ValueError, KeyError):
+                    agy_is_alias = False
+            if not agy_is_alias:
+                if len(argv) > 3:
+                    raise ValueError("Usage: pi agy --list-models [search]")
+                listed = antigravity_models(env)
+                if listed:
+                    env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(listed)
+                search = argv[2] if len(argv) == 3 else "antigravity"
+                os.execve(executable, [executable, "--list-models", search], env)
+        direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic", "agy"))
         utility = not direct_shortcut and (bool(argv and argv[0] in COMMANDS)
                                            or bool(opts & {"--help", "-h", "--version", "-v", "--export", "--list-models"}))
         explicit_model = bool(opts & {"--provider", "--model"})
@@ -1062,8 +1224,8 @@ def main(argv=None):
         alias = None
         # Utilities and literal prompts must work even if launcher metadata is broken.
         literal = argv[:1] == ["--"]
-        if not utility and not literal and argv[:1] == ["antigravity"] and antigravity_nesting_blocked(env):
-            raise ValueError("pi antigravity is disabled inside a nested Pi session started by Antigravity "
+        if not utility and not literal and argv[:1] == ["agy"] and antigravity_nesting_blocked(env):
+            raise ValueError("pi agy is disabled inside a nested Pi session started by Antigravity "
                              "(PI_ANTIGRAVITY_NO_NEST=1)")
         if not utility and not literal and path.exists():
             config = load_config(path)
@@ -1071,11 +1233,11 @@ def main(argv=None):
                 # Refresh first to discover newly added shortcuts and retire removed ones.
                 config = refresh(path, config)
                 route = config["routes"].get(argv[0])
-                if route is None and argv[0] == "antigravity":
+                if route is None and argv[0] == "agy":
                     route = antigravity_route(config, env)
                     if route is None and "--direct-launchers" in generation_values(config["generation"]["args"]):
-                        raise ValueError("pi antigravity requires the Antigravity CLI (agy). Install it or set "
-                                         "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- antigravity")
+                        raise ValueError("pi agy requires the Antigravity CLI (agy). Install it or set "
+                                         "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- agy")
         if not utility and not literal and route is None and argv and (
                 argv[0] == "claude" or argv[0] in CLAUDE_FAMILIES):
             shortcut = argv[0]
@@ -1102,9 +1264,16 @@ def main(argv=None):
         if direct_shortcut and route is None:
             raise ValueError(f"pi {argv[0]} is unavailable; check pi models --direct or run "
                              f"pi-shared setup to enable direct shortcuts. For a literal prompt, use pi -- {argv[0]}")
-        save = route is not None and argv[1:] == ["--default"]
+        agy_selector = None
+        agy_thinking = None
+        save = False
         if route:
             alias = argv.pop(0)
+            if (alias == "agy" and route["provider"] == "antigravity"
+                    and not route["gateway"] and not explicit_model
+                    and argv and is_antigravity_selector(argv[0])):
+                agy_selector = argv.pop(0)
+            save = argv == ["--default"]
             if "--default" in options(argv) and not save:
                 raise ValueError("--default must be used alone after an exact alias")
             if explicit_model:
@@ -1119,8 +1288,11 @@ def main(argv=None):
                     profile = env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
                     argv = ["--provider", subscription_provider(profile), *argv]
                 # An Antigravity model override stays on the antigravity provider.
-                if (alias == "antigravity" and route["provider"] == "antigravity"
+                if (alias == "agy" and route["provider"] == "antigravity"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
+                    listed = antigravity_models(env)
+                    if listed:
+                        env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(listed)
                     argv = ["--provider", "antigravity", *argv]
                 # A Claude bridge model override stays on claude-bridge.
                 if (alias in ("claude", *CLAUDE_FAMILIES) and route["provider"] == "claude-bridge"
@@ -1133,12 +1305,25 @@ def main(argv=None):
                 env["PI_CODING_AGENT_DIR"] = profile
             if alias == "openai" and route["provider"] == "openai" and not route["gateway"]:
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
-            if alias in ("openai", "anthropic", "antigravity") and not route["gateway"]:
+            if alias in ("openai", "anthropic", "agy") and not route["gateway"]:
                 default = saved_model_default(config, profile)
                 route = native_default_route(route, config, profile)
-                if alias == "antigravity" and not (default and default["provider"] == "antigravity"):
-                    if (first := antigravity_first_model(env)) is not None:
-                        route = {**route, "model": first}
+                if alias == "agy":
+                    listed = antigravity_models(env)
+                    if listed:
+                        env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(listed)
+                    if agy_selector is not None:
+                        if not listed:
+                            raise ValueError(
+                                f"pi agy: could not list models from `agy models` to resolve {agy_selector!r}; "
+                                f"check `agy models` or pass `pi agy --model <slug>`"
+                            )
+                        chosen, agy_thinking = pick_antigravity_model(listed, agy_selector)
+                        if save and ANTIGRAVITY_THINKING_RE.search(agy_selector):
+                            raise ValueError("pi agy: --default saves the model only; omit :<thinking>")
+                        route = {**route, "model": chosen}
+                    elif not (default and default["provider"] == "antigravity") and listed:
+                        route = {**route, "model": listed[0][1]}
             if route["model"] is None:
                 model = pi_default_model(executable, route["provider"])
                 if model is None:
@@ -1159,7 +1344,8 @@ def main(argv=None):
                     atomic_write(path, dump(config))
                 print(f"Saved Pi default: {route['provider']}/{route['model']}", file=sys.stderr)
                 return 0
-            argv = ["--provider", route["provider"], "--model", route["model"], *argv]
+            extra = ["--thinking", agy_thinking] if agy_thinking and "--thinking" not in opts else []
+            argv = ["--provider", route["provider"], "--model", route["model"], *extra, *argv]
         elif not utility and "--provider" in opts and "--model" not in opts:
             # Stock Pi rejects --provider without --model: use its own default for that provider.
             # (It reads only the space form, last one wins; --provider=x is not its option.)

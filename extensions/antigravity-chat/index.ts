@@ -27,6 +27,7 @@ import {
 	antigravityCwd,
 	isAntigravityNestingBlocked,
 	listAntigravityModels,
+	parseAntigravityModelList,
 	type AntigravityListedModel,
 } from "../_shared/antigravity.ts";
 import {
@@ -94,14 +95,10 @@ export const AUTO_APPROVED_PI_MCP_TOOLS = [
 	"memory_write",
 	"ask_pi_model",
 	"pi_peers",
-	"web_search",
 	"web_fetch",
-	"deep_research",
 	"browser_fetch",
 	"pi_kb",
 	"pi_jobs",
-	"pi_panel",
-	"pi_dev_doctor",
 ] as const;
 
 export interface AntigravitySessionEntryData {
@@ -1049,18 +1046,26 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		});
 	};
 
-	// Fetch models quickly if cached/fast, otherwise register immediately with fallback
-	// and update in the background once `agy models` finishes.
-	const initialModels = await listModelsWithTimeout(MODEL_LIST_STARTUP_WAIT_MS);
-	if (initialModels !== undefined) {
-		registerWithModels(initialModels);
+	// Reuse models already fetched by `pi agy` so cold `agy models` never races
+	// startup `--model` resolution; otherwise fetch quickly with fallback.
+	const prelistedRaw = process.env.PI_ANTIGRAVITY_MODELS;
+	if (prelistedRaw !== undefined) delete process.env.PI_ANTIGRAVITY_MODELS;
+	const prelisted = prelistedRaw ? parseAntigravityModelList(prelistedRaw) : [];
+
+	if (prelisted.length > 0) {
+		registerWithModels(prelisted);
 	} else {
-		registerWithModels([]);
-		void listAntigravityModels()
-			.then((listed) => {
-				if (!shutDown && listed.length > 0) registerWithModels(listed);
-			})
-			.catch(() => undefined);
+		const initialModels = await listModelsWithTimeout(MODEL_LIST_STARTUP_WAIT_MS);
+		if (initialModels !== undefined) {
+			registerWithModels(initialModels);
+		} else {
+			registerWithModels([]);
+			void listAntigravityModels()
+				.then((listed) => {
+					if (!shutDown && listed.length > 0) registerWithModels(listed);
+				})
+				.catch(() => undefined);
+		}
 	}
 
 	pi.registerEntryRenderer<AntigravityActivityEntryData>(

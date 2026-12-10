@@ -1199,52 +1199,171 @@ def test_claude_bridge_only_never_falls_back_to_native_anthropic(machine):
         assert "only through claude-bridge" in result.stderr
 
 
-def test_antigravity_shortcut_requires_direct_and_agy_binary(machine, tmp_path):
+def test_agy_shortcut_requires_direct_and_agy_binary_and_resolves_models(machine, tmp_path):
     fake_agy = tmp_path / "agy"
     fake_agy.write_text("#!/bin/sh\nexit 0\n")
     fake_agy.chmod(0o755)
     assert render(machine, "--direct-launchers").returncode == 0
 
-    # Without agy installed, pi antigravity fails clearly and pi models --direct omits it.
-    missing = launch(machine, "antigravity")
-    assert missing.returncode == 1 and "requires the Antigravity CLI" in missing.stderr
-    assert invocation(launch(machine, "--", "antigravity"))["argv"] == ["--", "antigravity"]
+    # Help works offline without needing agy or upstream.
+    help_res = launch(machine, "agy", "--help", upstream=False)
+    assert help_res.returncode == 0 and "Usage: pi agy" in help_res.stdout
 
-    # With agy installed, pi antigravity uses the first model from `agy models`
+    # Without agy installed, pi agy fails clearly and pi models --direct omits it.
+    missing = launch(machine, "agy")
+    assert missing.returncode == 1 and "requires the Antigravity CLI" in missing.stderr
+    assert invocation(launch(machine, "--", "agy"))["argv"] == ["--", "agy"]
+
+    # With agy installed, pi agy uses the first model from `agy models`
     # (stripping effort suffix), falling back to gemini-4-neon when `agy models` is empty.
     ag_env = {"PI_ANTIGRAVITY_BIN": str(fake_agy)}
-    assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
+    assert invocation(launch(machine, "agy", env_extra=ag_env))["argv"] == [
         "--provider", "antigravity", "--model", "gemini-4-neon",
     ]
-    fake_agy.write_text("#!/bin/sh\nprintf 'Fetching available models...\\ngemini-5-nova-high\\tGemini 5 Nova (High)\\ngemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n")
-    assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
-        "--provider", "antigravity", "--model", "gemini-5-nova",
+    # Explicit model selector fails clearly when `agy models` returns nothing.
+    empty_sel = launch(machine, "agy", "carbon", env_extra=ag_env)
+    assert empty_sel.returncode == 1 and "could not list models" in empty_sel.stderr
+
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        "printf 'Fetching available models...\\n"
+        "gemini-4-neon-high\\tGemini 4 Neon (High)\\n"
+        "gemini-4-neon-low\\tGemini 4 Neon (Low)\\n"
+        "gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\n"
+        "gemini-4-carbon-high\\tGemini 4 Carbon (High)\\n"
+        "gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\n"
+        "gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\n"
+        "gemini-pro-orchestrator\\tOrchestrator (Carbon)\\n"
+        "gemini-pro-orchestrator-argon\\tOrchestrator (Argon)\\n"
+        "claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n"
+        "claude-sonnet-5-5-medium\\tClaude Sonnet 5.5 (Medium)\\n'\n"
+    )
+    assert invocation(launch(machine, "agy", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon",
     ]
-    # A saved antigravity default overrides the first model from `agy models`.
-    agent = machine["home"] / ".pi/agent"
-    agent.mkdir(parents=True, exist_ok=True)
-    (agent / "settings.json").write_text(json.dumps({"defaultProvider": "antigravity", "defaultModel": "gemini-4-carbon"}))
-    assert invocation(launch(machine, "antigravity", env_extra=ag_env))["argv"] == [
+
+    # Short names and full slugs select the matching base model from opening.
+    assert invocation(launch(machine, "agy", "carbon", env_extra=ag_env))["argv"] == [
         "--provider", "antigravity", "--model", "gemini-4-carbon",
     ]
-    (agent / "settings.json").unlink()
-    assert invocation(launch(machine, "antigravity", "--model", "claude-opus-5-5", env_extra=ag_env))["argv"] == [
+    assert invocation(launch(machine, "agy", "neon", "-p", "hi", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon", "-p", "hi",
+    ]
+    assert invocation(launch(machine, "agy", "hydrogen", "fix bug", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-hydrogen", "fix bug",
+    ]
+    assert invocation(launch(machine, "agy", "CARBON", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon",
+    ]
+    assert invocation(launch(machine, "agy", "gemini-4-carbon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon",
+    ]
+    assert invocation(launch(machine, "agy", "gemini-4-carbon-high", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon", "--thinking", "high",
+    ]
+    assert invocation(launch(machine, "agy", "carbon:low", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon", "--thinking", "low",
+    ]
+    # Explicit --thinking wins over inline :<thinking>.
+    assert invocation(launch(machine, "agy", "carbon:low", "--thinking", "xhigh", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon", "--thinking", "xhigh",
+    ]
+    assert invocation(launch(machine, "agy", "opus", env_extra=ag_env))["argv"] == [
         "--provider", "antigravity", "--model", "claude-opus-5-5",
     ]
+    assert invocation(launch(machine, "agy", "sonnet", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "claude-sonnet-5-5",
+    ]
+    assert invocation(launch(machine, "agy", "orchestrator", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-pro-orchestrator",
+    ]
+    assert invocation(launch(machine, "agy", "orchestrator-neon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-pro-orchestrator-neon",
+    ]
+    assert invocation(launch(machine, "agy", "argon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-pro-orchestrator-argon",
+    ]
+
+    # Multi-word prompts, @file refs, and `--` bypass model selection.
+    assert invocation(launch(machine, "agy", "fix the bug", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon", "fix the bug",
+    ]
+    assert invocation(launch(machine, "agy", "@README.md", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon", "@README.md",
+    ]
+    assert invocation(launch(machine, "agy", "--", "carbon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon", "--", "carbon",
+    ]
+
+    # Unknown or ambiguous model selectors fail closed with helpful messages.
+    unknown = launch(machine, "agy", "carbn", env_extra=ag_env)
+    assert unknown.returncode == 1 and "unknown model 'carbn'" in unknown.stderr and "pi agy -- carbn" in unknown.stderr
+    ambig = launch(machine, "agy", "5-5", env_extra=ag_env)
+    assert ambig.returncode == 1 and "ambiguous model '5-5'" in ambig.stderr
+
+    # `pi agy <model> --default` saves the chosen Antigravity model; bare `pi agy` honors it.
+    saved = launch(machine, "agy", "carbon", "--default", env_extra=ag_env)
+    assert saved.returncode == 0 and "antigravity/gemini-4-carbon" in saved.stderr
+    assert invocation(launch(machine, "agy", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-carbon",
+    ]
+    # `pi models --direct` marks the saved Antigravity model default.
+    saved_listed = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    saved_rows = {row["alias"]: row for row in saved_listed["models"]}
+    assert saved_rows["agy carbon"]["default"] is True
+    assert saved_rows["agy neon"]["default"] is False
+    # Explicit selector overrides saved default.
+    assert invocation(launch(machine, "agy", "neon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon",
+    ]
+    # --default rejects inline :<thinking>.
+    bad_default = launch(machine, "agy", "carbon:high", "--default", env_extra=ag_env)
+    assert bad_default.returncode == 1 and "--default saves the model only" in bad_default.stderr
+    agent = machine["home"] / ".pi/agent"
+    (agent / "settings.json").unlink()
+
+    # Explicit --model and --list-models still work on antigravity provider.
+    assert invocation(launch(machine, "agy", "--model", "claude-opus-5-5", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "claude-opus-5-5",
+    ]
+    assert invocation(launch(machine, "agy", "--list-models", env_extra=ag_env))["argv"] == [
+        "--list-models", "antigravity",
+    ]
+    assert invocation(launch(machine, "agy", "--list-models", "carbon", env_extra=ag_env))["argv"] == [
+        "--list-models", "carbon",
+    ]
+
     listed = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
-    assert "antigravity" in [row["alias"] for row in listed["models"]]
-    assert "antigravity\tantigravity/gemini-4-neon" in launch(
+    listed_rows = {row["alias"]: row for row in listed["models"]}
+    assert "agy" in listed_rows
+    assert "antigravity" not in listed_rows
+    for short, expected_model in (
+        ("agy neon", "gemini-4-neon"),
+        ("agy carbon", "gemini-4-carbon"),
+        ("agy hydrogen", "gemini-4-hydrogen"),
+        ("agy opus", "claude-opus-5-5"),
+        ("agy sonnet", "claude-sonnet-5-5"),
+        ("agy orchestrator", "gemini-pro-orchestrator"),
+        ("agy orchestrator-neon", "gemini-pro-orchestrator-neon"),
+        ("agy argon", "gemini-pro-orchestrator-argon"),
+    ):
+        assert listed_rows[short]["model"] == expected_model
+        assert listed_rows[short]["provider"] == "antigravity"
+    listed_text = launch(machine, "models", "--direct", env_extra=ag_env, upstream=False).stdout
+    assert "agy carbon" in listed_text and "Gemini 4 Carbon" in listed_text
+    assert "agy neon" in listed_text and "Gemini 4 Neon" in listed_text
+    assert "agy\tantigravity/gemini-4-neon" in launch(
         machine, "--launcher-list", env_extra=ag_env, upstream=False
     ).stdout
 
-    # Nesting guard refuses pi antigravity inside a nested Pi process started by agy.
-    nested = launch(machine, "antigravity", env_extra={**ag_env, "PI_ANTIGRAVITY_NO_NEST": "1"})
+    # Nesting guard refuses pi agy inside a nested Pi process started by agy.
+    nested = launch(machine, "agy", "carbon", env_extra={**ag_env, "PI_ANTIGRAVITY_NO_NEST": "1"})
     assert nested.returncode == 1 and "PI_ANTIGRAVITY_NO_NEST" in nested.stderr
 
-    # With direct launchers disabled, pi antigravity fails even when agy is installed.
+    # With direct launchers disabled, pi agy fails even when agy is installed.
     assert render(machine, "--no-direct-launchers").returncode == 0
-    disabled = launch(machine, "antigravity", env_extra=ag_env)
-    assert disabled.returncode == 1 and "pi antigravity is unavailable" in disabled.stderr
+    disabled = launch(machine, "agy", env_extra=ag_env)
+    assert disabled.returncode == 1 and "pi agy is unavailable" in disabled.stderr
 
 
 # --- unified claude-bridge shortcuts & profile-driven env hygiene ----------
@@ -1346,17 +1465,17 @@ def test_profile_driven_env_sanitization_is_symmetric_across_entry_points(machin
         "PI_ANTIGRAVITY_BIN": str(fake_agy),
     }
 
-    # Without OAuth or claude-bridge, pi antigravity preserves ambient API keys.
-    ag_plain = invocation(launch(machine, "antigravity", env_extra=ambient))
+    # Without OAuth or claude-bridge, pi agy preserves ambient API keys.
+    ag_plain = invocation(launch(machine, "agy", env_extra=ambient))
     assert ag_plain["env"]["OPENAI_API_KEY"] == "sk-openai"
     assert ag_plain["env"]["ANTHROPIC_API_KEY"] == "sk-anthropic"
 
     # Once ChatGPT OAuth and pi-claude-bridge are configured in the unified profile,
-    # EVERY entry point (openai, antigravity, gateway alias, bare pi) strips ambient
+    # EVERY entry point (openai, agy, gateway alias, bare pi) strips ambient
     # OpenAI + Anthropic API keys so mid-session /model switching stays subscription-safe.
     (agent / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
     (agent / "settings.json").write_text(json.dumps({"packages": ["npm:pi-claude-bridge@0.11.0"]}))
-    for args in (("openai",), ("antigravity",), ("test",), ()):
+    for args in (("openai",), ("agy",), ("test",), ()):
         inv = invocation(launch(machine, *args, env_extra=ambient))
         assert inv["env"]["OPENAI_API_KEY"] is None, f"OPENAI_API_KEY leaked for {args}"
         assert inv["env"]["OPENAI_BASE_URL"] is None, f"OPENAI_BASE_URL leaked for {args}"

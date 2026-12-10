@@ -36,6 +36,7 @@ const SDK_DIR: string | undefined = sdk.sdkRoot();
 const needsSdk = { skip: SDK_DIR ? false : "Pi runtime SDK (@earendil-works/pi-coding-agent) not installed" };
 
 const SESSION_TOOLS = ["memory_read", "memory_write", "ask_pi_model", "pi_peers"];
+const ANTIGRAVITY_TOOLS = ["web_fetch", "browser_fetch", "browser_inspect", "pi_kb", "pi_jobs", "pi_app"];
 const GLOBAL_TOOLS = [
 	"web_search", "web_fetch", "deep_research", "browser_fetch", "browser_inspect", "pi_kb", "pi_jobs",
 	"pi_app", "pi_dev_doctor", "pi_panel",
@@ -154,6 +155,7 @@ async function body(req: http.IncomingMessage): Promise<string> {
 
 test("profiles expose the exact tool inventory with compact strict schemas", () => {
 	assert.deepEqual(tools.listTools("session").map((tool: any) => tool.name), SESSION_TOOLS);
+	assert.deepEqual(tools.listTools("antigravity").map((tool: any) => tool.name), ANTIGRAVITY_TOOLS);
 	assert.deepEqual(tools.listTools("global").map((tool: any) => tool.name), GLOBAL_TOOLS);
 	assert.deepEqual(tools.listTools("all").map((tool: any) => tool.name), [...SESSION_TOOLS, ...GLOBAL_TOOLS]);
 	for (const tool of tools.listTools("all")) {
@@ -185,6 +187,11 @@ test("callTool never throws: unknown tools, profile scoping, bad cwd and handler
 	const scoped = await tools.callTool("web_search", { query: "x" }, { profile: "session" });
 	assert.equal(scoped.isError, true);
 	assert.match(text(scoped), /not in the session profile/);
+	for (const omitted of ["web_search", "deep_research", "pi_panel", "pi_dev_doctor"]) {
+		const agyScoped = await tools.callTool(omitted, {}, { profile: "antigravity" });
+		assert.equal(agyScoped.isError, true, omitted);
+		assert.match(text(agyScoped), /not in the antigravity profile/);
+	}
 	const badCwd = await tools.callTool("pi_kb", { action: "sources", cwd: path.join(scratch, "missing") });
 	assert.equal(badCwd.isError, true);
 	assert.match(text(badCwd), /cwd does not exist/);
@@ -193,7 +200,7 @@ test("callTool never throws: unknown tools, profile scoping, bad cwd and handler
 	assert.match(text(badAction), /pi_kb action must be one of: search, read, sources/);
 });
 
-for (const profile of ["global", "session", "all"]) {
+for (const profile of ["global", "antigravity", "session", "all"]) {
 	test(`stdio server (--profile=${profile}) answers MCP lifecycle methods under plain node`, posixOnly, async (t) => {
 		const server = startServer(t, { profile });
 		const init = await server.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test" } });
@@ -202,13 +209,19 @@ for (const profile of ["global", "session", "all"]) {
 		assert.equal(init.result.serverInfo.name, profile === "session" ? "pi-session" : "pi-shared");
 		server.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
 		assert.deepEqual((await server.rpc("ping")).result, {});
-		const expected = profile === "session" ? SESSION_TOOLS : profile === "global" ? GLOBAL_TOOLS : [...SESSION_TOOLS, ...GLOBAL_TOOLS];
+		const expected = profile === "session"
+			? SESSION_TOOLS
+			: profile === "antigravity"
+				? ANTIGRAVITY_TOOLS
+				: profile === "global"
+					? GLOBAL_TOOLS
+					: [...SESSION_TOOLS, ...GLOBAL_TOOLS];
 		assert.deepEqual((await server.rpc("tools/list")).result.tools.map((tool: any) => tool.name), expected);
 		// agy probes `server/discover`; unknown methods must be JSON-RPC -32601, not a crash.
 		const discover = await server.rpc("server/discover");
 		assert.equal(discover.error.code, -32601);
 		server.write("{not json\n");
-		const outsider = await server.call(profile === "global" ? "memory_read" : "pi_nope", {});
+		const outsider = await server.call(profile === "global" ? "memory_read" : profile === "antigravity" ? "web_search" : "pi_nope", {});
 		assert.equal(outsider.isError, true);
 		assert.deepEqual((await server.rpc("ping")).result, {});
 		assert.equal(server.messages.filter((message) => message.id === undefined).length, 0, "notifications must not be answered");

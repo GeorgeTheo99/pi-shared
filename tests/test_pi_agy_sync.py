@@ -80,10 +80,11 @@ def test_real_agents_md_rule_fits_and_keeps_preferences_only():
     for kept in ("Always use Peekaboo", "| Need | Tool | Boundary |", "Never print a credential",
                  "check `git status --short`", "Standing authorization", "Default to action",
                  "Simplicity & surgical changes", "native query language", "## Response Style",
-                 "Skill cross-loading"):
+                 "Skill cross-loading", "`search_web` (built-in)", "`pi_app` (`inspect`)", "`pi_app` (`test`)"):
         assert kept in rule, kept
     for omitted in ("agy:omit", "start_goal", "update_goal", "/self-handoff", "`work_plan`",
-                    "subagent_run", "panel_select", "wait_for_condition", "wait_for_jobs"):
+                    "subagent_run", "panel_select", "wait_for_condition", "wait_for_jobs",
+                    "web_search", "deep_research", "`app_inspect`", "`app_test`"):
         assert omitted not in rule, omitted
     assert "\n\n\n" not in rule
 
@@ -96,7 +97,7 @@ def test_mcp_config_mirrors_enabled_servers_in_agy_schema(tmp_path):
     servers = config["mcpServers"]
     assert list(servers) == ["pi-shared", "peekaboo", "freecad", "cloudflare", "github"]
     assert servers["pi-shared"] == {
-        "command": "/usr/bin/node", "args": ["/repo/tools/pi-shared-mcp/server.mjs", "--profile=global"]}
+        "command": "/usr/bin/node", "args": ["/repo/tools/pi-shared-mcp/server.mjs", "--profile=antigravity"]}
     assert servers["peekaboo"] == {
         "command": "/opt/peekaboo", "args": ["mcp", "--allow-foreground"], "env": {"PEEKABOO_TOKEN": SECRET}}
     assert servers["freecad"] == {
@@ -233,7 +234,7 @@ def test_sync_writes_plugin_and_is_idempotent(env):
     assert manifest == {"name": "pi-shared", "displayName": "Pi Shared",
                         "description": manifest["description"], "version": "1.0.0"}
     mcp = json.loads(managed_files(env["gemini"])[2].read_text())["mcpServers"]
-    assert mcp["pi-shared"]["args"] == [str(SHARED_ROOT / "tools/pi-shared-mcp/server.mjs"), "--profile=global"]
+    assert mcp["pi-shared"]["args"] == [str(SHARED_ROOT / "tools/pi-shared-mcp/server.mjs"), "--profile=antigravity"]
     assert set(mcp) == {"pi-shared", "peekaboo", "freecad", "cloudflare", "github"}
     skills = json.loads(managed_files(env["gemini"])[3].read_text())
     assert skills["entries"] == [{"path": str(SHARED_ROOT / "skills"), "exclude": ["handoff", "resume-handoff", "panel"]}]

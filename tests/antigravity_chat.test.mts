@@ -601,6 +601,10 @@ test("auto mode approves only Pi's own MCP tools and plain pi commands; system p
 		assert.equal(shouldAutoApproveInAutoMode(request({ title: `Run mcp_pi-shared_${tool}` })), true, tool);
 		assert.equal(shouldAutoApproveInAutoMode(request({ name: `mcp_pi-shared_pi-shared_${tool}` })), true, tool);
 	}
+	for (const removed of ["web_search", "deep_research", "pi_panel", "pi_dev_doctor"]) {
+		assert.equal(shouldAutoApproveInAutoMode(request({ name: `mcp_pi-shared_${removed}` })), false, removed);
+		assert.equal(shouldAutoApproveInAutoMode(request({ name: `mcp_pi-shared_pi-shared_${removed}` })), false, removed);
+	}
 	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_vercel_deploy" })), false);
 	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_pi-shared_unknown_tool" })), false);
 	assert.equal(shouldAutoApproveInAutoMode(request({ name: "mcp_pi-session_memory_read_all" })), false);
@@ -1239,4 +1243,51 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 
 	// Clean shutdown
 	await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, ctx);
+});
+
+test("extension startup reuses PI_ANTIGRAVITY_MODELS without blocking on agy models and clears env", posixOnly, async (t) => {
+	resetAntigravityModelCache();
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-prelisted-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	// Fake agy that fails if called for `models` — proves PI_ANTIGRAVITY_MODELS bypasses it.
+	const fakeAgy = path.join(dir, "fake-agy.sh");
+	fs.writeFileSync(fakeAgy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+	const prevBin = process.env.PI_ANTIGRAVITY_BIN;
+	const prevPrelisted = process.env.PI_ANTIGRAVITY_MODELS;
+	const prevNoNest = process.env.PI_ANTIGRAVITY_NO_NEST;
+	process.env.PI_ANTIGRAVITY_BIN = fakeAgy;
+	process.env.PI_ANTIGRAVITY_MODELS = [
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+	].join("\n");
+	delete process.env.PI_ANTIGRAVITY_NO_NEST;
+	t.after(() => {
+		if (prevBin === undefined) delete process.env.PI_ANTIGRAVITY_BIN;
+		else process.env.PI_ANTIGRAVITY_BIN = prevBin;
+		if (prevPrelisted === undefined) delete process.env.PI_ANTIGRAVITY_MODELS;
+		else process.env.PI_ANTIGRAVITY_MODELS = prevPrelisted;
+		if (prevNoNest === undefined) delete process.env.PI_ANTIGRAVITY_NO_NEST;
+		else process.env.PI_ANTIGRAVITY_NO_NEST = prevNoNest;
+	});
+
+	const providers = new Map<string, any>();
+	const piMock = {
+		registerProvider(name: string, config: any) { providers.set(name, config); },
+		registerEntryRenderer() {},
+		registerCommand() {},
+		on() {},
+		getActiveTools: () => [],
+		setActiveTools() {},
+		appendEntry() {},
+		getSessionName: () => undefined,
+		setSessionName() {},
+	};
+
+	await antigravityChatExtension(piMock as any);
+
+	const provider = providers.get("antigravity");
+	assert.ok(provider, "antigravity provider registered");
+	assert.deepEqual(provider.models.map((m: any) => m.id), ["gemini-4-neon", "gemini-4-carbon"]);
+	assert.equal(process.env.PI_ANTIGRAVITY_MODELS, undefined, "PI_ANTIGRAVITY_MODELS cleared after startup");
 });
