@@ -282,8 +282,9 @@ default so previous user and assistant messages stay visible without live
 scroll/redraw jitter. A rolling tail of recent tool calls and live subagents
 render in a single widget above the editor, with a collapsible summary
 entry appended when a run finishes (`Ctrl+O` expands every tool card in full).
-Use `/activity` to switch between `compact` and `verbose` inline tool cards, or
-set `PI_ACTIVITY_VIEW=verbose`. Yields to Antigravity chat when that provider is
+Use `/activity` to switch between `compact` and `verbose` inline tool cards (or
+set `PI_ACTIVITY_VIEW=verbose`), and `/thinking-view` to condense thinking blocks
+into 1-line headlines. Yields to Antigravity chat when that provider is
 active. [Activity-view behavior](extensions/activity-view/README.md).
 
 ### Narrow-terminal footer

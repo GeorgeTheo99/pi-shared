@@ -1109,7 +1109,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerCommand("thinking", {
+	pi.registerCommand("thinking-view", {
 		description: "Toggle thinking block display (full | compact headlines | status). Default: full.",
 		getArgumentCompletions: (prefix) => {
 			const clean = prefix.trim().toLowerCase();
@@ -1132,7 +1132,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			} else if (arg === "full" || arg === "verbose" || arg === "off") {
 				nextMode = "full";
 			} else {
-				ctx.ui.notify(`Unknown option "${arg}". Usage: /thinking [full | compact | status]`, "error");
+				ctx.ui.notify(`Unknown option "${arg}". Usage: /thinking-view [full | compact | status]`, "error");
 				return;
 			}
 
@@ -1145,7 +1145,7 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 			}
 			ctx.ui.notify(
 				thinkingMode === "compact"
-					? "Thinking view: compact (1-line thought headlines; /thinking full to expand)"
+					? "Thinking view: compact (1-line thought headlines; /thinking-view full to expand)"
 					: "Thinking view: full (uncondensed thinking blocks)",
 				"info",
 			);

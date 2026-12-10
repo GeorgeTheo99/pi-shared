@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	createCodemodeExtension,
 	DefaultResourceLoader,
+	InteractiveMode,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -671,7 +673,7 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 	}
 });
 
-test("real SDK: live subagent tool_execution_update, background subagent snapshots, and /thinking toggle", { timeout: 20000 }, async () => {
+test("real SDK: live subagent tool_execution_update, background subagent snapshots, and /thinking-view toggle", { timeout: 20000 }, async () => {
 	resetActivityStateForTests();
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-subagents-")));
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
@@ -826,8 +828,12 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 		assert.equal(applyTransforms(rawThought, "assistant-thinking", true), rawThought);
 		assert.equal(applyTransforms(rawThought, "assistant", false), rawThought);
 
-		// /thinking compact enables condensation and refreshes existing transcript components
-		const thinkingCmd = session.extensionRunner.getCommand("thinking");
+		// /thinking-view compact enables condensation without conflicting with Pi's built-in /thinking command
+		assert.equal(session.extensionRunner.getCommand("thinking"), undefined);
+		const getConflictDiagnostics = (InteractiveMode.prototype as any).getBuiltInCommandConflictDiagnostics;
+		assert.equal(typeof getConflictDiagnostics, "function");
+		assert.deepEqual(getConflictDiagnostics(session.extensionRunner), []);
+		const thinkingCmd = session.extensionRunner.getCommand("thinking-view");
 		assert.ok(thinkingCmd);
 		const prevRefreshes = hiddenThinkingRefreshes;
 		await thinkingCmd.handler("compact", {
@@ -1255,4 +1261,31 @@ test("real SDK: built-in QuickJS codemode streams live nested call activity and 
 		else process.env.PI_ACTIVITY_VIEW = previousActivityEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("real SDK: no pi-shared extension command conflicts with Pi built-in interactive commands", () => {
+	const extensionsRoot = fileURLToPath(new URL("../extensions", import.meta.url));
+	const walk = (dir: string): string[] =>
+		readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+			if (entry.name === "node_modules") return [];
+			const full = join(dir, entry.name);
+			if (entry.isDirectory()) return walk(full);
+			return /\.(ts|mts|js|mjs)$/.test(entry.name) ? [full] : [];
+		});
+
+	const registered: Array<{ name: string; invocationName: string; sourceInfo: { path: string } }> = [];
+	for (const file of walk(extensionsRoot)) {
+		const src = readFileSync(file, "utf8");
+		for (const [, name] of src.matchAll(/\bregisterCommand\(\s*["']([^"']+)["']/g)) {
+			registered.push({ name, invocationName: name, sourceInfo: { path: file } });
+		}
+	}
+	assert.ok(registered.length >= 20, `expected >=20 extension commands, found ${registered.length}`);
+
+	const getConflictDiagnostics = (InteractiveMode.prototype as any).getBuiltInCommandConflictDiagnostics;
+	assert.equal(typeof getConflictDiagnostics, "function");
+	assert.deepEqual(
+		getConflictDiagnostics({ getRegisteredCommands: () => registered }),
+		[],
+	);
 });

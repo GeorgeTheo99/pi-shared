@@ -14,7 +14,7 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
   - **Model-wait elapsed timer**: updates Pi's working bar (`setWorkingMessage`) and widget header with `Waiting for <model> (<elapsed>)…` between tool completion (or slow initial TTFT) and the first streamed model token so provider stalls are distinguishable from tool execution.
 - **Optional compact 1-line thought headlines**:
   - Full uncondensed thinking blocks are shown by default.
-  - When enabled (`/thinking compact` or `PI_THINKING_VIEW=compact`), condenses visible `assistant-thinking` blocks in the transcript into a single line (`Thinking: <headline>`) using Gemini bold headings when present or the first sentence otherwise, updating live while streaming.
+  - When enabled (`/thinking-view compact` or `PI_THINKING_VIEW=compact`), condenses visible `assistant-thinking` blocks in the transcript into a single line (`Thinking: <headline>`) using Gemini bold headings when present or the first sentence otherwise, updating live while streaming.
   - Compact mode requires Pi's `hideThinkingBlock` setting to be `false` (when `true`, Pi bypasses markdown transformers and prints its static `Thinking...` label).
 - **Clean transcript with full drill-down**:
   - Built-in and extension tool calls render as 0 lines when collapsed so previous conversation turns stay visible.
@@ -29,7 +29,7 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
 
 - `/activity` — toggle between `compact` and `verbose` (inline tool cards).
 - `/activity compact` | `/activity verbose` | `/activity status` — set or inspect the activity mode.
-- `/thinking` — toggle between `full` (uncondensed thinking blocks, default) and `compact` (1-line thought headlines).
-- `/thinking full` | `/thinking compact` | `/thinking status` — set or inspect thinking display mode.
+- `/thinking-view` — toggle between `full` (uncondensed thinking blocks, default) and `compact` (1-line thought headlines).
+- `/thinking-view full` | `/thinking-view compact` | `/thinking-view status` — set or inspect thinking display mode.
 - `PI_ACTIVITY_VIEW=verbose` (or `0` / `off`) — start sessions in stock verbose inline tool mode.
 - `PI_THINKING_VIEW=compact` (or `on` / `1` / `true` / `headlines`) — start sessions with 1-line condensed thinking headlines.
