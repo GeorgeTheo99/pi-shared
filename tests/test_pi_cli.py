@@ -1366,6 +1366,79 @@ def test_agy_shortcut_requires_direct_and_agy_binary_and_resolves_models(machine
     assert disabled.returncode == 1 and "pi agy is unavailable" in disabled.stderr
 
 
+def test_agy_models_disk_cache_hits_when_warm_and_falls_back_on_failure(machine, tmp_path):
+    assert render(machine, "--direct-launchers").returncode == 0
+    calls_log = tmp_path / "agy-calls.log"
+    models_file = tmp_path / "agy-models.tsv"
+    models_file.write_text(
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+    )
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        f"echo call >> {calls_log}\n"
+        f"cat {models_file}\n"
+    )
+    fake_agy.chmod(0o755)
+    ag_env = {"PI_ANTIGRAVITY_BIN": str(fake_agy)}
+    cache_file = machine["home"] / ".pi/agy-models-cache.json"
+
+    # First call populates the disk cache.
+    first = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    assert "agy neon" in {row["alias"] for row in first["models"]}
+    assert cache_file.is_file()
+    assert len(calls_log.read_text().splitlines()) == 1
+
+    # Subsequent calls within TTL reuse the disk cache without re-running `agy models`.
+    second = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    assert "agy neon" in {row["alias"] for row in second["models"]}
+    assert invocation(launch(machine, "agy", "neon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon",
+    ]
+    assert len(calls_log.read_text().splitlines()) == 1
+
+    # An unknown selector on a warm cache triggers one live refresh before failing.
+    models_file.write_text(
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+        "gemini-4-xenon-high\tGemini 4 Xenon (High)\n"
+    )
+    assert invocation(launch(machine, "agy", "xenon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-xenon",
+    ]
+    assert len(calls_log.read_text().splitlines()) == 2
+
+    # When the agy binary changes (e.g. self-update) and fails, stale cache still serves
+    # both `pi models --json` and `pi agy <selector>`.
+    fake_agy.write_text("#!/bin/sh\nexit 1\n")
+    fake_agy.chmod(0o755)
+    fallback_listed = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    fallback_rows = {row["alias"]: row for row in fallback_listed["models"]}
+    assert fallback_rows["agy neon"]["model"] == "gemini-4-neon"
+    assert fallback_rows["agy xenon"]["model"] == "gemini-4-xenon"
+    assert invocation(launch(machine, "agy", "neon", env_extra=ag_env))["argv"] == [
+        "--provider", "antigravity", "--model", "gemini-4-neon",
+    ]
+
+    # When the updated binary recovers with a new model list, cache refreshes automatically.
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        "printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n"
+        "gemini-4-argon-high\\tGemini 4 Argon (High)\\n'\n"
+    )
+    fake_agy.chmod(0o755)
+    recovered = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    recovered_aliases = {row["alias"] for row in recovered["models"]}
+    assert "agy argon" in recovered_aliases
+    assert "agy xenon" not in recovered_aliases
+
+    # Corrupt cache is ignored safely and rebuilt on the next live probe.
+    cache_file.write_text("{not valid json")
+    rebuilt = json.loads(launch(machine, "models", "--direct", "--json", env_extra=ag_env, upstream=False).stdout)
+    assert "agy argon" in {row["alias"] for row in rebuilt["models"]}
+    assert json.loads(cache_file.read_text())["version"] == 1
+
+
 # --- unified claude-bridge shortcuts & profile-driven env hygiene ----------
 
 def install_claude_bridge_stub(machine, models):

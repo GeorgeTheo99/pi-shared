@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {"install", "remove", "uninstall", "update", "list", "config", "auth", "setup", "help", "version"}
@@ -749,37 +750,112 @@ def native_model_file(config, profile):
 
 
 ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-neon"
+ANTIGRAVITY_MODELS_CACHE_TTL = 300
 ANTIGRAVITY_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ANTIGRAVITY_EFFORT_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$", re.IGNORECASE)
 ANTIGRAVITY_EFFORT_LABEL_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
 ANTIGRAVITY_THINKING_RE = re.compile(r":(off|minimal|low|medium|high|xhigh|max)$", re.IGNORECASE)
 
 
-def antigravity_models(env=None, *, timeout=10):
-    """Return `(raw_slug, base_slug, display_name)` entries from `agy models`."""
+def _antigravity_cache_path(env=None):
+    source = os.environ if env is None else env
+    launcher = source.get("PI_LAUNCHER_CONFIG", "").strip()
+    if launcher:
+        return Path(launcher).expanduser().absolute().parent / "agy-models-cache.json"
+    home = source.get("HOME", "").strip()
+    base = Path(home) if home else Path.home()
+    return base / ".pi" / "agy-models-cache.json"
+
+
+def _parse_antigravity_pairs(pairs):
+    entries = []
+    for raw_slug, name in pairs:
+        if not isinstance(raw_slug, str) or not isinstance(name, str):
+            continue
+        raw_slug, name = raw_slug.strip(), name.strip()
+        if raw_slug and ANTIGRAVITY_SLUG_RE.fullmatch(raw_slug) and name:
+            base_slug = ANTIGRAVITY_EFFORT_RE.sub("", raw_slug) or raw_slug
+            entries.append((raw_slug, base_slug, name))
+    return entries
+
+
+def _read_antigravity_cache(binary, env=None):
+    """Return `(entries, is_fresh)` from the disk cache for `binary`, or `([], False)`."""
+    cache_path = _antigravity_cache_path(env)
+    resolved = str(Path(binary).resolve())
+    try:
+        raw = read_owned(cache_path, missing=True)
+        if not raw:
+            return [], False
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1 or data.get("binary") != resolved:
+            return [], False
+        raw_models = data.get("models")
+        if not isinstance(raw_models, list):
+            return [], False
+        entries = _parse_antigravity_pairs(
+            (item[0], item[1]) for item in raw_models if isinstance(item, list) and len(item) == 2
+        )
+        if not entries:
+            return [], False
+        updated_at = data.get("updatedAt")
+        try:
+            st = Path(binary).stat()
+            age = time.time() - updated_at if isinstance(updated_at, (int, float)) else -1
+            fresh = (
+                data.get("binaryMtimeNs") == st.st_mtime_ns
+                and data.get("binarySize") == st.st_size
+                and 0 <= age <= ANTIGRAVITY_MODELS_CACHE_TTL
+            )
+        except OSError:
+            fresh = False
+        return entries, fresh
+    except (OSError, ValueError):
+        return [], False
+
+
+def _write_antigravity_cache(binary, entries, env=None):
+    cache_path = _antigravity_cache_path(env)
+    try:
+        st = Path(binary).stat()
+        payload = {
+            "version": 1,
+            "binary": str(Path(binary).resolve()),
+            "binaryMtimeNs": st.st_mtime_ns,
+            "binarySize": st.st_size,
+            "updatedAt": time.time(),
+            "models": [[raw_slug, name] for raw_slug, _base, name in entries],
+        }
+        atomic_write(cache_path, dump(payload))
+    except (OSError, ValueError):
+        pass
+
+
+def antigravity_models(env=None, *, timeout=10, refresh=False):
+    """Return `(raw_slug, base_slug, display_name)` entries from `agy models`, with a disk cache fallback."""
     binary = antigravity_binary(env)
     if not binary:
         return []
+    cached, fresh = _read_antigravity_cache(binary, env)
+    if fresh and not refresh:
+        return cached
+    entries = []
     try:
         result = subprocess.run(
             [binary, "models"],
             env=os.environ if env is None else env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
         )
+        if result.returncode == 0:
+            entries = _parse_antigravity_pairs(
+                line.split("\t", 1) for line in result.stdout.splitlines() if "\t" in line
+            )
     except (OSError, subprocess.SubprocessError):
-        return []
-    if result.returncode != 0:
-        return []
-    entries = []
-    for line in result.stdout.splitlines():
-        if "\t" not in line:
-            continue
-        raw_slug, name = line.split("\t", 1)
-        raw_slug, name = raw_slug.strip(), name.strip()
-        if raw_slug and ANTIGRAVITY_SLUG_RE.fullmatch(raw_slug) and name:
-            base_slug = ANTIGRAVITY_EFFORT_RE.sub("", raw_slug) or raw_slug
-            entries.append((raw_slug, base_slug, name))
-    return entries
+        entries = []
+    if entries:
+        _write_antigravity_cache(binary, entries, env)
+        return entries
+    return cached
 
 
 def antigravity_models_payload(listed):
@@ -951,7 +1027,7 @@ def model_listing(config):
     native_profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
     agy_listed = []
     if (ag := antigravity_route(config)) is not None:
-        agy_listed = antigravity_models(timeout=3)
+        agy_listed = antigravity_models(timeout=8)
         if agy_listed:
             ag = {**ag, "model": agy_listed[0][1]}
         routes["agy"] = ag
@@ -1210,7 +1286,7 @@ def main(argv=None):
             if not agy_is_alias:
                 if len(argv) > 3:
                     raise ValueError("Usage: pi agy --list-models [search]")
-                listed = antigravity_models(env)
+                listed = antigravity_models(env, refresh=True)
                 if listed:
                     env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(listed)
                 search = argv[2] if len(argv) == 3 else "antigravity"
@@ -1318,7 +1394,16 @@ def main(argv=None):
                                 f"pi agy: could not list models from `agy models` to resolve {agy_selector!r}; "
                                 f"check `agy models` or pass `pi agy --model <slug>`"
                             )
-                        chosen, agy_thinking = pick_antigravity_model(listed, agy_selector)
+                        try:
+                            chosen, agy_thinking = pick_antigravity_model(listed, agy_selector)
+                        except ValueError:
+                            refreshed = antigravity_models(env, refresh=True)
+                            if refreshed and refreshed != listed:
+                                listed = refreshed
+                                env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(listed)
+                                chosen, agy_thinking = pick_antigravity_model(listed, agy_selector)
+                            else:
+                                raise
                         if save and ANTIGRAVITY_THINKING_RE.search(agy_selector):
                             raise ValueError("pi agy: --default saves the model only; omit :<thinking>")
                         route = {**route, "model": chosen}
