@@ -582,6 +582,36 @@ def test_session_flags_suppress_implicit_default_profile(machine, flag):
     assert inv["env"]["PI_CODING_AGENT_DIR"] is None
 
 
+def test_agent_dir_flag_is_respected_and_forwarded(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    assert launch(machine, "test", "--default").returncode == 0
+    custom = machine["home"] / "custom-agent"
+    custom.mkdir()
+    (custom / "settings.json").write_text(json.dumps({
+        "defaultProvider": "openai", "defaultModel": "gpt-6-sol"}))
+    (custom / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
+
+    # Plain launch (and OSC 7577 resume commands) with --agent-dir do not inject
+    # config defaultProfile, forward --agent-dir verbatim, and sanitize env from
+    # the --agent-dir profile rather than ~/.pi/agent.
+    inv = invocation(launch(machine, "--agent-dir", str(custom), "--session", "sess-1",
+                            env_extra={"OPENAI_API_KEY": "sk-ambient"}))
+    assert inv["argv"] == ["--agent-dir", str(custom), "--session", "sess-1"]
+    assert inv["env"]["PI_CODING_AGENT_DIR"] is None
+    assert inv["env"]["OPENAI_API_KEY"] is None
+
+    # Shortcut launch with --agent-dir reads that profile's saved default.
+    inv = invocation(launch(machine, "openai", "--agent-dir", str(custom)))
+    assert inv["argv"] == ["--provider", "openai", "--model", "gpt-6-sol", "--agent-dir", str(custom)]
+    assert inv["env"]["PI_CODING_AGENT_DIR"] is None
+
+    # --agent-dir value starting with '-' is not misparsed as a utility flag,
+    # and suppresses route profile injection into PI_CODING_AGENT_DIR.
+    inv = invocation(launch(machine, "test", "--agent-dir", "--help"))
+    assert inv["argv"] == ["--provider", "model-gateway", "--model", "test-1", "--agent-dir", "--help"]
+    assert inv["env"]["PI_CODING_AGENT_DIR"] is None
+
+
 # --- read-only interfaces --------------------------------------------------
 
 def test_launcher_check_and_list_work_without_upstream(machine):

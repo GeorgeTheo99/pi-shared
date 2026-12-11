@@ -565,7 +565,7 @@ def configure(path, overrides):
 STOCK_VALUES = {"--provider", "--model", "--models", "--mode", "--api-key", "--thinking", "--session",
                 "--fork", "--session-id", "--session-dir", "--name", "-n", "--tools", "-t", "--exclude-tools", "-xt",
                 "-e", "--extension", "--skill", "--prompt-template", "--theme", "--system-prompt",
-                "--append-system-prompt", "--tui-mode", "--use-theme", "--export"}
+                "--append-system-prompt", "--tui-mode", "--use-theme", "--export", "--agent-dir"}
 
 
 def options(argv):
@@ -1259,6 +1259,8 @@ def main(argv=None):
         executable = upstream()
         env = dict(os.environ)
         opts = options(argv)
+        agent_dir_arg = option_value(argv, "--agent-dir")
+        explicit_profile = str(Path(agent_dir_arg).expanduser().resolve()) if agent_dir_arg else None
         if argv[:1] == ["claude"] and len(argv) >= 2:
             # Handle `pi claude install|list|...` and `pi claude --list-models [search]`
             # in the unified profile (unless a gateway alias explicitly claims `claude`).
@@ -1317,7 +1319,7 @@ def main(argv=None):
         if not utility and not literal and route is None and argv and (
                 argv[0] == "claude" or argv[0] in CLAUDE_FAMILIES):
             shortcut = argv[0]
-            profile = env.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi/agent")
+            profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi/agent")
             if not loads_claude_bridge(profile):
                 raise ValueError(claude_missing_error(shortcut, profile, env))
             if explicit_model:
@@ -1361,7 +1363,7 @@ def main(argv=None):
                 # A GPT model override stays on the ChatGPT plan, never an OpenAI API key.
                 if (alias == "openai" and route["provider"] == "openai"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
-                    profile = env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
+                    profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
                     argv = ["--provider", subscription_provider(profile), *argv]
                 # An Antigravity model override stays on the antigravity provider.
                 if (alias == "agy" and route["provider"] == "antigravity"
@@ -1376,8 +1378,8 @@ def main(argv=None):
                     argv = ["--provider", "claude-bridge", *argv]
                 route = None  # Explicit stock selection wins, with no implicit profile switch.
         if route:
-            profile = env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
-            if "PI_CODING_AGENT_DIR" not in env and route["profile"]:
+            profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
+            if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and route["profile"]:
                 env["PI_CODING_AGENT_DIR"] = profile
             if alias == "openai" and route["provider"] == "openai" and not route["gateway"]:
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
@@ -1424,7 +1426,7 @@ def main(argv=None):
                 settings.update(defaultProvider=route["provider"], defaultModel=route["model"])
                 atomic_write(settings_path, dump(settings))
                 # Explicit profiles never change the profile of future unqualified invocations.
-                if config is not None and "PI_CODING_AGENT_DIR" not in os.environ:
+                if config is not None and not explicit_profile and "PI_CODING_AGENT_DIR" not in os.environ:
                     config["defaultProfile"] = route["profile"]
                     atomic_write(path, dump(config))
                 print(f"Saved Pi default: {route['provider']}/{route['model']}", file=sys.stderr)
@@ -1439,17 +1441,17 @@ def main(argv=None):
             if model:
                 argv = ["--model", model, *argv]
         elif config and not explicit_model and not opts & {"--resume", "-r", "--continue", "-c", "--session", "--fork"}:
-            if "PI_CODING_AGENT_DIR" not in env and config.get("defaultProfile"):
+            if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and config.get("defaultProfile"):
                 env["PI_CODING_AGENT_DIR"] = config["defaultProfile"]
         if not utility:
-            active_profile = env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
+            active_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
             sanitize_provider_env(env, active_profile, config, route=route, alias=alias,
                                   explicit_provider=option_value(argv, "--provider"))
         # Repair only the configured gateway profile when it is a dedicated non-default profile.
         if not utility and not explicit_model and config:
             values = generation_values(config["generation"]["args"])
             gateway_profile = values.get("--pi-agent-dir") or str(Path.home() / ".pi/agent")
-            active_profile = env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
+            active_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
             if active_profile == gateway_profile and (route and route["gateway"] or config.get("defaultProfile") == active_profile):
                 config = refresh(path, config)
                 repair_env = dict(env, PI_OMLX_AGENT_DIR=active_profile, PI_SHARED_DIR=str(ROOT))
@@ -1459,7 +1461,7 @@ def main(argv=None):
         if config and not utility:
             # Models in Pi's subscription catalog get their context ceiling. Both
             # native subscription overrides and gateway providers coexist in models.json.
-            profile = Path(env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
+            profile = Path(explicit_profile or env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
             shortcut = config["routes"].get("openai") or {}
             native = Path(shortcut.get("profile") or Path.home() / ".pi/agent").expanduser()
             try:
