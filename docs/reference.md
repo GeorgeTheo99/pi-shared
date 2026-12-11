@@ -654,8 +654,8 @@ python3 bin/pi-browser-check
 The profile check loads extensions through the installed Pi SDK, inspects its
 error list, and fails on process errors, missing reports, or timeouts. It does
 not call a model or source shell startup files. Optional browser readiness has
-separate `READY`/`WARN` results, or `DISABLED` when a distribution explicitly
-sets `browserWorkerEnabled=false`; see the browser extension README. The doctor's
+separate `READY`/`WARN` results, or `DISABLED` when unconfigured or when
+`browserWorkerEnabled=false`; see the browser extension README. The doctor's
 static `web_search` row reports `selected`, `disabled` (`webSearchEnabled=false`, the
 distribution brings its own search tools; see the websearch README), or
 `invalid_config`. Successful
@@ -718,7 +718,7 @@ directory, so a per-session profile may ask again in each new session.
 1. Install Pi separately, plus Python 3 and Node/npm. Clone this repo anywhere; use a reviewed release/revision for reproducibility. `~/local_code` is only a suggested location.
 2. Run `./install.sh --no-catalog` for shared tools without a model-gateway catalog. The installer preserves existing settings, registers this checkout globally, wires helper/context symlinks, and runs locked `npm ci --ignore-scripts` in extensions with lockfiles. Use the catalog options above when needed. Plain `pi install git:…` alone does not install these nested extension dependencies.
 3. For search/research, separately install/configure `local_web_search` (Brave Search). Provision its private Brave key **before** starting its installer, following that repository's README. Override the default `http://127.0.0.1:8889/mcp` with `PI_WEBSEARCH_MCP_URL`, `SEARCH_MCP_URL`, `WEBSEARCH_MCP_URL`, or the research config. Missing search affects search/research calls, not unrelated Pi tools.
-4. For public browser tools, use pi-setup's recommended `browser-worker` module (automatic local service/token provisioning), or install it independently as documented in [Pi Browser Capture](../extensions/pi-browser-capture/README.md). Its persisted client URL/token path are honored by the native wrapper and checker; environment overrides still take precedence. If not using it, merge `"browserWorkerEnabled": false` into `~/.pi/research/config.json`; this suppresses optional-worker warnings, not search or `app_*`.
+4. For optional public browser tools (`browser_fetch` / `browser_inspect`), deploy a standalone `browser-worker` service independently as documented in [Pi Browser Capture](../extensions/pi-browser-capture/README.md). When unconfigured (no `browserWorker*` / `BROWSER_WORKER_*` settings and no `~/srv/browser-worker/shared/tokens/pi-production` token file), the wrapper stays silent without startup warnings. If a default token file exists and you want to opt out, merge `"browserWorkerEnabled": false` into `~/.pi/research/config.json`; this suppresses optional-worker activation, not search or `app_*`.
 5. For private `app_inspect`/`app_test` use, install Chromium explicitly (see below) and set `BROWSER_MCP_APP_BASE_URL` / `BROWSER_MCP_APP_ALLOWED_HOSTS` for the intended app. These tools do not use browser-worker.
 6. Run the static doctor, then explicitly chosen dependency/import/service checks. Restart Pi or run `/reload`, then use `/mcp` and `dev_doctor` to see both MCP integration paths. Failed optional services must remain clearly reported as unavailable, not mistaken for successful full setup.
 

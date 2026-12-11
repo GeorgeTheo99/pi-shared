@@ -157,12 +157,39 @@ class BrowserCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(requests), 1)
 
-    def test_missing_default_token_is_optional_and_no_files_created(self):
+    def test_unconfigured_worker_is_disabled_and_default_token_auto_selects(self):
         del self.env["BROWSER_WORKER_MCP_TOKEN_FILE"]
         del self.env["BROWSER_WORKER_MCP_URL"]
         before = list(self.root.iterdir())
-        self.assert_warn(self.run_check(), "missing")
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.startswith("DISABLED:"), result.stdout)
+        self.assertIn("not configured", result.stdout)
+        static = self.run_check("--json", "--static")
+        self.assertEqual(static.returncode, 0, static.stdout + static.stderr)
+        row = json.loads(static.stdout)["capabilities"][0]
+        self.assertEqual(row["outcome"], "disabled")
+        self.assertFalse(row["selected"])
+        self.assertEqual(row["configured"], "no")
         self.assertEqual(before, list(self.root.iterdir()))
+
+        # Explicit browserWorkerEnabled=true still warns when the default token is absent.
+        config = self.root / ".pi/research/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"browserWorkerEnabled": True}))
+        self.assert_warn(self.run_check(), "missing")
+        config.unlink()
+
+        # Presence of ~/srv/browser-worker/shared/tokens/pi-production auto-selects without config.json.
+        default_token = self.root / "srv/browser-worker/shared/tokens/pi-production"
+        default_token.parent.mkdir(parents=True)
+        default_token.write_text(TOKEN + "\n")
+        static = self.run_check("--json", "--static")
+        self.assertEqual(static.returncode, 0, static.stdout + static.stderr)
+        row = json.loads(static.stdout)["capabilities"][0]
+        self.assertEqual(row["outcome"], "not_checked")
+        self.assertTrue(row["selected"])
+        self.assertEqual(row["configured"], "yes")
 
     def test_missing_empty_and_malformed_token_no_request(self):
         with server() as (url, requests):

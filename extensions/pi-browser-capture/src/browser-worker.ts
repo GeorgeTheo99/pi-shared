@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringEnum } from "./string-enum.ts";
@@ -64,10 +64,39 @@ function workerConfig(): Record<string, unknown> {
   return values;
 }
 
+function defaultTokenPath(): string {
+  return join(homedir(), "srv", "browser-worker", "shared", "tokens", "pi-production");
+}
+
+function defaultTokenPresent(): boolean {
+  try {
+    lstatSync(defaultTokenPath());
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    return true;
+  }
+}
+
+function isWorkerSelected(config: Record<string, unknown>): boolean {
+  if (config.browserWorkerEnabled === false) return false;
+  if (config.browserWorkerEnabled === true) return true;
+  if (
+    process.env.BROWSER_WORKER_MCP_URL !== undefined ||
+    process.env.BROWSER_WORKER_MCP_TOKEN_FILE !== undefined ||
+    config.browserWorkerMcpUrl !== undefined ||
+    config.browserWorkerTokenFile !== undefined
+  ) {
+    return true;
+  }
+  return defaultTokenPresent();
+}
+
 function token(config: Record<string, unknown>): string {
   const tokenFile = process.env.BROWSER_WORKER_MCP_TOKEN_FILE ??
     (config.browserWorkerTokenFile as string | undefined) ??
-    join(homedir(), "srv", "browser-worker", "shared", "tokens", "pi-production");
+    defaultTokenPath();
   let value: string;
   try {
     value = readFileSync(tokenFile, "utf8").trim();
@@ -235,18 +264,20 @@ export default async function register(pi: ExtensionAPI) {
   // Async factory initialization is awaited by Pi before tools are exposed.
   // Importing this module alone performs no network or token-file access.
   try {
-    // A distribution may explicitly select a different web backend. Do not
-    // probe or warn about an unselected standalone browser capability.
+    // browser-worker is an optional standalone service. Stay silent when
+    // unconfigured (no explicit config/env and no default token file), while
+    // auto-activating when the default token exists or warning if configured
+    // and failing readiness.
     const config = workerConfig();
-    if (config.browserWorkerEnabled === false) return;
+    if (!isWorkerSelected(config)) return;
     await probe(config);
   } catch (error) {
     const reason = error instanceof Error ? error.message : "readiness check failed";
     const message = `Optional public browser tools disabled: ${reason}. ` +
       "Run pi-shared/bin/pi-browser-check; configure BROWSER_WORKER_MCP_URL " +
       "(default http://127.0.0.1:8890/mcp) and BROWSER_WORKER_MCP_TOKEN_FILE " +
-      "(default ~/srv/browser-worker/shared/tokens/pi-production) for a separately managed browser-worker. " +
-      "Install/repair the browser-worker dependency with pi-setup (or browser-worker/install.sh); its local production token is created automatically. " +
+      "(default ~/srv/browser-worker/shared/tokens/pi-production) for a separately managed browser-worker, " +
+      "or set browserWorkerEnabled: false in ~/.pi/research/config.json to silence this warning. " +
       "See pi-shared/extensions/pi-browser-capture/README.md, then restart Pi or /reload. app_inspect/app_test are unaffected.";
     pi.on("session_start", (_event, ctx) => {
       if (ctx.hasUI) ctx.ui.notify(message, "warning");

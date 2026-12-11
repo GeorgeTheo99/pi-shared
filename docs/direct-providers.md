@@ -10,11 +10,9 @@ The new explicit setup choice is:
 ```sh
 pi-shared setup --mode direct --plan
 pi-shared setup --mode direct
-# Shared resources only, without browser-worker/Chromium:
-pi-shared setup --mode direct --without-browser
 ```
 
-Direct mode installs shared resources and any separately selected browser/search
+Direct mode installs shared resources and any separately selected search
 components, **not model-gateway or oMLX**. Pi owns provider authentication and model
 selection. Use `/login` and `/model` inside Pi, or its native `--provider` and
 `--model` options. Provider/API credentials are not collected by this setup.

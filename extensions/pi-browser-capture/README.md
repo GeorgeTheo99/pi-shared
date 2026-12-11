@@ -19,32 +19,33 @@ BROWSER_WORKER_MCP_TOKEN_FILE=~/srv/browser-worker/shared/tokens/pi-production
 ```
 
 The token value is read from the owner-only file for each call and is never stored in Pi settings.
-The recommended `browser-worker` module in pi-setup provisions a local browser,
-service and distinct owner-only `pi-production` token automatically. No external
-API key is required, and credentials are never copied from another machine.
-At startup an authenticated, read-only `tools/list` check must identify exactly
-these two browser tools; otherwise they remain disabled and Pi reports an
-actionable warning. `app_inspect`/`app_test` are unaffected. After setup, check the worker and
-restart Pi or run `/reload`:
+`browser-worker` is an optional, independently managed service (not installed by `pi-setup`).
+When unconfigured—`browserWorkerEnabled` is not `true`, no `BROWSER_WORKER_MCP_URL` /
+`BROWSER_WORKER_MCP_TOKEN_FILE` or `browserWorkerMcpUrl` / `browserWorkerTokenFile` is set, and
+the default token file `~/srv/browser-worker/shared/tokens/pi-production` does not exist—the
+wrapper stays silent at startup without probing `:8890` or emitting warnings.
+When `~/srv/browser-worker/shared/tokens/pi-production` exists (created automatically by
+`browser-worker/install.sh`) or `browser-worker` is explicitly enabled/configured, startup runs
+an authenticated, read-only `tools/list` check that must identify exactly these two browser tools;
+otherwise they remain disabled and Pi reports an actionable warning. `app_inspect`/`app_test` are
+unaffected. Check the worker and restart Pi or run `/reload`:
 
 ```bash
 python3 ~/local_code/pi-shared/bin/pi-browser-check
 ```
 
 Exit `0` with `READY:` means authenticated inventory is ready (not a browser-execution test).
-Exit `2` with `WARN:` means a selected optional capability is unavailable.
+Exit `0` with `DISABLED:` means `browser-worker` is unconfigured or explicitly disabled.
+Exit `2` with `WARN:` means an enabled/configured optional capability is unavailable.
 
-Distributions that select a separate web-research backend can explicitly set
-`"browserWorkerEnabled": false` in `~/.pi/research/config.json`. Then these two
-standalone browser tools are not loaded or probed, there is no unconfigured-worker
-startup warning, and the checker reports `DISABLED:` (exit `0`), not `READY:`.
+Set `"browserWorkerEnabled": false` in `~/.pi/research/config.json` to disable these two
+standalone browser tools even when a default token file or environment variable is present.
 This does not disable `web_search`/`web_fetch` or `app_inspect`/`app_test`, and does not imply that
-the alternative backend supports screenshots or interactive browser sessions.
-Omitting the setting, or setting it to `true`, preserves the generic default.
+an alternative backend supports screenshots or interactive browser sessions.
 
-The installer persists `browserWorkerMcpUrl` and `browserWorkerTokenFile` alongside
-that selection so custom ports/data directories work in a new shell. Environment
-variables shown above take precedence over these file values. The token **value**
+Custom deployments can persist `browserWorkerMcpUrl` and `browserWorkerTokenFile` (and optionally
+`"browserWorkerEnabled": true`) in `~/.pi/research/config.json` so custom ports/data directories
+work in a new shell. Environment variables shown above take precedence over these file values. The token **value**
 is only in the service's private token file. Research routing keys
 (`websearchMcpUrl`, `mcpUrl`) are independent and are not changed by worker setup. URLs must be canonical,
 uncredentialed loopback HTTP `/mcp` endpoints with an explicit port; proxies and

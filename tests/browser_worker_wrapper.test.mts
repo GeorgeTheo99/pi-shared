@@ -87,6 +87,9 @@ function selectWorker(value: unknown) {
 
 test("explicitly unselected worker has no tools, token access, network, or startup warning", async () => {
   selectWorker(false);
+  const defaultToken = join(root, "srv", "browser-worker", "shared", "tokens", "pi-production");
+  mkdirSync(join(root, "srv", "browser-worker", "shared", "tokens"), { recursive: true });
+  writeFileSync(defaultToken, `${marker}\n`, { mode: 0o600 });
   rmSync(tokenFile);
   process.env.BROWSER_WORKER_MCP_URL = "invalid";
   let calls = 0;
@@ -100,13 +103,60 @@ test("explicitly unselected worker has no tools, token access, network, or start
   assert.equal(calls, 0);
 });
 
-test("worker selection is a boolean, and explicit true still checks prerequisites", async () => {
+test("unconfigured worker without default token file returns silently without probe or warning", async () => {
+  delete process.env.BROWSER_WORKER_MCP_URL;
+  delete process.env.BROWSER_WORKER_MCP_TOKEN_FILE;
+  rmSync(tokenFile);
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error("must not probe"); };
+  for (const config of [undefined, { websearchMcpUrl: "http://127.0.0.1:8891/mcp" }]) {
+    if (config) {
+      const configDir = join(root, ".pi", "research");
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, "config.json"), JSON.stringify(config));
+    }
+    const h = harness();
+    await (await importFresh()).default(h.api);
+    h.start();
+    assert.deepEqual(h.tools, []);
+    assert.deepEqual(h.notices, []);
+    assert.equal(h.handlers.has("session_start"), false);
+    assert.equal(calls, 0);
+  }
+});
+
+test("default token file auto-activates worker and warns when :8890 fails probe", async () => {
+  delete process.env.BROWSER_WORKER_MCP_URL;
+  delete process.env.BROWSER_WORKER_MCP_TOKEN_FILE;
+  const defaultToken = join(root, "srv", "browser-worker", "shared", "tokens", "pi-production");
+  mkdirSync(join(root, "srv", "browser-worker", "shared", "tokens"), { recursive: true });
+  writeFileSync(defaultToken, `${marker}\n`, { mode: 0o600 });
+  let probedUrl = "";
+  globalThis.fetch = async (input, init) => {
+    probedUrl = String(input);
+    assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${marker}`);
+    return json(listPayload(init));
+  };
+  const ready = harness();
+  await (await importFresh()).default(ready.api);
+  assert.equal(probedUrl, "http://127.0.0.1:8890/mcp");
+  assert.deepEqual(ready.tools.map((t) => t.name), ["browser_fetch", "browser_inspect"]);
+
+  globalThis.fetch = async () => { throw new Error("ECONNREFUSED"); };
+  await assertDisabled(/tools\/list failed/);
+});
+
+test("worker selection is a boolean, and explicit true or config keys still check prerequisites", async () => {
   for (const value of ["false", null, 0, {}]) {
     selectWorker(value);
     await assertDisabled(/browserWorkerEnabled/);
   }
+  delete process.env.BROWSER_WORKER_MCP_URL;
+  delete process.env.BROWSER_WORKER_MCP_TOKEN_FILE;
   selectWorker(true);
-  rmSync(tokenFile);
+  await assertDisabled(/token file/);
+  const dir = join(root, ".pi", "research");
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ browserWorkerMcpUrl: "http://127.0.0.1:18890/mcp" }));
   await assertDisabled(/token file/);
 });
 

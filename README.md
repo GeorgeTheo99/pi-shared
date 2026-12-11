@@ -27,8 +27,7 @@ pi
 
 Homebrew installs the CLI and a pinned stock Pi runtime. Setup installs selected
 shared resources/services; it never downloads LLM weights or tests inference.
-Fresh defaults are direct providers and browser-worker/Chromium, with search
-skipped. Add `--without-browser` to omit browser installation. Profiles default to
+Fresh defaults are direct providers, with search skipped. Profiles default to
 `"tuiMode": "regular"` so the plan, questions and editor scroll with the
 transcript; an explicit `tuiMode` such as `"fullscreen"` is preserved.
 
@@ -214,8 +213,8 @@ coverage or independently verified conclusions.
 ### Public web browsing
 
 `browser_fetch` renders one public page; `browser_inspect` operates short-lived
-public browser sessions. They require the separate browser-worker service,
-credentials, and browser runtime, provisionable through `--with-browser`.
+public browser sessions. They require a separately installed browser-worker
+service, credentials, and browser runtime (inactive without warnings when unconfigured).
 The worker enforces public-network access: these tools are not for localhost,
 private apps, or bypassing site access controls.
 [Public-browser setup](extensions/pi-browser-capture/README.md).

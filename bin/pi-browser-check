@@ -2,9 +2,9 @@
 """Read-only optional browser-worker readiness check (Python standard library).
 
 Exit 0 + READY: authenticated tools/list advertises exactly browser_fetch and
-browser_inspect. Exit 0 + DISABLED: browserWorkerEnabled=false explicitly opts
-out of this separate capability. Exit 2 + WARN: invalid configuration or a
-selected worker whose token/backend is unavailable.
+browser_inspect. Exit 0 + DISABLED: browser-worker is unconfigured or
+browserWorkerEnabled=false explicitly opts out. Exit 2 + WARN: invalid
+configuration or a configured/selected worker whose token/backend is unavailable.
 No browser tools are executed, no public pages fetched, and no state is written.
 Configuration matches extensions/pi-browser-capture/src/browser-worker.ts:
 Environment overrides BROWSER_WORKER_MCP_URL / BROWSER_WORKER_MCP_TOKEN_FILE,
@@ -39,8 +39,8 @@ class BrowserError(ValueError):
 GUIDANCE = (
     "Configure BROWSER_WORKER_MCP_URL (default http://127.0.0.1:8890/mcp) and "
     "BROWSER_WORKER_MCP_TOKEN_FILE (default ~/srv/browser-worker/shared/tokens/pi-production) "
-    "for custom deployments, or install/repair browser-worker through pi-setup or browser-worker/install.sh. "
-    "The installer creates a local production token automatically; no external API key is needed. "
+    "for custom deployments, or install/repair the standalone browser-worker service (browser-worker/install.sh). "
+    "The service installer creates a local production token automatically; no external API key is needed. "
     "See pi-shared/extensions/pi-browser-capture/README.md; "
     "restart Pi or /reload after setup. app_inspect/app_test and web_search/web_fetch are independent."
 )
@@ -56,8 +56,7 @@ def worker_config():
         raise ValueError("Cannot read browser-worker selection from ~/.pi/research/config.json; fix the research configuration") from None
     if not isinstance(config, dict):
         raise ValueError("Research configuration must be an object")
-    enabled = config.get("browserWorkerEnabled", True)
-    if not isinstance(enabled, bool):
+    if "browserWorkerEnabled" in config and not isinstance(config["browserWorkerEnabled"], bool):
         raise ValueError("browserWorkerEnabled in research configuration must be true or false")
     for key in ("browserWorkerMcpUrl", "browserWorkerTokenFile"):
         if key in config and (not isinstance(config[key], str) or not config[key].strip()):
@@ -75,9 +74,37 @@ def endpoint(config):
     return raw
 
 
+def default_token_file():
+    return Path.home() / "srv/browser-worker/shared/tokens/pi-production"
+
+
+def default_token_present():
+    try:
+        default_token_file().lstat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def worker_selected(config):
+    enabled = config.get("browserWorkerEnabled")
+    if enabled is False:
+        return False
+    if enabled is True:
+        return True
+    if ("BROWSER_WORKER_MCP_URL" in os.environ or
+            "BROWSER_WORKER_MCP_TOKEN_FILE" in os.environ or
+            "browserWorkerMcpUrl" in config or
+            "browserWorkerTokenFile" in config):
+        return True
+    return default_token_present()
+
+
 def token_file(config):
     return Path(os.environ.get("BROWSER_WORKER_MCP_TOKEN_FILE", config.get("browserWorkerTokenFile", str(
-        Path.home() / "srv/browser-worker/shared/tokens/pi-production"
+        default_token_file()
     ))))
 
 
@@ -143,9 +170,9 @@ def main():
                          execution="not_tested")
         try:
             config = worker_config()
-            enabled = config.get("browserWorkerEnabled", True)
-            row["selected"] = enabled
-            if not enabled:
+            selected = worker_selected(config)
+            row["selected"] = selected
+            if not selected:
                 row.update(outcome="disabled", configured="no")
             else:
                 endpoint(config)  # Validate without emitting the URL or reading the token.
@@ -171,8 +198,10 @@ def main():
         return 0 if row["outcome"] in {"disabled", "not_checked", "inventory_verified"} else 2
     try:
         config = worker_config()
-        if config.get("browserWorkerEnabled") is False:
-            print("DISABLED: standalone browser-worker is not selected (browserWorkerEnabled=false); web_search/web_fetch and app_inspect/app_test are separate capabilities.")
+        if not worker_selected(config):
+            reason = ("browserWorkerEnabled=false" if config.get("browserWorkerEnabled") is False
+                      else "not configured")
+            print(f"DISABLED: standalone browser-worker is not selected ({reason}); web_search/web_fetch and app_inspect/app_test are separate capabilities.")
             return 0
         url = check(args.timeout, config)
     except ValueError as error:

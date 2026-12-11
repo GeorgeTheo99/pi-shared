@@ -621,6 +621,14 @@ test("unconfigured optional services return actionable errors instead of crashin
 	assert.match(text(browser), /browser-worker token file is missing or unreadable/);
 	assert.match(text(browser), /pi-browser-check/);
 	assert.deepEqual((await server.rpc("ping")).result, {}, "server keeps serving after failures");
+
+	const silentServer = startServer(t, {
+		profile: "global",
+		env: { HOME: home, BROWSER_WORKER_MCP_URL: undefined, BROWSER_WORKER_MCP_TOKEN_FILE: undefined },
+	});
+	const unconfiguredBrowser = await silentServer.call("browser_fetch", { url: "https://example.com" });
+	assert.equal(unconfiguredBrowser.isError, true);
+	assert.match(text(unconfiguredBrowser), /browser-worker is unavailable.*pi-browser-check/);
 });
 
 test("web_search and web_fetch reuse the websearch extension against the local-search broker", { ...posixOnly, ...needsSdk }, async (t) => {

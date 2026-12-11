@@ -69,8 +69,7 @@ An optional trailing `/v1` is normalized. Reverse-proxy prefixes such as
 discovery and inference. Prefix segments may contain ASCII letters, digits,
 `-`, `_`, `.`, and `~`; traversal segments, empty segments, encoded paths,
 embedded credentials, query strings, and fragments are rejected. Add `--plan` for a
-read-only preview, `--without-browser` to omit browser-worker/Chromium, or `--yes`
-for noninteractive approval of explicit choices.
+read-only preview or `--yes` for noninteractive approval of explicit choices.
 
 Setup performs one bounded authenticated catalog read after approval, without
 following redirects or using environment proxies. It neither invokes a model nor
