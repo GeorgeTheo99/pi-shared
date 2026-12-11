@@ -489,6 +489,7 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
 
 ## Included shared skills
 
+- `skills/consumer-first-webdesign` — shapes consumer product landing pages around outcome-first storytelling, tactile real-world device photography, editorial typography/whitespace, and quiet micro-craft
 - `skills/frontend-design` — high-quality frontend/UI design skill for building polished, distinctive web interfaces
 - `skills/handoff` — writes a structured continuation handoff for a fresh Pi session
 - `skills/panel` — orchestrates `/panel` second-opinion, image-capable delegation, and multi-model compare workflows using `panel_select` plus `subagent_run` / `subagent_parallel` with the `panelist` agent

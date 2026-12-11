@@ -469,7 +469,10 @@ completeness. [KB storage and ingestion](knowledge/software-engineering/README.m
 
 [frontend-design](skills/frontend-design/SKILL.md) guides distinctive interface
 implementation; [impeccable](skills/impeccable/SKILL.md) covers design critique,
-accessibility, layout, motion, and polish. They are agent instructions and
+accessibility, layout, motion, and polish;
+[consumer-first-webdesign](skills/consumer-first-webdesign/SKILL.md) shapes
+consumer product landing pages around editorial restraint, real-world device
+photography, and outcome-first storytelling. They are agent instructions and
 references, not a running frontend builder; implementation and visual checks
 still need the target app's tools.
 
