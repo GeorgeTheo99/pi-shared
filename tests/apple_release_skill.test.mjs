@@ -26,7 +26,47 @@ function sandbox(t) {
 }
 
 function run(script, args, env, cwd) {
-  return spawnSync(join(scripts, script), args, { encoding: "utf8", cwd, env: { ...process.env, ...env } });
+  return spawnSync(join(scripts, script), args, {
+    encoding: "utf8",
+    cwd,
+    env: { ...process.env, ...env },
+    timeout: 15000,
+    killSignal: "SIGKILL",
+  });
+}
+
+// Query kSecUnlockStateStatus directly via Security.framework instead of
+// `security show-keychain-info`: on desktop macOS, `show-keychain-info` on a
+// locked keychain pops a modal SecurityAgent password dialog and blocks forever.
+function isKeychainUnlocked(keychain) {
+  const probe = spawnSync(
+    "/usr/bin/python3",
+    [
+      "-c",
+      [
+        "import ctypes, sys",
+        'sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")',
+        'cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")',
+        "sec.SecKeychainOpen.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]",
+        "sec.SecKeychainOpen.restype = ctypes.c_int32",
+        "sec.SecKeychainGetStatus.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]",
+        "sec.SecKeychainGetStatus.restype = ctypes.c_int32",
+        "cf.CFRelease.argtypes = [ctypes.c_void_p]",
+        "ref = ctypes.c_void_p()",
+        "rc = sec.SecKeychainOpen(sys.argv[1].encode(), ctypes.byref(ref))",
+        "if rc != 0: sys.exit(2)",
+        "st = ctypes.c_uint32()",
+        "rc = sec.SecKeychainGetStatus(ref, ctypes.byref(st))",
+        "cf.CFRelease(ref)",
+        "if rc != 0: sys.exit(3)",
+        "print('1' if (st.value & 1) else '0')",
+      ].join("\n"),
+      keychain,
+    ],
+    { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" },
+  );
+  assert.equal(probe.status, 0, `SecKeychainGetStatus failed: ${probe.stderr}`);
+  return probe.stdout.trim() === "1";
 }
 
 // Put fake tools first on PATH; each logs its argv to calls.log in the shim dir.
@@ -196,8 +236,7 @@ keychainTest("with-signing-keychain.sh still locks when restoring the search lis
     { APPLE_RELEASE_CONFIG: config, PATH: tools.PATH });
   assert.notEqual(result.status, 0);
   assert.match(tools.calls(), new RegExp(`security lock-keychain ${keychain}`));
-  const info = spawnSync("/usr/bin/security", ["show-keychain-info", keychain], { encoding: "utf8" });
-  assert.notEqual(info.status, 0, "keychain must be locked");
+  assert.equal(isKeychainUnlocked(keychain), false, "keychain must be locked");
 });
 
 keychainTest("with-signing-keychain.sh waits for a concurrent holder of the keychain lock", async (t) => {
@@ -219,7 +258,7 @@ keychainTest("with-signing-keychain.sh relocks and releases its lock when termin
   child.kill("SIGTERM");
   const [code, signal] = await once(child, "exit");
   assert.ok(code !== 0 || signal, "a terminated run must not report success");
-  assert.notEqual(spawnSync("/usr/bin/security", ["show-keychain-info", keychain]).status, 0, "keychain must be locked");
+  assert.equal(isKeychainUnlocked(keychain), false, "keychain must be locked");
   assert.equal(spawnSync("/usr/bin/lockf", ["-s", "-t", "0", join(dir, ".keychain.lock"), "true"]).status, 0,
     "the lock must be released");
 });

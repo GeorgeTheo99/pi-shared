@@ -72,6 +72,12 @@ test("guidance retains uncertainty, privacy, concurrency and browser-policy boun
   for (const text of ["never blindly replay", "NOT a cross-process lock", "not a sandbox", "Pi transcripts", "CAPTCHA", "not blanket authorization", "requiresImages:true"]) {
     assert.ok(guide.includes(text), `Missing boundary: ${text}`);
   }
+  for (const text of [instructions, guide]) {
+    assert.match(text, /human login passwords/);
+    assert.match(text, /opaque clipboard\/file transfers/);
+    assert.ok(text.includes("pbcopy < /dev/null"));
+    assert.ok(!text.includes("Use user handoff for credential entry"));
+  }
   assert.match(setup, /not a substitute for loading newly changed config/);
   assert.match(setup, /Sensitive\/external actions still require user authorization/);
 });
