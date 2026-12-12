@@ -1,7 +1,7 @@
 // Tests for the client-agnostic pi-shared MCP server (tools/pi-shared-mcp).
 // Runs under plain `node --test` with no loader: the server must work outside Pi.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -338,6 +338,15 @@ test("ask_pi_model validation, Antigravity-first Gemini routing, viaApi opt-in, 
 	assert.equal(neonShort.kind, "antigravity");
 	assert.equal(neonShort.slug, "gemini-4-neon-high");
 
+	// A failed discovery must never send a Gemini consultation to the gateway by default.
+	for (const model of ["ls99-models/google/gemini-4-carbon", "google/gemini-4-carbon:high", "gemini", "gemini4"]) {
+		for (const catalog of [[], agyModels.filter((entry) => entry.slug.startsWith("claude-"))]) {
+			assert.throws(() => session.resolveAskTarget({ model, prompt: "p" }, baseEnv, catalog), /do not retry with viaApi: true/);
+			assert.equal(session.resolveAskTarget({ model, prompt: "p", viaApi: true }, baseEnv, catalog).kind, "pi");
+		}
+	}
+	assert.equal(session.resolveAskTarget({ model: "openai", prompt: "p" }, baseEnv, []).kind, "pi");
+
 	// viaApi: true opts into the API/gateway route.
 	const apiCarbon = session.resolveAskTarget({ model: "ls99-models/google/gemini-4-carbon", prompt: "p", viaApi: true }, baseEnv, agyModels);
 	assert.equal(apiCarbon.kind, "pi");
@@ -365,6 +374,25 @@ test("ask_pi_model validation, Antigravity-first Gemini routing, viaApi opt-in, 
 	// Without a launcher config an alias still fails closed through --model.
 	const noLauncher = session.resolvePiInvocation({ model: "qwen", prompt: "p", thinking: "low" }, { PI_CODING_AGENT_DIR: plainDir, PI_LAUNCHER_CONFIG: path.join(dir, "none.json"), HOME: dir });
 	assert.deepEqual(noLauncher.argv, ["-p", "--no-session", "--no-tools", "--no-context-files", "--model", "qwen", "--thinking", "low", "p"]);
+});
+
+test("ask_pi_model and the real launcher fail closed without the bridge or agy discovery", posixOnly, async (t) => {
+	const home = tempDir(t, "pi-shared-routing-");
+	const launcher = path.join(root, "bin", "pi-launch");
+	const env = {
+		PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: path.join(home, ".pi", "agent"),
+		PI_LAUNCHER_CONFIG: path.join(home, ".pi", "launcher.json"), PI_SHARED_MCP_PI_BIN: launcher,
+		PI_ANTIGRAVITY_BIN: "/usr/bin/false", PI_UPSTREAM_BIN: "/bin/echo",
+	};
+	fs.mkdirSync(env.PI_CODING_AGENT_DIR, { recursive: true });
+	execFileSync(launcher, ["--launcher-init-direct"], { env });
+	const ask = (model: string, viaApi = false) => session.askPiModel({ model, prompt: "fixture", viaApi }, { cwd: home, env });
+	for (const alias of ["fable52", "opus55", "sonnet46", "haiku45"]) {
+		await assert.rejects(ask(alias), /pi claude install/);
+	}
+	const gemini = "ls99-models/google/gemini-4-carbon";
+	await assert.rejects(ask(gemini), /do not retry with viaApi: true/);
+	assert.ok((await ask(gemini, true)).endsWith(`--model ${gemini} fixture`));
 });
 
 test("ask_pi_model runs headless Pi and read-only headless agy with PI_ANTIGRAVITY_NO_NEST=1 over stdio", posixOnly, async (t) => {

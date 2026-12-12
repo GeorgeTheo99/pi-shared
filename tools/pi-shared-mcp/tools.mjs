@@ -65,7 +65,7 @@ export const TOOL_DEFINITIONS = [
 			model: str("provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or subscription family/version shortcut (e.g. claude, fable, fable52, astra, astra62, sol)."),
 			prompt: str(),
 			thinking: oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
-			viaApi: { type: "boolean", description: "Set true ONLY when the user explicitly asks to use the API/gateway route for a Gemini model that `agy` also offers." },
+			viaApi: { type: "boolean", description: "Set true ONLY when the user explicitly asks to use the API/gateway route for a Gemini model, including when `agy` discovery fails." },
 		}, ["model", "prompt"]),
 		annotations: READ_ONLY,
 		call: async (args, ctx) => (await session()).askPiModel(args, ctx),

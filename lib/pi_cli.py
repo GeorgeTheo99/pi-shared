@@ -1618,7 +1618,7 @@ def main(argv=None):
             token = argv[0]
             known_claude = bool(CLAUDE_KNOWN_SHORTCUT_RE.match(token))
             bridge_loaded = loads_claude_bridge(active_profile)
-            if not bridge_loaded and (token == "claude" or token in CLAUDE_FAMILIES):
+            if not bridge_loaded and known_claude:
                 raise ValueError(claude_missing_error(token, active_profile, env))
             if bridge_loaded:
                 if known_claude:

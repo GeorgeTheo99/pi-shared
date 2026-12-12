@@ -1515,8 +1515,10 @@ def test_claude_and_family_shortcuts_run_in_unified_profile_without_models_scope
     legacy = machine["home"] / ".pi-claude/agent"
     legacy.mkdir(parents=True)
     (legacy / "settings.json").write_text(json.dumps({"packages": ["npm:pi-claude-bridge@0.11.0"]}))
-    missing = launch(machine, "claude")
-    assert missing.returncode == 1 and "pi claude install" in missing.stderr and ".pi-claude/agent" in missing.stderr
+    for alias in ("claude", "fable", "fable52", "opus55", "sonnet46", "haiku45"):
+        missing = launch(machine, alias, "-p", "hi")
+        assert missing.returncode == 1 and "pi claude install" in missing.stderr and ".pi-claude/agent" in missing.stderr
+    assert invocation(launch(machine, "--", "fable52"))["argv"] == ["--", "fable52"]
 
     # With pi-claude-bridge installed in ~/.pi/agent, routes work without --models scoping.
     agent = machine["home"] / ".pi/agent"
@@ -1785,5 +1787,4 @@ def test_claude_versioned_aliases_and_disk_cache(machine, tmp_path):
     # Truly missing Claude version fails clearly instead of passing as a literal prompt.
     missing_ver = launch(machine, "fable99")
     assert missing_ver.returncode == 1 and "no claude-bridge model matches 'fable99'" in missing_ver.stderr
-
 

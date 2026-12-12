@@ -66,7 +66,7 @@ const TOOLS = [
 				},
 				viaApi: {
 					type: "boolean",
-					description: "Set true ONLY when the user explicitly asks to use the API/gateway route for a Gemini model that `agy` also offers.",
+					description: "Set true ONLY when the user explicitly asks to use the API/gateway route for a Gemini model, including when `agy` discovery fails.",
 				},
 			},
 			required: ["model", "prompt"],

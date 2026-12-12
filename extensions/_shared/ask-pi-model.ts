@@ -482,34 +482,23 @@ export function resolveAskTarget(
 		};
 	}
 
-	if (!validated.viaApi && listedModels.length > 0) {
+	if (!validated.viaApi) {
 		const geminiEntries = listedModels.filter((entry) => GEMINI_SLUG_RE.test(entry.slug));
-		if (geminiEntries.length > 0) {
-			const { model: bareModel, inlineThinking } = splitThinkingSuffix(validated.model);
-			let matched: { baseSlug: string; exactSlug?: string } | undefined;
+		const { model: bareModel, inlineThinking } = splitThinkingSuffix(validated.model);
+		const routeMap = bareModel.includes("/") ? undefined : readLauncherRouteMap(env);
+		const route = routeMap && Object.hasOwn(routeMap, bareModel) ? routeMap[bareModel] : undefined;
+		const leaf = trailingModelSegment(route?.model ?? bareModel);
+		const isGemini = GEMINI_SLUG_RE.test(leaf);
 
-			if (bareModel.includes("/")) {
-				const leaf = trailingModelSegment(bareModel);
-				if (GEMINI_SLUG_RE.test(leaf)) {
-					matched = matchListedGeminiSlug(leaf, geminiEntries);
-				}
-			} else {
-				const lower = bareModel.toLowerCase();
-				const routeMap = readLauncherRouteMap(env);
-				if (lower !== "openai" && !isDynamicSubscriptionShortcut(lower, routeMap, env)) {
-					if (routeMap && Object.prototype.hasOwnProperty.call(routeMap, bareModel)) {
-						const routeModel = routeMap[bareModel]?.model;
-						if (typeof routeModel === "string") {
-							const leaf = trailingModelSegment(routeModel);
-							if (GEMINI_SLUG_RE.test(leaf)) {
-								matched = matchListedGeminiSlug(leaf, geminiEntries);
-							}
-						}
-					} else {
-						matched = matchListedGeminiSlug(bareModel, geminiEntries);
-					}
-				}
-			}
+		// A failed or empty probe does not establish that a Gemini model is API-only.
+		if (isGemini && geminiEntries.length === 0) {
+			throw new Error(`Could not discover Gemini models from \`agy models\` for ${bareModel}. ${NO_SILENT_API_FALLBACK_NOTE}`);
+		}
+
+		if (geminiEntries.length > 0) {
+			const shortName = !route && !bareModel.includes("/") && bareModel.toLowerCase() !== "openai"
+				&& !isDynamicSubscriptionShortcut(bareModel, routeMap, env);
+			const matched = isGemini || shortName ? matchListedGeminiSlug(leaf, geminiEntries) : undefined;
 
 			if (matched) {
 				const effectiveThinking = validated.thinking ?? inlineThinking;
