@@ -60,9 +60,9 @@ export const TOOL_DEFINITIONS = [
 	{
 		name: "ask_pi_model",
 		profiles: ["session"],
-		description: "One-shot consultation of another model (`openai`, `fable`, `carbon`, `antigravity/<slug>`). Gemini models in `agy` default to read-only headless `agy`; set `viaApi: true` only when asked for API.",
+		description: "One-shot consultation of another model (`openai`, `astra`, `fable`, `carbon`, `antigravity/<slug>`). Gemini models in `agy` default to read-only headless `agy`; set `viaApi: true` only when asked for API.",
 		inputSchema: object({
-			model: str("provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or claude/fable/opus/sonnet/haiku."),
+			model: str("provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or subscription family/version shortcut (e.g. claude, fable, fable52, astra, astra62, sol)."),
 			prompt: str(),
 			thinking: oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
 			viaApi: { type: "boolean", description: "Set true ONLY when the user explicitly asks to use the API/gateway route for a Gemini model that `agy` also offers." },

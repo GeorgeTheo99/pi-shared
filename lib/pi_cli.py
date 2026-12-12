@@ -17,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {"install", "remove", "uninstall", "update", "list", "config", "auth", "setup", "help", "version"}
 CLAUDE_FAMILIES = ("fable", "opus", "sonnet", "haiku")
 CLAUDE_SUBCOMMANDS = {"install", "remove", "uninstall", "list", "config", "auth", "mcp"}
+RESERVED_SHORTCUTS = COMMANDS | {"models", "openai", "anthropic", "claude", "agy"}
+CLAUDE_MODEL_RE = re.compile(r"^claude-([a-z][a-z0-9]*)-(\d{1,3})(?:[-.](\d{1,2}))?$", re.IGNORECASE)
+CLAUDE_KNOWN_SHORTCUT_RE = re.compile(r"^(?:claude|(?:fable|opus|sonnet|haiku)\d*)$")
+OPENAI_SUBSCRIPTION_MODEL_RE = re.compile(r"^gpt-(\d{1,3})(?:\.(\d{1,2}))?-([a-z][a-z0-9]*)$", re.IGNORECASE)
+GENERIC_GPT_SUFFIXES = frozenset({"mini", "nano", "pro", "turbo", "latest", "preview", "chat"})
+CLAUDE_MODELS_CACHE_TTL = 300
 ANTHROPIC_ENV_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                       "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 OPENAI_ENV_KEYS = ("OPENAI_API_KEY", "OPENAI_BASE_URL")
@@ -221,6 +227,203 @@ def claude_shortcut_route(model, env=None):
     return None
 
 
+def parse_claude_model(model_id):
+    """Parse `(family, major, minor)` from a Claude model ID (skips dated snapshots)."""
+    match = CLAUDE_MODEL_RE.match(model_id)
+    if not match:
+        return None
+    family = match.group(1).lower()
+    major = int(match.group(2))
+    minor = int(match.group(3)) if match.group(3) is not None else None
+    return family, major, minor
+
+
+def parse_openai_subscription_model(model_id):
+    """Parse `(family, major, minor)` from a named ChatGPT subscription GPT model ID."""
+    match = OPENAI_SUBSCRIPTION_MODEL_RE.match(model_id)
+    if not match:
+        return None
+    family = match.group(3).lower()
+    if family in GENERIC_GPT_SUFFIXES:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else None
+    return family, major, minor
+
+
+def _version_rank(major, minor):
+    return (major, -1 if minor is None else minor)
+
+
+def build_family_aliases(models, parser, *, exclude=()):
+    """Generate standardized family & versioned aliases from a provider's model IDs.
+
+    Each parsed model yields:
+    - Versioned alias: `<family><major>[<minor>]` (e.g. `fable52`, `astra62`, `astra6`).
+    - Family alias: `<family>` pointing at the highest-versioned model in that family.
+    """
+    blocked = RESERVED_SHORTCUTS | set(exclude)
+    best_family = {}
+    best_version = {}
+    for index, model_id in enumerate(models):
+        if not isinstance(model_id, str) or not model_id:
+            continue
+        parsed = parser(model_id)
+        if parsed is None:
+            continue
+        family, major, minor = parsed
+        score = (_version_rank(major, minor), -index)
+        if family not in blocked:
+            prev = best_family.get(family)
+            if prev is None or score > prev[0]:
+                best_family[family] = (score, model_id)
+        version_token = f"{major}" if minor is None else f"{major}{minor}"
+        versioned = f"{family}{version_token}"
+        if versioned not in blocked:
+            prev = best_version.get(versioned)
+            if prev is None or score > prev[0]:
+                best_version[versioned] = (score, model_id)
+
+    aliases = {alias: model_id for alias, (_score, model_id) in best_version.items()}
+    for alias, (_score, model_id) in best_family.items():
+        aliases[alias] = model_id
+    return dict(sorted(aliases.items()))
+
+
+def grouped_family_aliases(models, parser, *, exclude=()):
+    """Group generated aliases by target model, putting the family alias first."""
+    aliases = build_family_aliases(models, parser, exclude=exclude)
+    by_model = {}
+    for alias, model_id in aliases.items():
+        by_model.setdefault(model_id, []).append(alias)
+    grouped = []
+    for model_id, names in by_model.items():
+        names.sort(key=lambda a: (len(a), a))
+        grouped.append((names, model_id))
+    grouped.sort(key=lambda item: item[0][0])
+    return grouped
+
+
+def openai_subscription_models(profile):
+    """List ChatGPT subscription model IDs from Pi's models-store.json (plus local openai-codex models.json)."""
+    profile = Path(profile).expanduser()
+    models = []
+    seen = set()
+
+    def collect(entries, *, check_type=False):
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if check_type and entry.get("type", "chat") != "chat":
+                continue
+            model_id = entry.get("id")
+            if isinstance(model_id, str) and model_id and model_id not in seen:
+                seen.add(model_id)
+                models.append(model_id)
+
+    try:
+        raw = read_owned(profile / "models-store.json", missing=True)
+        store = json.loads(raw) if raw else {}
+    except (OSError, ValueError):
+        store = {}
+    codex = store.get("openai-codex") if isinstance(store, dict) else None
+    collect(codex.get("models") if isinstance(codex, dict) else None, check_type=True)
+
+    try:
+        raw = read_owned(profile / "models.json", missing=True)
+        local_models = json.loads(raw) if raw else {}
+    except (OSError, ValueError):
+        local_models = {}
+    providers = local_models.get("providers") if isinstance(local_models, dict) else None
+    if isinstance(providers, dict):
+        for name in ("openai", "openai-codex"):
+            local_provider = providers.get(name)
+            collect(local_provider.get("models") if isinstance(local_provider, dict) else None)
+    return models
+
+
+def _claude_bridge_cache_path(env=None):
+    source = os.environ if env is None else env
+    launcher = source.get("PI_LAUNCHER_CONFIG", "").strip()
+    if launcher:
+        return Path(launcher).expanduser().absolute().parent / "claude-bridge-models-cache.json"
+    home = source.get("HOME", "").strip()
+    base = Path(home) if home else Path.home()
+    return base / ".pi" / "claude-bridge-models-cache.json"
+
+
+def _file_stamp(path):
+    try:
+        st = Path(path).stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _invalidate_claude_bridge_cache(env=None):
+    try:
+        _claude_bridge_cache_path(env).unlink()
+    except OSError:
+        pass
+
+
+def _read_claude_bridge_cache(profile, executable=None, env=None):
+    """Return `(models, is_fresh)` from the claude-bridge disk cache, or `([], False)`."""
+    cache_path = _claude_bridge_cache_path(env)
+    resolved_profile = Path(profile).expanduser().resolve()
+    resolved_exec = str(Path(executable).resolve()) if executable else None
+    try:
+        raw = read_owned(cache_path, missing=True)
+        if not raw:
+            return [], False
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return [], False
+        if data.get("profile") != str(resolved_profile):
+            return [], False
+        if resolved_exec and data.get("executable") != resolved_exec:
+            return [], False
+        raw_models = data.get("models")
+        if not isinstance(raw_models, list):
+            return [], False
+        models = [m.strip() for m in raw_models if isinstance(m, str) and m.strip()]
+        if not models:
+            return [], False
+        updated_at = data.get("updatedAt")
+        age = time.time() - updated_at if isinstance(updated_at, (int, float)) else -1
+        fresh = (
+            0 <= age <= CLAUDE_MODELS_CACHE_TTL
+            and data.get("settingsStamp") == _file_stamp(resolved_profile / "settings.json")
+            and data.get("bridgeConfigStamp") == _file_stamp(resolved_profile / "claude-bridge.json")
+            and (not resolved_exec or data.get("executableStamp") == _file_stamp(resolved_exec))
+        )
+        return models, fresh
+    except (OSError, ValueError):
+        return [], False
+
+
+def _write_claude_bridge_cache(profile, executable, models, env=None):
+    cache_path = _claude_bridge_cache_path(env)
+    resolved_profile = Path(profile).expanduser().resolve()
+    resolved_exec = str(Path(executable).resolve())
+    try:
+        payload = {
+            "version": 1,
+            "profile": str(resolved_profile),
+            "executable": resolved_exec,
+            "executableStamp": _file_stamp(resolved_exec),
+            "settingsStamp": _file_stamp(resolved_profile / "settings.json"),
+            "bridgeConfigStamp": _file_stamp(resolved_profile / "claude-bridge.json"),
+            "updatedAt": time.time(),
+            "models": list(models),
+        }
+        atomic_write(cache_path, dump(payload))
+    except (OSError, ValueError):
+        pass
+
+
 def claude_bridge_models(executable, profile, env):
     """List available claude-bridge model IDs from the active profile offline."""
     probe_env = {**env, "PI_CODING_AGENT_DIR": str(Path(profile).expanduser())}
@@ -243,32 +446,62 @@ def claude_bridge_models(executable, profile, env):
     return models
 
 
+def claude_bridge_models_cached(executable, profile, env, *, refresh=False):
+    """Return `(models, from_cache)` for claude-bridge using disk cache with stale fallback."""
+    cached, fresh = _read_claude_bridge_cache(profile, executable, env)
+    if fresh and not refresh:
+        return cached, True
+    try:
+        models = claude_bridge_models(executable, profile, env)
+    except ValueError:
+        if cached:
+            return cached, True
+        raise
+    if models:
+        _write_claude_bridge_cache(profile, executable, models, env)
+        return models, False
+    return cached, bool(cached)
+
+
+def _claude_bridge_models_for_listing(profile, env=None):
+    source = os.environ if env is None else env
+    executable = None
+    try:
+        value = source.get("PI_UPSTREAM_BIN", "")
+        candidate = Path(value)
+        if (value and candidate.is_absolute() and candidate.is_file()
+                and os.access(candidate, os.X_OK)
+                and candidate.resolve() != (ROOT / "bin/pi-launch").resolve()):
+            executable = str(candidate)
+    except OSError:
+        executable = None
+    if executable:
+        try:
+            models, _ = claude_bridge_models_cached(executable, profile, source)
+            return models
+        except ValueError:
+            return []
+    cached, _ = _read_claude_bridge_cache(profile, None, source)
+    return cached
+
+
 CLAUDE_FAMILY_RANK = {"fable": 4, "opus": 3, "sonnet": 2, "haiku": 1}
 
 
 def pick_claude_model(models, *, family=None, saved_default=None):
     """Select the newest model of `family`, or the saved/highest-versioned claude-bridge model."""
     if family:
-        pattern = re.compile(rf"^claude-{re.escape(family)}-(\d+)(?:-(\d+))?$")
-        matches = []
-        for model in models:
-            match = pattern.match(model)
-            if match:
-                matches.append(((int(match.group(1)), int(match.group(2) or 0)), model))
-        if not matches:
-            return None
-        matches.sort(key=lambda item: item[0])
-        return matches[-1][1]
+        return build_family_aliases(models, parse_claude_model).get(family)
     if saved_default and saved_default.get("provider") == "claude-bridge" and saved_default.get("model") in models:
         return saved_default["model"]
     if not models:
         return None
     ranked = []
     for index, model in enumerate(models):
-        match = re.match(r"^claude-([a-z0-9]+)-(\d+)(?:-(\d+))?$", model)
-        if match:
-            fam, major, minor = match.group(1), int(match.group(2)), int(match.group(3) or 0)
-            ranked.append(((major, minor, CLAUDE_FAMILY_RANK.get(fam, 0), -index), model))
+        parsed = parse_claude_model(model)
+        if parsed:
+            fam, major, minor = parsed
+            ranked.append(((_version_rank(major, minor), CLAUDE_FAMILY_RANK.get(fam, 0), -index), model))
     if ranked:
         ranked.sort(key=lambda item: item[0])
         return ranked[-1][1]
@@ -655,14 +888,17 @@ def subscription_provider(profile, *, require_login=False):
     return "openai"
 
 
-def sanitize_provider_env(env, profile, config, *, route=None, alias=None, explicit_provider=None):
+def sanitize_provider_env(env, profile, config, *, route=None, alias=None, explicit_provider=None,
+                          shortcut_kind=None):
     """Apply consistent, profile-driven env sanitization so mid-session /model
     switching stays billing-safe regardless of which shortcut started Pi."""
     kinds = profile_auth_kinds(profile)
     # ChatGPT OAuth subscription profiles should never have ambient OPENAI_API_KEY
     # override subscription auth when switching to OpenAI mid-session.
-    openai_shortcut = alias == "openai" or (
-        route is not None and not route["gateway"] and route["provider"] in ("openai", "openai-codex")
+    openai_shortcut = (
+        shortcut_kind == "openai"
+        or alias == "openai"
+        or (route is not None and not route["gateway"] and route["provider"] in ("openai", "openai-codex"))
     )
     if openai_shortcut or kinds.get("openai") == "oauth" or kinds.get("openai-codex") == "oauth":
         for key in OPENAI_ENV_KEYS:
@@ -681,7 +917,8 @@ def sanitize_provider_env(env, profile, config, *, route=None, alias=None, expli
         )
     )
     claude_bridge_target = (
-        (route is not None and route["provider"] == "claude-bridge")
+        shortcut_kind == "claude-bridge"
+        or (route is not None and route["provider"] == "claude-bridge")
         or (alias in ("claude", *CLAUDE_FAMILIES) and not explicit_native_anthropic)
     )
     if claude_bridge_only or claude_bridge_target or (
@@ -1070,6 +1307,25 @@ def model_listing(config):
             selector = antigravity_short_selector(agy_listed, base)
             add([f"agy {selector}"], f"{clean_name} · Google Antigravity (agy)", "direct",
                 route_override={"provider": "antigravity", "model": base, "profile": None, "gateway": False})
+    if "openai" in routes and routes["openai"]["provider"] == "openai" and not routes["openai"]["gateway"]:
+        openai_profile = routes["openai"]["profile"] or native_profile
+        for names, model_id in grouped_family_aliases(
+            openai_subscription_models(openai_profile),
+            parse_openai_subscription_model,
+            exclude=routes,
+        ):
+            add(names, f"{model_id} · ChatGPT subscription", "direct",
+                route_override={"provider": "openai", "model": model_id,
+                                "profile": routes["openai"]["profile"], "gateway": False})
+    if "claude" in routes and routes["claude"]["provider"] == "claude-bridge" and not routes["claude"]["gateway"]:
+        for names, model_id in grouped_family_aliases(
+            _claude_bridge_models_for_listing(native_profile),
+            parse_claude_model,
+            exclude=routes,
+        ):
+            add(names, f"{model_id} · Claude Code bridge (claude-bridge)", "direct",
+                route_override={"provider": "claude-bridge", "model": model_id,
+                                "profile": None, "gateway": False})
     order = list(MODEL_GROUPS)
     rows.sort(key=lambda row: (order.index(row["group"]), row["alias"]))
     return {"version": 1, "models": rows, "savedDefault": default}
@@ -1139,8 +1395,8 @@ def main(argv=None):
             return 0
         if argv[:1] == ["claude"] and argv[1:] in (["--help"], ["-h"]):
             print("Usage: pi claude [Pi options] [prompt...]\n"
-                  "       pi fable|opus|sonnet|haiku [Pi options] [prompt...]\n"
-                  "       pi claude --default | pi <family> --default\n"
+                  "       pi <family>[<version>] [Pi options] [prompt...]   (e.g. pi fable, pi fable52, pi opus, pi opus55)\n"
+                  "       pi claude --default | pi <family>[<version>] --default\n"
                   "       pi claude --list-models [search]\n"
                   "       pi claude install|list|remove ...\n"
                   "\n"
@@ -1171,8 +1427,8 @@ def main(argv=None):
             return 0
         if argv == ["--launcher-help"]:
             print("pi <exact-alias> [Pi options] | pi <alias> --default (save and exit)\n"
-                  "pi claude | pi fable|opus|sonnet|haiku: Claude Code bridge (when pi-claude-bridge installed)\n"
-                  "pi openai: ChatGPT subscription preset (when direct routes enabled)\n"
+                  "pi claude | pi <family>[<version>] (e.g. fable, fable52, opus, sonnet, haiku): Claude Code bridge (when pi-claude-bridge installed)\n"
+                  "pi openai | pi <family>[<version>] (e.g. astra, astra62, sol, luna, terra): ChatGPT subscription presets (when direct routes enabled)\n"
                   "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
                   "pi agy [model]: Google Antigravity CLI chat preset (e.g. pi agy carbon, pi agy neon; when direct routes enabled and agy installed)\n"
@@ -1222,13 +1478,30 @@ def main(argv=None):
             config = refresh(path, config, check=argv == ["--launcher-check"])
             if argv == ["--launcher-list"]:
                 listed = dict(config["routes"])
+                profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
                 if (ag := antigravity_route(config)) is not None:
                     listed["agy"] = ag
                 if (cl := claude_route(config)) is not None:
                     listed["claude"] = cl
+                if "openai" in listed and listed["openai"]["provider"] == "openai" and not listed["openai"]["gateway"]:
+                    openai_profile = listed["openai"]["profile"] or profile
+                    for alias_name, model_id in build_family_aliases(
+                        openai_subscription_models(openai_profile),
+                        parse_openai_subscription_model,
+                        exclude=listed,
+                    ).items():
+                        listed[alias_name] = {"provider": "openai", "model": model_id,
+                                              "profile": listed["openai"]["profile"], "gateway": False}
+                if "claude" in listed and listed["claude"]["provider"] == "claude-bridge" and not listed["claude"]["gateway"]:
+                    for alias_name, model_id in build_family_aliases(
+                        _claude_bridge_models_for_listing(profile),
+                        parse_claude_model,
+                        exclude=listed,
+                    ).items():
+                        listed[alias_name] = {"provider": "claude-bridge", "model": model_id,
+                                              "profile": None, "gateway": False}
                 for alias, route in sorted(listed.items()):
                     if alias in ("openai", "anthropic", "agy", "claude") and not route["gateway"]:
-                        profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
                         route = native_default_route(route, config, profile)
                     print(f"{alias}\t{route['provider']}/{route['model'] or '(Pi default)'}")
             else:
@@ -1272,10 +1545,13 @@ def main(argv=None):
                     claude_is_alias = False
             if not claude_is_alias:
                 if argv[1] in CLAUDE_SUBCOMMANDS or argv[1] in ("-v", "--version"):
+                    if argv[1] in ("install", "remove", "uninstall", "config"):
+                        _invalidate_claude_bridge_cache(env)
                     os.execve(executable, [executable, *argv[1:]], env)
                 if argv[1] == "--list-models":
                     if len(argv) > 3:
                         raise ValueError("Usage: pi claude --list-models [search]")
+                    _invalidate_claude_bridge_cache(env)
                     search = argv[2] if len(argv) == 3 else "claude-bridge"
                     os.execve(executable, [executable, "--list-models", search], env)
         if argv[:1] == ["agy"] and len(argv) >= 2 and argv[1] == "--list-models":
@@ -1300,6 +1576,8 @@ def main(argv=None):
         config = None
         route = None
         alias = None
+        shortcut_kind = None
+        active_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi/agent")
         # Utilities and literal prompts must work even if launcher metadata is broken.
         literal = argv[:1] == ["--"]
         if not utility and not literal and argv[:1] == ["agy"] and antigravity_nesting_blocked(env):
@@ -1311,34 +1589,87 @@ def main(argv=None):
                 # Refresh first to discover newly added shortcuts and retire removed ones.
                 config = refresh(path, config)
                 route = config["routes"].get(argv[0])
+                if route is not None and argv[0] == "openai" and route["provider"] == "openai" and not route["gateway"]:
+                    shortcut_kind = "openai"
                 if route is None and argv[0] == "agy":
                     route = antigravity_route(config, env)
                     if route is None and "--direct-launchers" in generation_values(config["generation"]["args"]):
                         raise ValueError("pi agy requires the Antigravity CLI (agy). Install it or set "
                                          "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- agy")
-        if not utility and not literal and route is None and argv and (
-                argv[0] == "claude" or argv[0] in CLAUDE_FAMILIES):
-            shortcut = argv[0]
-            profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi/agent")
-            if not loads_claude_bridge(profile):
-                raise ValueError(claude_missing_error(shortcut, profile, env))
-            if explicit_model:
-                route = {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
-            else:
-                models = claude_bridge_models(executable, profile, env)
-                family = None if shortcut == "claude" else shortcut
-                chosen = pick_claude_model(models, family=family, saved_default=saved_model_default(config, profile))
-                if chosen is None:
-                    detail = f"{family} " if family else ""
-                    raise ValueError(f"pi {shortcut}: no claude-bridge {detail}model is available; "
-                                     f"check pi claude --list-models")
-                route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
+        if not utility and not literal and route is None and argv and not argv[0].startswith("-"):
+            token = argv[0]
+            openai_direct = config["routes"].get("openai") if config is not None else None
+            if openai_direct and not openai_direct["gateway"] and openai_direct["provider"] == "openai":
+                openai_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or openai_direct["profile"] or str(Path.home() / ".pi/agent")
+                openai_aliases = build_family_aliases(
+                    openai_subscription_models(openai_profile),
+                    parse_openai_subscription_model,
+                    exclude=config["routes"],
+                )
+                if token in openai_aliases:
+                    route = {
+                        "provider": "openai",
+                        "model": None if explicit_model else openai_aliases[token],
+                        "profile": openai_direct["profile"],
+                        "gateway": False,
+                    }
+                    shortcut_kind = "openai"
+        if not utility and not literal and route is None and argv and not argv[0].startswith("-"):
+            token = argv[0]
+            known_claude = bool(CLAUDE_KNOWN_SHORTCUT_RE.match(token))
+            bridge_loaded = loads_claude_bridge(active_profile)
+            if not bridge_loaded and (token == "claude" or token in CLAUDE_FAMILIES):
+                raise ValueError(claude_missing_error(token, active_profile, env))
+            if bridge_loaded:
+                if known_claude:
+                    if explicit_model:
+                        route = {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
+                        shortcut_kind = "claude-bridge"
+                    else:
+                        models, from_cache = claude_bridge_models_cached(executable, active_profile, env)
+                        if token == "claude":
+                            chosen = pick_claude_model(models, saved_default=saved_model_default(config, active_profile))
+                        else:
+                            chosen = build_family_aliases(models, parse_claude_model).get(token)
+                            if chosen is None and from_cache:
+                                refreshed, _ = claude_bridge_models_cached(executable, active_profile, env, refresh=True)
+                                chosen = build_family_aliases(refreshed, parse_claude_model).get(token)
+                        if chosen is not None:
+                            route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
+                            shortcut_kind = "claude-bridge"
+                        else:
+                            removed = removed_claude_shortcut(config, token) if config is not None else None
+                            if removed:
+                                route = {"provider": "claude-bridge", "model": removed, "profile": None, "gateway": False}
+                                shortcut_kind = "claude-bridge"
+                            elif token == "claude" or token in CLAUDE_FAMILIES:
+                                detail = f"{token} " if token != "claude" else ""
+                                raise ValueError(f"pi {token}: no claude-bridge {detail}model is available; "
+                                                 f"check pi claude --list-models")
+                            else:
+                                raise ValueError(f"pi {token}: no claude-bridge model matches {token!r}; "
+                                                 f"check pi claude --list-models (or use pi -- {token} for a literal prompt)")
+                else:
+                    cached_models, fresh = _read_claude_bridge_cache(active_profile, executable, env)
+                    if cached_models and token in build_family_aliases(cached_models, parse_claude_model):
+                        if explicit_model:
+                            route = {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
+                            shortcut_kind = "claude-bridge"
+                        else:
+                            models = cached_models
+                            if not fresh:
+                                models, _ = claude_bridge_models_cached(executable, active_profile, env, refresh=True)
+                            chosen = build_family_aliases(models, parse_claude_model).get(token)
+                            if chosen is not None:
+                                route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
+                                shortcut_kind = "claude-bridge"
         if not utility and not literal and config is not None and route is None and argv and not argv[0].startswith("-"):
             if (model := removed_claude_shortcut(config, argv[0])) is not None:
                 route = claude_shortcut_route(model, env)
                 if route is None:
                     raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
                                      f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
+                shortcut_kind = "claude-bridge"
         if direct_shortcut and route is None:
             raise ValueError(f"pi {argv[0]} is unavailable; check pi models --direct or run "
                              f"pi-shared setup to enable direct shortcuts. For a literal prompt, use pi -- {argv[0]}")
@@ -1361,7 +1692,7 @@ def main(argv=None):
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     argv = ["--provider", "anthropic", *argv]
                 # A GPT model override stays on the ChatGPT plan, never an OpenAI API key.
-                if (alias == "openai" and route["provider"] == "openai"
+                if (shortcut_kind == "openai" and route["provider"] == "openai"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
                     argv = ["--provider", subscription_provider(profile), *argv]
@@ -1373,7 +1704,7 @@ def main(argv=None):
                         env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(listed)
                     argv = ["--provider", "antigravity", *argv]
                 # A Claude bridge model override stays on claude-bridge.
-                if (alias in ("claude", *CLAUDE_FAMILIES) and route["provider"] == "claude-bridge"
+                if (shortcut_kind == "claude-bridge" and route["provider"] == "claude-bridge"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     argv = ["--provider", "claude-bridge", *argv]
                 route = None  # Explicit stock selection wins, with no implicit profile switch.
@@ -1381,7 +1712,7 @@ def main(argv=None):
             profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
             if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and route["profile"]:
                 env["PI_CODING_AGENT_DIR"] = profile
-            if alias == "openai" and route["provider"] == "openai" and not route["gateway"]:
+            if shortcut_kind == "openai" and route["provider"] == "openai" and not route["gateway"]:
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
             if alias in ("openai", "anthropic", "agy") and not route["gateway"]:
                 default = saved_model_default(config, profile)
@@ -1444,9 +1775,10 @@ def main(argv=None):
             if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and config.get("defaultProfile"):
                 env["PI_CODING_AGENT_DIR"] = config["defaultProfile"]
         if not utility:
-            active_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
-            sanitize_provider_env(env, active_profile, config, route=route, alias=alias,
-                                  explicit_provider=option_value(argv, "--provider"))
+            sanitize_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
+            sanitize_provider_env(env, sanitize_profile, config, route=route, alias=alias,
+                                  explicit_provider=option_value(argv, "--provider"),
+                                  shortcut_kind=shortcut_kind)
         # Repair only the configured gateway profile when it is a dedicated non-default profile.
         if not utility and not explicit_model and config:
             values = generation_values(config["generation"]["args"])

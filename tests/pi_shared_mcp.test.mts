@@ -374,12 +374,21 @@ test("ask_pi_model runs headless Pi and read-only headless agy with PI_ANTIGRAVI
 	fs.mkdirSync(projectDir);
 	fs.mkdirSync(piAgent);
 	fs.writeFileSync(path.join(piAgent, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
+	fs.writeFileSync(path.join(piAgent, "models-store.json"), JSON.stringify({
+		"openai-codex": {
+			models: [
+				{ id: "gpt-6-astra", contextWindow: 272000, type: "chat" },
+				{ id: "gpt-6.2-astra", contextWindow: 272000, type: "chat" },
+				{ id: "gpt-6.2-sol", contextWindow: 272000, type: "chat" },
+			],
+		},
+	}));
 	const launcherConfig = path.join(dir, "launcher.json");
 	fs.writeFileSync(launcherConfig, JSON.stringify({
 		version: 1,
 		routes: {
-			openai: { provider: "openai" },
-			gemini: { provider: "ls99-models", model: "google/gemini-4-carbon" },
+			openai: { provider: "openai", gateway: false },
+			gemini: { provider: "ls99-models", model: "google/gemini-4-carbon", gateway: true },
 			antigravity: {},
 		},
 	}));
@@ -464,12 +473,18 @@ process.stdin.on("end", () => {
 	assert.equal(text(claude), "answer:claude|-p|--no-session|--no-tools|--no-context-files|check claude");
 	const fable = await server.call("ask_pi_model", { model: "Fable", prompt: "check family" });
 	assert.equal(text(fable), "answer:fable|-p|--no-session|--no-tools|--no-context-files|check family");
+	const fable52 = await server.call("ask_pi_model", { model: "fable52", prompt: "check versioned claude" });
+	assert.equal(text(fable52), "answer:fable52|-p|--no-session|--no-tools|--no-context-files|check versioned claude");
+	const astra = await server.call("ask_pi_model", { model: "astra", prompt: "check openai family" });
+	assert.equal(text(astra), "answer:astra|-p|--no-session|--no-tools|--no-context-files|check openai family");
+	const astra62 = await server.call("ask_pi_model", { model: "astra62", prompt: "check openai versioned" });
+	assert.equal(text(astra62), "answer:astra62|-p|--no-session|--no-tools|--no-context-files|check openai versioned");
 	const bridged = await server.call("ask_pi_model", { model: "anthropic/claude-opus-5-5", prompt: "check bridge" });
 	assert.equal(text(bridged), "answer:-p|--no-session|--no-tools|--no-context-files|--model|claude-bridge/claude-opus-5-5|check bridge");
 
-	const unknown = await server.call("ask_pi_model", { model: "opus55", prompt: "should not fall back" });
+	const unknown = await server.call("ask_pi_model", { model: "bogusmodel99", prompt: "should not fall back" });
 	assert.equal(unknown.isError, true);
-	assert.match(text(unknown), /Unknown Pi alias "opus55"/);
+	assert.match(text(unknown), /Unknown Pi alias "bogusmodel99"/);
 	assert.doesNotMatch(text(unknown), /antigravity,/, "the antigravity route is never suggested");
 
 	const failed = await server.call("ask_pi_model", { model: "openai", prompt: "fail" });
@@ -477,7 +492,7 @@ process.stdin.on("end", () => {
 	assert.match(text(failed), /Pi \(openai\) failed \(exit code 3\): boom/);
 
 	const piCalls = readJsonLines(piRecord);
-	assert.equal(piCalls.length, 7);
+	assert.equal(piCalls.length, 10);
 	assert.ok(piCalls.every((call) => call.noNest === "1" && call.cwd === projectDir));
 
 	const agyCalls = readJsonLines(agyRecord);

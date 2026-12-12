@@ -57,8 +57,11 @@ not OpenAI API-key billing. It uses that profile's `/model`-saved Codex default;
 without one, it uses stock Pi's built-in default for the provider (read from the
 installed Pi package; if that cannot be read it stops and asks for
 `pi openai --model <id> --default`). The same default fills in any launch that passes
-`--provider` without `--model`, which stock Pi would reject. Switching models without
-saving the default (Ctrl+S in `/model`) affects only the current session.
+`--provider` without `--model`, which stock Pi would reject. Named subscription models
+in the profile's `models-store.json` (`openai-codex`) also get standardized family and
+versioned shortcuts (`pi astra` for the newest `gpt-*-astra`, `pi astra62`, `pi sol`,
+`pi luna`, `pi terra`, etc.) using the same ChatGPT-plan auth rules and `--default` support.
+Switching models without saving the default (Ctrl+S in `/model`) affects only the current session.
 The launcher config now stores no model for this route (`"model": null`); an older
 pi-shared module rejects that, so after a rollback run `pi-shared setup` to regenerate it.
 

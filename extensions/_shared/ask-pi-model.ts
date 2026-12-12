@@ -37,9 +37,17 @@ const ANTIGRAVITY_MODEL_RE = /^antigravity(?:[:/]|$)/i;
 const GEMINI_SLUG_RE = /^gemini-/i;
 const ANTHROPIC_CLAUDE_RE = /^anthropic\/(claude-.+)$/i;
 const CLAUDE_BRIDGE_RE = /^claude-bridge\//i;
-// Launcher shortcuts that are not launcher.json routes: `pi claude` and `pi fable|opus|sonnet|haiku`
-// (newest claude-bridge model of that family). The launcher resolves or rejects them itself.
-const CLAUDE_SHORTCUTS = new Set(["claude", "fable", "opus", "sonnet", "haiku"]);
+// Launcher shortcuts that are not launcher.json routes: `pi claude`, `pi <family>[<version>]`
+// for Claude bridge (`fable`, `fable52`, `opus`, `opus55`, ...), and OpenAI ChatGPT subscription
+// (`astra`, `astra62`, `sol`, `luna`, `terra`, ...). The launcher resolves or rejects them itself.
+const RESERVED_SHORTCUTS = new Set([
+	"install", "remove", "uninstall", "update", "list", "config", "auth", "setup", "help", "version",
+	"models", "openai", "anthropic", "claude", "agy",
+]);
+const CLAUDE_MODEL_RE = /^claude-([a-z][a-z0-9]*)-(\d{1,3})(?:[-.](\d{1,2}))?$/i;
+const CLAUDE_KNOWN_SHORTCUT_RE = /^(?:claude|(?:fable|opus|sonnet|haiku)\d*)$/;
+const OPENAI_SUBSCRIPTION_MODEL_RE = /^gpt-(\d{1,3})(?:\.(\d{1,2}))?-([a-z][a-z0-9]*)$/i;
+const GENERIC_GPT_SUFFIXES = new Set(["mini", "nano", "pro", "turbo", "latest", "preview", "chat"]);
 const QUOTA_ERROR_RE = /quota|limit|exhaust|429|rate|capacity|usage/i;
 export const NO_SILENT_API_FALLBACK_NOTE =
 	"Report this error to the user; do not retry with viaApi: true unless the user explicitly asks to use the API.";
@@ -54,6 +62,8 @@ export interface ValidatedAskPiModelArgs {
 export interface LauncherRouteInfo {
 	provider?: string;
 	model?: string | null;
+	profile?: string | null;
+	gateway?: boolean;
 }
 
 export interface PiInvocation {
@@ -155,6 +165,166 @@ function findClaudeBridgeAgentDir(env: NodeJS.ProcessEnv): string | undefined {
 	return candidates.find((dir) => loadsClaudeBridge(dir));
 }
 
+interface ParsedFamilyModel {
+	family: string;
+	major: number;
+	minor: number | null;
+}
+
+function parseClaudeModel(modelId: string): ParsedFamilyModel | null {
+	const match = CLAUDE_MODEL_RE.exec(modelId);
+	if (!match) return null;
+	return {
+		family: match[1].toLowerCase(),
+		major: Number.parseInt(match[2], 10),
+		minor: match[3] !== undefined ? Number.parseInt(match[3], 10) : null,
+	};
+}
+
+function parseOpenAISubscriptionModel(modelId: string): ParsedFamilyModel | null {
+	const match = OPENAI_SUBSCRIPTION_MODEL_RE.exec(modelId);
+	if (!match) return null;
+	const family = match[3].toLowerCase();
+	if (GENERIC_GPT_SUFFIXES.has(family)) return null;
+	return {
+		family,
+		major: Number.parseInt(match[1], 10),
+		minor: match[2] !== undefined ? Number.parseInt(match[2], 10) : null,
+	};
+}
+
+function compareRank(a: [number, number, number], b: [number, number, number]): number {
+	for (let i = 0; i < 3; i += 1) {
+		if (a[i] !== b[i]) return a[i] - b[i];
+	}
+	return 0;
+}
+
+export function buildFamilyAliases(
+	models: string[],
+	parser: (modelId: string) => ParsedFamilyModel | null,
+	exclude: Iterable<string> = [],
+): Record<string, string> {
+	const blocked = new Set<string>(RESERVED_SHORTCUTS);
+	for (const name of exclude) blocked.add(name);
+	const bestFamily = new Map<string, { score: [number, number, number]; model: string }>();
+	const bestVersion = new Map<string, { score: [number, number, number]; model: string }>();
+
+	for (let index = 0; index < models.length; index += 1) {
+		const modelId = models[index];
+		if (typeof modelId !== "string" || !modelId) continue;
+		const parsed = parser(modelId);
+		if (!parsed) continue;
+		const score: [number, number, number] = [parsed.major, parsed.minor ?? -1, -index];
+		if (!blocked.has(parsed.family)) {
+			const prev = bestFamily.get(parsed.family);
+			if (!prev || compareRank(score, prev.score) > 0) {
+				bestFamily.set(parsed.family, { score, model: modelId });
+			}
+		}
+		const versionToken = parsed.minor === null ? `${parsed.major}` : `${parsed.major}${parsed.minor}`;
+		const versioned = `${parsed.family}${versionToken}`;
+		if (!blocked.has(versioned)) {
+			const prev = bestVersion.get(versioned);
+			if (!prev || compareRank(score, prev.score) > 0) {
+				bestVersion.set(versioned, { score, model: modelId });
+			}
+		}
+	}
+
+	const aliases: Record<string, string> = {};
+	for (const [alias, entry] of bestVersion) aliases[alias] = entry.model;
+	for (const [alias, entry] of bestFamily) aliases[alias] = entry.model;
+	return aliases;
+}
+
+function activeProfileDir(env: NodeJS.ProcessEnv, routeProfile?: string | null): string {
+	const explicit = env.PI_CODING_AGENT_DIR?.trim();
+	if (explicit) return expandHome(explicit);
+	if (routeProfile?.trim()) return expandHome(routeProfile.trim());
+	const home = env.HOME?.trim() || os.homedir();
+	return path.join(home, ".pi", "agent");
+}
+
+function readOpenAISubscriptionModels(env: NodeJS.ProcessEnv, routeProfile?: string | null): string[] {
+	const profile = activeProfileDir(env, routeProfile);
+	const models: string[] = [];
+	const seen = new Set<string>();
+	const collect = (entries: unknown, checkType: boolean) => {
+		if (!Array.isArray(entries)) return;
+		for (const entry of entries) {
+			if (!entry || typeof entry !== "object") continue;
+			const row = entry as { id?: unknown; type?: unknown };
+			if (checkType && row.type !== undefined && row.type !== "chat") continue;
+			if (typeof row.id === "string" && row.id && !seen.has(row.id)) {
+				seen.add(row.id);
+				models.push(row.id);
+			}
+		}
+	};
+	try {
+		const store = JSON.parse(fs.readFileSync(path.join(profile, "models-store.json"), "utf8")) as {
+			"openai-codex"?: { models?: unknown };
+		};
+		collect(store?.["openai-codex"]?.models, true);
+	} catch {
+		// Absent or unreadable models-store.json: ignore.
+	}
+	try {
+		const local = JSON.parse(fs.readFileSync(path.join(profile, "models.json"), "utf8")) as {
+			providers?: Record<string, { models?: unknown } | undefined>;
+		};
+		collect(local?.providers?.openai?.models, false);
+		collect(local?.providers?.["openai-codex"]?.models, false);
+	} catch {
+		// Absent or unreadable models.json: ignore.
+	}
+	return models;
+}
+
+function readCachedClaudeBridgeModels(env: NodeJS.ProcessEnv): string[] {
+	const launcherConfig = env.PI_LAUNCHER_CONFIG?.trim();
+	const home = env.HOME?.trim() || os.homedir();
+	const cachePath = launcherConfig
+		? path.join(path.dirname(path.resolve(expandHome(launcherConfig))), "claude-bridge-models-cache.json")
+		: path.join(home, ".pi", "claude-bridge-models-cache.json");
+	try {
+		const data = JSON.parse(fs.readFileSync(cachePath, "utf8")) as {
+			version?: unknown;
+			profile?: unknown;
+			models?: unknown;
+		};
+		if (!data || typeof data !== "object" || data.version !== 1 || !Array.isArray(data.models)) return [];
+		const profile = path.resolve(activeProfileDir(env));
+		if (typeof data.profile === "string" && path.resolve(data.profile) !== profile) return [];
+		return data.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0);
+	} catch {
+		return [];
+	}
+}
+
+function isDynamicSubscriptionShortcut(
+	alias: string,
+	routeMap: Record<string, LauncherRouteInfo> | undefined,
+	env: NodeJS.ProcessEnv,
+): boolean {
+	const lower = alias.toLowerCase();
+	if (CLAUDE_KNOWN_SHORTCUT_RE.test(lower)) return true;
+	const cachedClaude = readCachedClaudeBridgeModels(env);
+	if (cachedClaude.length > 0 && Object.prototype.hasOwnProperty.call(buildFamilyAliases(cachedClaude, parseClaudeModel), lower)) {
+		return true;
+	}
+	const openaiRoute = routeMap?.openai;
+	if (openaiRoute && openaiRoute.gateway !== true && openaiRoute.provider === "openai") {
+		const openaiModels = readOpenAISubscriptionModels(env, openaiRoute.profile);
+		if (openaiModels.length > 0) {
+			const openaiAliases = buildFamilyAliases(openaiModels, parseOpenAISubscriptionModel, Object.keys(routeMap));
+			if (Object.prototype.hasOwnProperty.call(openaiAliases, lower)) return true;
+		}
+	}
+	return false;
+}
+
 function readLauncherRouteMap(env: NodeJS.ProcessEnv = process.env): Record<string, LauncherRouteInfo> | undefined {
 	const configPath = expandHome(env.PI_LAUNCHER_CONFIG?.trim() || path.join(os.homedir(), ".pi", "launcher.json"));
 	try {
@@ -190,21 +360,22 @@ export function resolvePiInvocation(
 		return { resolvedModel, argv: [...common, "--model", resolvedModel, ...thinkingArgs, prompt], env: childEnv };
 	}
 
+	const routeMap = readLauncherRouteMap(env);
+	if (routeMap !== undefined && Object.prototype.hasOwnProperty.call(routeMap, resolvedModel)) {
+		return { resolvedModel, argv: [resolvedModel, ...common, ...thinkingArgs, prompt], env: childEnv };
+	}
+
 	const shortcut = resolvedModel.toLowerCase();
-	if (CLAUDE_SHORTCUTS.has(shortcut)) {
+	if (isDynamicSubscriptionShortcut(shortcut, routeMap, env)) {
 		return { resolvedModel: shortcut, argv: [shortcut, ...common, ...thinkingArgs, prompt], env: childEnv };
 	}
 
-	const routeMap = readLauncherRouteMap(env);
 	if (routeMap !== undefined) {
 		const routes = Object.keys(routeMap);
-		if (!routes.includes(resolvedModel)) {
-			const sample = ["claude", "fable", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
-			throw new Error(
-				`Unknown Pi alias ${JSON.stringify(resolvedModel)}. Use a configured alias (${sample}), an Antigravity model (\`antigravity/gemini-4-carbon\`), or an explicit provider/model (for example \`claude-bridge/claude-opus-5-5\` or \`openai/gpt-5.4\`).`,
-			);
-		}
-		return { resolvedModel, argv: [resolvedModel, ...common, ...thinkingArgs, prompt], env: childEnv };
+		const sample = ["claude", "fable", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
+		throw new Error(
+			`Unknown Pi alias ${JSON.stringify(resolvedModel)}. Use a configured alias (${sample}), an Antigravity model (\`antigravity/gemini-4-carbon\`), or an explicit provider/model (for example \`claude-bridge/claude-opus-5-5\` or \`openai/gpt-5.4\`).`,
+		);
 	}
 
 	// Without a launcher config, pass --model so stock Pi fails closed instead of
@@ -264,9 +435,9 @@ export function shouldListAntigravityForAsk(
 	}
 
 	const lower = model.toLowerCase();
-	if (CLAUDE_SHORTCUTS.has(lower) || lower === "openai") return false;
-
 	const routeMap = readLauncherRouteMap(env);
+	if (lower === "openai" || isDynamicSubscriptionShortcut(lower, routeMap, env)) return false;
+
 	if (routeMap && Object.prototype.hasOwnProperty.call(routeMap, model)) {
 		const target = routeMap[model]?.model;
 		return typeof target === "string" && GEMINI_SLUG_RE.test(trailingModelSegment(target));
@@ -324,8 +495,8 @@ export function resolveAskTarget(
 				}
 			} else {
 				const lower = bareModel.toLowerCase();
-				if (!CLAUDE_SHORTCUTS.has(lower) && lower !== "openai") {
-					const routeMap = readLauncherRouteMap(env);
+				const routeMap = readLauncherRouteMap(env);
+				if (lower !== "openai" && !isDynamicSubscriptionShortcut(lower, routeMap, env)) {
 					if (routeMap && Object.prototype.hasOwnProperty.call(routeMap, bareModel)) {
 						const routeModel = routeMap[bareModel]?.model;
 						if (typeof routeModel === "string") {

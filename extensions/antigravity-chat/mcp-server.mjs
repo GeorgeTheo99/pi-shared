@@ -47,13 +47,13 @@ const TOOLS = [
 	},
 	{
 		name: "ask_pi_model",
-		description: "One-shot consultation of another model (`openai`, `fable`, `carbon`, `antigravity/<slug>`). Gemini models in `agy` default to read-only headless `agy`; set `viaApi: true` only when asked for API.",
+		description: "One-shot consultation of another model (`openai`, `astra`, `fable`, `carbon`, `antigravity/<slug>`). Gemini models in `agy` default to read-only headless `agy`; set `viaApi: true` only when asked for API.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				model: {
 					type: "string",
-					description: "provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or claude/fable/opus/sonnet/haiku.",
+					description: "provider/model, Antigravity model (`antigravity/<slug>` or Gemini short name like `carbon`), Pi launcher alias, or subscription family/version shortcut (e.g. claude, fable, fable52, astra, astra62, sol).",
 				},
 				prompt: {
 					type: "string",

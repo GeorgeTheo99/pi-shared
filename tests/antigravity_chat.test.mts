@@ -883,13 +883,20 @@ process.stdin.on("end", () => {
 	assert.equal(claudeAlias.result.isError, undefined);
 	assert.match(claudeAlias.result.content[0].text, /^answer:claude\|-p\|--no-session\|--no-tools\|--no-context-files\|check claude$/);
 
-	// Claude family shortcuts go to the launcher, which resolves the newest claude-bridge model
+	// Claude family and versioned shortcuts go to the launcher, which resolves claude-bridge models
 	const familyShortcut = await rpc("tools/call", {
 		name: "ask_pi_model",
 		arguments: { model: "fable", prompt: "check family" },
 	});
 	assert.equal(familyShortcut.result.isError, undefined);
 	assert.match(familyShortcut.result.content[0].text, /^answer:fable\|-p\|--no-session\|--no-tools\|--no-context-files\|check family$/);
+
+	const versionedClaude = await rpc("tools/call", {
+		name: "ask_pi_model",
+		arguments: { model: "fable52", prompt: "check versioned" },
+	});
+	assert.equal(versionedClaude.result.isError, undefined);
+	assert.match(versionedClaude.result.content[0].text, /^answer:fable52\|-p\|--no-session\|--no-tools\|--no-context-files\|check versioned$/);
 
 	// ask_pi_model auto-routes anthropic/claude-* to claude-bridge/* when pi-claude-bridge is loaded
 	const claudeBridgeRoute = await rpc("tools/call", {
@@ -902,14 +909,14 @@ process.stdin.on("end", () => {
 	// ask_pi_model fails closed on unrecognized aliases instead of falling back to default model
 	const unknownAlias = await rpc("tools/call", {
 		name: "ask_pi_model",
-		arguments: { model: "opus55", prompt: "should not fall back" },
+		arguments: { model: "bogusmodel99", prompt: "should not fall back" },
 	});
 	assert.equal(unknownAlias.result.isError, true);
-	assert.match(unknownAlias.result.content[0].text, /Unknown Pi alias "opus55"/);
+	assert.match(unknownAlias.result.content[0].text, /Unknown Pi alias "bogusmodel99"/);
 	assert.match(unknownAlias.result.content[0].text, /claude-bridge\/claude-opus-5-5/);
 
 	const piCalls = readJsonLines(fakePiRecord);
-	assert.equal(piCalls.length, 5);
+	assert.equal(piCalls.length, 6);
 	assert.equal(piCalls.every((c) => c.noNest === "1"), true);
 });
 

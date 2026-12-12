@@ -1615,3 +1615,175 @@ def test_installer_unifies_legacy_omlx_launcher_into_native_profile(machine):
     assert "openai" in merged["providers"] and "model-gateway" in merged["providers"]
     assert launch(machine, "--launcher-check", upstream=False).returncode == 0
 
+
+def test_standardized_family_aliases_for_openai_subscription_plan(machine):
+    assert render(machine, "--direct-launchers", models_out=machine["home"] / ".pi/agent/models.json",
+                  pi_agent_dir=None).returncode == 0
+    agent = machine["home"] / ".pi/agent"
+    agent.mkdir(parents=True, exist_ok=True)
+    (agent / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
+    (agent / "models-store.json").write_text(json.dumps({
+        "openai-codex": {
+            "models": [
+                {"id": "gpt-5.6-luna", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-5.6-sol", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-5.6-terra", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6-astra", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6-luna", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6-sol", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6.1-sol", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6.1-terra", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6.2-astra", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-6.2-sol", "contextWindow": 272000, "type": "chat"},
+                {"id": "gpt-5.4-mini", "contextWindow": 400000, "type": "chat"},
+                {"id": "gpt-5.4-pro", "contextWindow": 400000, "type": "chat"},
+                {"id": "gpt-6.2-astra-healthcare", "contextWindow": 272000, "type": "chat"},
+            ]
+        }
+    }))
+
+    ambient = {"OPENAI_API_KEY": "sk-live-secret", "OPENAI_BASE_URL": "https://api.example/v1"}
+
+    # Unversioned family aliases resolve to the newest model in each family on the ChatGPT plan.
+    inv_astra = invocation(launch(machine, "astra", "-p", "hi", env_extra=ambient))
+    assert inv_astra["argv"] == ["--provider", "openai", "--model", "gpt-6.2-astra", "-p", "hi"]
+    assert inv_astra["env"]["OPENAI_API_KEY"] is None
+    assert inv_astra["env"]["OPENAI_BASE_URL"] is None
+    assert invocation(launch(machine, "sol"))["argv"] == ["--provider", "openai", "--model", "gpt-6.2-sol"]
+    assert invocation(launch(machine, "luna"))["argv"] == ["--provider", "openai", "--model", "gpt-6-luna"]
+    assert invocation(launch(machine, "terra"))["argv"] == ["--provider", "openai", "--model", "gpt-6.1-terra"]
+
+    # Versioned aliases target exact versions with the same standardized rule.
+    assert invocation(launch(machine, "astra62"))["argv"] == ["--provider", "openai", "--model", "gpt-6.2-astra"]
+    assert invocation(launch(machine, "astra6"))["argv"] == ["--provider", "openai", "--model", "gpt-6-astra"]
+    assert invocation(launch(machine, "sol61"))["argv"] == ["--provider", "openai", "--model", "gpt-6.1-sol"]
+    assert invocation(launch(machine, "sol56"))["argv"] == ["--provider", "openai", "--model", "gpt-5.6-sol"]
+    assert invocation(launch(machine, "luna56"))["argv"] == ["--provider", "openai", "--model", "gpt-5.6-luna"]
+    assert invocation(launch(machine, "terra56"))["argv"] == ["--provider", "openai", "--model", "gpt-5.6-terra"]
+
+    # Generic modifiers (-mini, -pro) and multi-suffix models never hijack generic words.
+    assert invocation(launch(machine, "mini"))["argv"] == ["mini"]
+    assert invocation(launch(machine, "pro"))["argv"] == ["pro"]
+    assert invocation(launch(machine, "healthcare"))["argv"] == ["healthcare"]
+
+    # Explicit --model override stays on the ChatGPT plan and clears API key env vars.
+    override = invocation(launch(machine, "astra", "--model", "gpt-6-astra", env_extra=ambient))
+    assert override["argv"] == ["--provider", "openai", "--model", "gpt-6-astra"]
+    assert override["env"]["OPENAI_API_KEY"] is None
+
+    # Saving --default stores the concrete resolved model and persists through `pi models`.
+    saved = launch(machine, "astra", "--default")
+    assert saved.returncode == 0, saved.stderr
+    assert json.loads((agent / "settings.json").read_text())["defaultModel"] == "gpt-6.2-astra"
+    # Even when a different openai model is saved as default, `pi sol` still picks sol.
+    assert invocation(launch(machine, "sol"))["argv"] == ["--provider", "openai", "--model", "gpt-6.2-sol"]
+
+    # `pi models --direct --json` collapses family + versioned aliases for the same model.
+    listed = json.loads(launch(machine, "models", "--direct", "--json", upstream=False).stdout)
+    rows = {row["alias"]: row for row in listed["models"]}
+    assert rows["astra"]["model"] == "gpt-6.2-astra"
+    assert rows["astra"]["aliases"] == ["astra62"]
+    assert rows["astra"]["default"] is True
+    assert rows["astra6"]["model"] == "gpt-6-astra"
+    assert rows["astra6"]["aliases"] == []
+    assert rows["sol"]["model"] == "gpt-6.2-sol" and rows["sol"]["aliases"] == ["sol62"]
+    assert "astra\topenai/gpt-6.2-astra" in launch(machine, "--launcher-list", upstream=False).stdout
+    assert "astra62\topenai/gpt-6.2-astra" in launch(machine, "--launcher-list", upstream=False).stdout
+
+    # Legacy openai-codex-only OAuth routes through openai-codex.
+    (agent / "auth.json").write_text(json.dumps({"openai-codex": {"type": "oauth"}}))
+    assert invocation(launch(machine, "astra"))["argv"] == ["--provider", "openai-codex", "--model", "gpt-6.2-astra"]
+
+    # Custom models added locally under providers.openai.models in models.json are picked up automatically.
+    (agent / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
+    local_models = json.loads((agent / "models.json").read_text())
+    local_models.setdefault("providers", {}).setdefault("openai", {})["models"] = [{"id": "gpt-6.3-astra"}]
+    (agent / "models.json").write_text(json.dumps(local_models))
+    assert invocation(launch(machine, "astra"))["argv"] == ["--provider", "openai", "--model", "gpt-6.3-astra"]
+    assert invocation(launch(machine, "astra63"))["argv"] == ["--provider", "openai", "--model", "gpt-6.3-astra"]
+
+    # Stored OpenAI API key is refused rather than silently billed.
+    (agent / "auth.json").write_text(json.dumps({"openai": {"type": "api_key", "key": "sk-test"}}))
+    refused = launch(machine, "astra")
+    assert refused.returncode == 1 and "ChatGPT plan" in refused.stderr
+
+    # Disabling direct launchers disables OpenAI subscription family shortcuts too.
+    assert render(machine, "--no-direct-launchers", models_out=agent / "models.json", pi_agent_dir=None).returncode == 0
+    assert invocation(launch(machine, "astra"))["argv"] == ["astra"]
+
+
+def test_claude_versioned_aliases_and_disk_cache(machine, tmp_path):
+    calls_log = tmp_path / "claude-calls.log"
+    models_file = tmp_path / "claude-models.txt"
+    models_file.write_text(
+        "claude-fable-5\n"
+        "claude-fable-5-1\n"
+        "claude-fable-5-2\n"
+        "claude-opus-5\n"
+        "claude-opus-5-5\n"
+        "claude-sonnet-4-6\n"
+        "claude-haiku-4-5\n"
+        "claude-haiku-4-5-20251001\n"
+    )
+    upstream = Path(machine["upstream"])
+    upstream.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "if '--list-models' in sys.argv:\n"
+        f"    with open({str(calls_log)!r}, 'a') as fh: fh.write('call\\n')\n"
+        "    print('provider       model              context  max-out  thinking  images')\n"
+        f"    for m in pathlib.Path({str(models_file)!r}).read_text().splitlines():\n"
+        "        if m.strip(): print(f'claude-bridge  {m.strip()}  1M  128K  yes  yes')\n"
+        "    raise SystemExit(0)\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'env': {\n"
+        "    'PI_CODING_AGENT_DIR': os.environ.get('PI_CODING_AGENT_DIR'),\n"
+        "    'ANTHROPIC_API_KEY': os.environ.get('ANTHROPIC_API_KEY'),\n"
+        "}}))\n"
+    )
+    upstream.chmod(0o755)
+
+    assert render(machine, "--direct-launchers", models_out=machine["home"] / ".pi/agent/models.json",
+                  pi_agent_dir=None).returncode == 0
+    agent = machine["home"] / ".pi/agent"
+    agent.mkdir(parents=True, exist_ok=True)
+    (agent / "settings.json").write_text(json.dumps({"packages": ["npm:pi-claude-bridge@0.11.0"]}))
+
+    # Both family and versioned Claude aliases resolve cleanly and populate the disk cache once.
+    assert invocation(launch(machine, "fable"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-fable-5-2"]
+    assert invocation(launch(machine, "fable52"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-fable-5-2"]
+    assert invocation(launch(machine, "fable51"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-fable-5-1"]
+    assert invocation(launch(machine, "fable5"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-fable-5"]
+    assert invocation(launch(machine, "opus55"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-opus-5-5"]
+    assert invocation(launch(machine, "opus5"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-opus-5"]
+    assert invocation(launch(machine, "sonnet46"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-sonnet-4-6"]
+    assert invocation(launch(machine, "haiku45"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-haiku-4-5"]
+    # Warm disk cache served every follow-up without re-running --list-models.
+    assert len(calls_log.read_text().splitlines()) == 1
+
+    # Explicit --model override on a versioned alias keeps claude-bridge and strips ANTHROPIC_API_KEY.
+    override = invocation(launch(machine, "fable52", "--model", "claude-fable-5-1",
+                                 env_extra={"ANTHROPIC_API_KEY": "sk-ant"}))
+    assert override["argv"] == ["--provider", "claude-bridge", "--model", "claude-fable-5-1"]
+    assert override["env"]["ANTHROPIC_API_KEY"] is None
+
+    # `pi models --direct --json` (offline, upstream=False) uses the warm disk cache and collapses synonyms.
+    listed = json.loads(launch(machine, "models", "--direct", "--json", upstream=False).stdout)
+    rows = {row["alias"]: row for row in listed["models"]}
+    assert rows["fable"]["model"] == "claude-fable-5-2" and rows["fable"]["aliases"] == ["fable52"]
+    assert rows["fable51"]["model"] == "claude-fable-5-1" and rows["fable51"]["aliases"] == []
+    assert rows["opus"]["model"] == "claude-opus-5-5" and rows["opus"]["aliases"] == ["opus55"]
+
+    # An unseen version triggers one live refresh before succeeding (or failing cleanly).
+    models_file.write_text(models_file.read_text() + "claude-fable-5-3\nclaude-mythos-6\n")
+    assert invocation(launch(machine, "fable53"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-fable-5-3"]
+    assert len(calls_log.read_text().splitlines()) == 2
+    # Non-hardcoded new Claude families (like mythos/mythos6) work automatically once cached.
+    assert invocation(launch(machine, "mythos"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-mythos-6"]
+    assert invocation(launch(machine, "mythos6"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-mythos-6"]
+    assert len(calls_log.read_text().splitlines()) == 2
+
+    # Truly missing Claude version fails clearly instead of passing as a literal prompt.
+    missing_ver = launch(machine, "fable99")
+    assert missing_ver.returncode == 1 and "no claude-bridge model matches 'fable99'" in missing_ver.stderr
+
+

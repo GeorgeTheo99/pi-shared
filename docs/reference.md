@@ -200,10 +200,17 @@ Contract:
   profile with only the legacy `openai-codex` login keeps it, and a stored OpenAI
   API key is refused rather than billed (`pi-openai` and `pi-vanilla` apply the
   same rule; `pi-vanilla` falls back to `openai-codex` instead of refusing).
+  Named ChatGPT subscription models in the profile's `models-store.json` (`openai-codex`
+  catalog) also generate standardized family and versioned shortcuts using the same
+  rule as `claude-bridge`: `<family>` resolves to the highest-versioned model in that
+  family (e.g. `pi astra`, `pi sol`, `pi luna`, `pi terra`), and `<family><major>[<minor>]`
+  targets a specific version (e.g. `pi astra62`, `pi astra6`, `pi sol61`); all follow
+  the same ChatGPT-plan-only auth and env sanitization rules.
   `pi openai --set-context=standard|max` saves each model's default or max context
   for every subscription model (`openai` and legacy `openai-codex`) in that profile's
   `models.json` and exits without launching Pi; it preserves gateway providers in the same file.
-  `pi claude` and `pi fable|opus|sonnet|haiku` launch through `pi-claude-bridge` in
+  `pi claude` and standardized Claude family/version shortcuts (`pi fable`, `pi fable52`,
+  `pi opus`, `pi opus55`, `pi sonnet`, `pi haiku`, etc.) launch through `pi-claude-bridge` in
   the unified `~/.pi/agent` profile with no `--models` scope restriction, so `/model` can
   switch mid-session across every configured provider. Env sanitization is profile-driven
   (clearing `OPENAI_API_KEY`/`OPENAI_BASE_URL` whenever `auth.json` has ChatGPT OAuth, and
