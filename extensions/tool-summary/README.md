@@ -28,7 +28,7 @@ Swapping an earlier tool result for its summary, or an older image for its place
 
 | Class | Threshold | Reduction |
 |---|---:|---|
-| `read`, `deep_research`, subagent launch/result tools, `workflow`, panel/report outputs | 24,000 characters | Deterministic balanced/structured reduction |
+| `read`, `deep_research`, subagent launch/result tools, panel/report outputs | 24,000 characters | Deterministic balanced/structured reduction |
 | `bash`, `codemode`, `command_logs`, `web_fetch`, `web_search`, `kb_search`, browser/app tools, custom text tools | 16,000 characters | Deterministic tail/head/structured/balanced reduction |
 | `memory_read`, mutation/control/status/navigation tools, images, screenshots, recall, and path-only artifact results | Exempt | Raw only |
 

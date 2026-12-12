@@ -862,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gateway-api-key", default=None,
                         help="apiKey for the Pi provider (default: the discovered gateway's pi-runtime key file reference, else the legacy shared key)")
     parser.add_argument("--pi-agent-dir", default=None, help="PI_CODING_AGENT_DIR the launcher sets (default: none = default profile)")
-    parser.add_argument("--shared-dir", type=Path, default=Path(__file__).resolve().parents[1], help="pi-shared checkout used by pi-shared-update (default: this renderer's checkout)")
+    parser.add_argument("--shared-dir", type=Path, default=Path(__file__).resolve().parents[1], help="pi-shared checkout for the launcher configuration (default: this renderer's checkout)")
     parser.add_argument("--omlx-status", type=Path, default=None, help="optional oMLX /v1/models/status JSON file for thinking_default fallback")
     parser.add_argument("--omlx-status-url", default=None, help="optional oMLX status URL (default: http://localhost:9110/v1/models/status when --omlx-status not given)")
     parser.add_argument("--direct-launchers", "--ls99-extras", dest="direct_launchers", action="store_true", default=None,

@@ -2,8 +2,7 @@
 
 For the recommended Homebrew install, start with the [main README](../README.md).
 This reference covers shared-resource internals, source-only installation,
-and legacy generated shell launchers. Homebrew uses the unified `pi` CLI;
-manual symlinks and sourcing `pi-launchers.zsh` are not required for that path.
+and the unified `pi` launcher. No shell functions need to be sourced.
 
 **Source of truth rule:** any shared Pi extension, skill, prompt, or theme placed in this repo should be treated as the canonical source of truth. Do not maintain parallel copies under `~/.pi/agent/...` on individual machines, or the resources will drift.
 
@@ -17,10 +16,10 @@ manual symlinks and sourcing `pi-launchers.zsh` are not required for that path.
 - `themes/` — shared themes.
 - [Development tooling roadmap](../docs/plans/development-tooling-roadmap.md) — proposed implementation sequence, tool contracts, acceptance criteria, and first delivery slice.
 - `bin/pi-vanilla` — recovery launcher for a vanilla Pi session when shared/local harness resources break normal startup.
-- `bin/pi-omlx-repair` — repair/wiring script for the dedicated `~/.pi-omlx/agent` Pi profile used by local oMLX/cloud model launchers.
-- `bin/pi-catalog` — render Pi CLI artifacts (`models.json` + `pi-launchers.zsh`, and optionally the unified `pi-launch` CLI config via `--cli-out`) from a `model-aliases.json` catalog (the model-gateway public contract). The Pi-side of the model-gateway/Pi separation: the gateway owns the generic catalog, pi-catalog owns Pi-specific rendering. Install per-machine via a `~/.local/bin` symlink.
+- `bin/pi-omlx-repair` — optional wiring helper for installations retaining a dedicated gateway profile.
+- `bin/pi-catalog` — render `models.json` and `launcher.json` from the model-gateway alias catalog.
 - `bin/pi-launch` — unified `pi` launcher. Packaging points `pi` at this script (passing ORDINARY Pi argv, no transport `--`) and supplies the absolute stock executable via `PI_UPSTREAM_BIN` plus a sibling `pi-upstream` real symlink. It routes exact aliases to the gateway, offers a `pi <alias> --default` save, direct OpenAI/Anthropic presets, `pi models` for offline alias listing (`pi list` remains package listing), and offline `--launcher-check|--launcher-list|--launcher-refresh|--launcher-help|--launcher-migrate` interfaces. Its data-only config lives at `~/.pi/launcher.json` (`PI_LAUNCHER_CONFIG`).
-- `bin/pi-shared-install` / `install.sh` — portable installer that symlinks shared helper scripts into `~/.local/bin`, wires this repo into `~/.pi/agent/settings.json`, and optionally renders initial Pi catalog artifacts (add `--cli-out PATH` / `PI_SHARED_CLI_OUT` to select JSON routing instead of zsh generation).
+- `bin/pi-shared-install` / `install.sh` — portable installer that symlinks shared helper scripts into `~/.local/bin`, wires this repo into `~/.pi/agent/settings.json`, and optionally renders initial Pi catalog artifacts (add `--cli-out PATH` / `PI_SHARED_CLI_OUT` to override the JSON routing path).
 - `lib/pi_catalog.py` — the importable module behind `bin/pi-catalog` (render functions + CLI).
 - `lib/pi_cli.py` — the importable module behind `bin/pi-launch` (config schema, offline resolution, and the shared `--cli-out` schema source of truth).
 - `tests/test_pi_catalog.py` — tests for the catalog renderer (`python3 -m pytest tests/`).
@@ -68,16 +67,15 @@ The shared operation boundary uses each tool's closed schema before both Pi exec
 
 Installer/profile repair defaults to `+codemode` on detected Pi 0.99+; opt out with `"defaultTools": ["-codemode"]`; explicit codemode selections and older/unknown runtimes are left unchanged.
 
-`npm run test:native-mcp` runs pi-shared's extensions with Pi's built-in MCP and codemode extensions against a local stdio MCP fixture. It checks that MCP tools are callable from codemode scripts and loadable through integration bundles, and that `ask_user`/`ask_parent` stay out of scripts. It requires a Pi 0.99+ SDK (CI installs the `tools/typecheck` pin); set `PI_TEST_SDK_DIR` when the global npm SDK is older.
+`npm run test:native-mcp` runs pi-shared's extensions with Pi's built-in MCP and codemode extensions against a local stdio MCP fixture. It checks that MCP tools are callable from codemode scripts through the deferred tool catalog, and that `ask_user`/`ask_parent` stay out of scripts. It requires a Pi 0.99+ SDK (CI installs the `tools/typecheck` pin); set `PI_TEST_SDK_DIR` when the global npm SDK is older.
 
 ## Pi launcher profiles
 
-Legacy/source launcher profiles (the unified CLI instead honors each route’s profile and saved `defaultProfile`):
+Direct and gateway routes share the native profile by default. Explicit profiles and saved `defaultProfile` settings are honored.
 
 | Launcher | Profile | `pi-shared` behavior |
 |---|---|---|
 | `pi` | `~/.pi/agent` | Loads `pi-shared` through `settings.json`; `~/.pi/agent/AGENTS.md` should symlink to `pi-shared/AGENTS.md`. |
-| generated `pi-*` model functions | `~/.pi-omlx/agent` | Must call `bin/pi-omlx-repair` before launch/reload so the profile loads `pi-shared`, optional overlays, and shared `AGENTS.md`. Runtime code remains stock. |
 | `pi-vanilla` | `~/.pi/vanilla-agent` | Intentionally bypasses packages, extensions, skills, prompts, themes, and context files for recovery. Do not wire `pi-shared` into it. |
 
 Future Pi launchers should follow one of two rules:
@@ -99,23 +97,19 @@ The installer is idempotent and safe to rerun. It:
 - symlinks `pi-catalog`, `pi-gateway`, `pi-omlx-repair`, and `pi-vanilla` into `~/.local/bin`
 - ensures `~/.pi/agent/settings.json` includes this repo in `packages`
 - symlinks `~/.pi/agent/AGENTS.md` to this repo's shared `AGENTS.md` unless a real file already exists
-- if `~/.pi/model-aliases.json` exists, renders `~/.pi-omlx/agent/models.json` and `~/.pi/generated/pi-launchers.zsh`
+- if `~/.pi/model-aliases.json` exists, merges gateway models into `~/.pi/agent/models.json` and writes routes to `~/.pi/launcher.json`
 
 Useful options:
 
 ```bash
 ./install.sh --no-catalog
-./install.sh --force
 ./install.sh --aliases ~/.pi/model-aliases.json \
-  --models-out ~/.pi-omlx/agent/models.json \
-  --launchers-out ~/.pi/generated/pi-launchers.zsh
+  --models-out ~/.pi/agent/models.json --cli-out ~/.pi/launcher.json
 ```
 
-After catalog generation, source the launcher from your shell, for example:
-
-```bash
-[ -f ~/.pi/generated/pi-launchers.zsh ] && source ~/.pi/generated/pi-launchers.zsh
-```
+A separate stock Pi installation does not automatically read launcher JSON.
+For source-only routing, point `PI_UPSTREAM_BIN` at the absolute stock executable
+and invoke `bin/pi-launch` instead of stock `pi`.
 
 ## Vanilla recovery launcher
 
@@ -138,7 +132,7 @@ Requirements and behavior:
 
 ## oMLX/cloud profile repair
 
-`bin/pi-omlx-repair` repairs the dedicated `~/.pi-omlx/agent` profile used by generated `pi-*` model launchers. It resolves the pi-shared repo from its own script/symlink location, so it works outside `~/local_code`. It:
+`bin/pi-omlx-repair` repairs a separate gateway profile (default `~/.pi-omlx/agent`) for installations that still use one. It resolves the pi-shared repo from its own script/symlink location, so it works outside `~/local_code`. It:
 
 - updates `settings.json` (atomically, and only when something changed) so this `pi-shared` repo is loaded as a package; preferences such as `enableSkillCommands` are defaults that never override an explicit choice
 - includes the optional sibling `pi-databricks` package when present and removes its obsolete standalone resource entries
@@ -162,7 +156,7 @@ Run manually if needed:
 ~/.local/bin/pi-omlx-repair
 ```
 
-Current generated `pi-*` shell launchers call this automatically before writing models or launching Pi. Future launchers that set `PI_CODING_AGENT_DIR=~/.pi-omlx/agent` should do the same.
+The unified profile does not require a separate `~/.pi-omlx/agent` installation.
 
 ## Pi catalog rendering (model-gateway separation)
 
@@ -180,7 +174,7 @@ The model id in the launcher always matches the id in `models.json` (local = ali
 Instead of sourced zsh functions, `pi-catalog --cli-out PATH` renders a
 data-only JSON config (`version`, `routes`, `defaultProfile`, and a `generation`
 digest block) consumed by `bin/pi-launch`. The launcher and the generator share
-one schema (`lib/pi_cli.py.make_config`), so the CLI and zsh paths never drift.
+one schema (`lib/pi_cli.py.make_config`).
 
 Contract:
 
@@ -198,8 +192,7 @@ Contract:
   profile's saved OpenAI model default (a legacy `openai-codex` default carries
   over; otherwise stock Pi's built-in default) and clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`. A
   profile with only the legacy `openai-codex` login keeps it, and a stored OpenAI
-  API key is refused rather than billed (`pi-openai` and `pi-vanilla` apply the
-  same rule; `pi-vanilla` falls back to `openai-codex` instead of refusing).
+  API key is refused rather than billed (`pi-vanilla` falls back to `openai-codex` instead of refusing).
   Named ChatGPT subscription models in the profile's `models-store.json` (`openai-codex`
   catalog) also generate standardized family and versioned shortcuts using the same
   rule as `claude-bridge`: `<family>` resolves to the highest-versioned model in that
@@ -212,7 +205,9 @@ Contract:
   `pi claude` and standardized Claude family/version shortcuts (`pi fable`, `pi fable52`,
   `pi opus`, `pi opus55`, `pi sonnet`, `pi haiku`, etc.) launch through `pi-claude-bridge` in
   the unified `~/.pi/agent` profile with no `--models` scope restriction, so `/model` can
-  switch mid-session across every configured provider. Env sanitization is profile-driven
+  switch mid-session across every configured provider. Known Claude families and their
+  versioned shortcuts fail with an installation hint when the bridge is missing; use
+  `pi -- fable52` to send the word as a prompt. Env sanitization is profile-driven
   (clearing `OPENAI_API_KEY`/`OPENAI_BASE_URL` whenever `auth.json` has ChatGPT OAuth, and
   clearing `ANTHROPIC_*` whenever `--claude-bridge-only` is active or `pi-claude-bridge` is
   loaded without native Anthropic auth) so mid-session `/model` switching stays subscription-safe.
@@ -228,8 +223,8 @@ Contract:
   Explicit `PI_CODING_AGENT_DIR` and upstream `--resume/--continue/--session/--fork`
   args are respected without an implicit default-profile switch. A saved
   `defaultProfile` selects the profile for plain `pi` and print/JSON/RPC runs.
-- Management interfaces need no `PI_UPSTREAM_BIN` and run offline with no provider
-  or service effects: `--launcher-check` (drift check; used by tooling directly),
+- Launcher management needs no inference. Listings can query installed model CLIs.
+  Use `--launcher-check` (drift check; used by tooling directly),
   `pi models` (grouped human output; `--local|--cloud|--direct`, `--verbose`, `--json`),
   `--launcher-list` (legacy tab-separated aliases/routes), `--launcher-refresh` (explicit offline regen; merges
   into `models.json` without touching owner providers or `modelOverrides`), `--launcher-help`, and one-time
@@ -260,15 +255,11 @@ Contract:
   `{provider, model, profile}`. Filters apply only to `models`; `--verbose` does not
   change JSON. No credentials, gateway URLs, or authentication state are included.
 
-Homebrew setup 0.1.5+ selects CLI mode automatically. The standalone shared
-installer retains its legacy default for older orchestrators during upgrades.
-Pass `--cli-out PATH` to `pi-catalog`/`pi-shared-install`, or set
-`PI_SHARED_CLI_OUT`, to render JSON routing without shell generation. Existing
-recognized legacy metadata is migrated without executing it; subsequent installer
-runs preserve routing choices and saved defaults. Use `pi-catalog` explicitly
-when deliberately changing generation inputs.
+The installer writes JSON routing by default. Use `--cli-out PATH` or `PI_SHARED_CLI_OUT`
+to change the destination. Existing recognized legacy metadata is migrated without
+executing it; subsequent installer runs preserve routing choices and saved defaults.
 
-Prompt caching uses Pi's default short retention. The generated launchers do not
+Prompt caching uses Pi's default short retention. The launcher does not
 select provider-specific long retention or send session-affinity identifiers for
 gateway analytics.
 
@@ -283,30 +274,18 @@ mkdir -p ~/.local/bin
 ln -sfn ~/local_code/pi-shared/bin/pi-catalog ~/.local/bin/pi-catalog
 ```
 
-Generate for a dedicated gateway profile on any machine:
+Generate for the unified profile:
 
 ```bash
 pi-catalog --aliases ~/.pi/model-aliases.json \
-  --models-out ~/.pi-omlx/agent/models.json \
-  --launchers-out ~/.pi/generated/pi-launchers.zsh \
-  --pi-agent-dir ~/.pi-omlx/agent --direct-launchers
+  --models-out ~/.pi/agent/models.json \
+  --cli-out ~/.pi/launcher.json --direct-launchers
 ```
 
-`--direct-launchers` adds `pi-default`, `pi-openai`, and `pi-anthropic`
-independently of the machine name or gateway catalog. `pi-openai` uses the
-**current machine's** default Pi profile and ChatGPT subscription login
-(`/login openai` → Sign in with ChatGPT), not the gateway or an OpenAI API key. `pi-anthropic`
-uses native Anthropic with `claude-sonnet-4-6` as its fallback model; sign in
-with `/login anthropic` for OAuth (extra usage billing) or configure an API key.
-Neither helper signs in or copies credentials.
-
-- Enable on an existing installation: `pi-regen --direct-launchers`.
-- Disable: `pi-regen --no-direct-launchers`. New generated `pi-regen` functions
-  validate and reload their launcher in the current shell after success.
-- Both flags work with `pi-catalog` and `./install.sh`. When neither is given,
-  generation preserves the selection in the existing recognized launcher;
-  a fresh installation defaults to off. The installer also accepts
-  `PI_SHARED_DIRECT_LAUNCHERS=1` or `0`; explicit CLI flags take precedence.
+Use `--direct-launchers` or `--no-direct-launchers` with `pi-catalog` or `./install.sh`
+to enable or disable direct shortcuts such as `pi openai` and `pi anthropic`.
+Neither flag signs you in or copies credentials. The installer also accepts
+`PI_SHARED_DIRECT_LAUNCHERS=1` or `0`; an explicit flag takes precedence.
 
 `--claude-bridge-only` (JSON `--cli-out` routing only) keeps Claude on the Claude
 subscription through claude-bridge: it omits the direct `anthropic` route and every
@@ -315,9 +294,9 @@ subagent routing uses) from both the launcher routes and the generated `models.j
 provider. Invoking a removed Claude model alias (such as `pi fable52`) auto-routes
 through `claude-bridge/<model>` when the unified profile (`~/.pi/agent` or explicit
 `PI_CODING_AGENT_DIR`) loads `pi-claude-bridge`, stripping `ANTHROPIC_*` API env vars so Claude Code uses the
-subscription), and never falls back to Pi's native `anthropic` provider. When
+subscription, and never falls back to Pi's native `anthropic` provider. When
 `pi-claude-bridge` is not loaded — or for the removed `pi anthropic` preset — it fails
-with a pointer to `pi --model claude-bridge/<model>` instead of starting Pi with the
+with a bridge setup or routing hint instead of starting Pi with the
 word as a prompt (`pi -- <word>` still sends it literally). The flag is stored in the launcher's generation args, so
 `--launcher-refresh` and `pi-shared update` keep it. Enable it on an existing
 installation by re-rendering with the saved arguments (`--no-claude-bridge-only`
@@ -332,7 +311,7 @@ reachable through `/model`, `--provider anthropic`, or a saved default while tha
 profile holds an Anthropic login or key. Direct-only launchers do not support the flag.
 - `--ls99-extras` and `PI_SHARED_LS99_EXTRAS` remain deprecated compatibility
   aliases. The canonical environment variable takes precedence over the old
-  one. Regenerated `pi-regen` commands always use the portable spelling.
+  one.
 - New model configs use the provider label `model-gateway`. An existing model
   output keeps the label of the provider that already points at the gateway
   (including `ls99-models`; `localhost`, `127.0.0.1` and `[::1]` count as the
@@ -357,71 +336,23 @@ profile holds an Anthropic login or key. Direct-only launchers do not support th
   A saved `cloud` is replaced by the discovered reference on the next launcher
   refresh; any other saved key is kept.
 
-### Commands before model configuration
+### Bootstrap and refresh
 
 ```bash
 ./install.sh --bootstrap-launchers --direct-launchers
-source ~/.pi/generated/pi-launchers.zsh
-pi-list
+bin/pi-launch models
+bin/pi-launch --launcher-check
 ```
 
-`--bootstrap-launchers` (`PI_SHARED_BOOTSTRAP_LAUNCHERS=1`) opts into management-only
-launchers when the alias catalog is missing or `{}`. It provides `pi-list`,
-`pi-regen`, `pi-shared-update`, and `pi-restart`, plus the two direct launchers
-when enabled. No placeholder alias file or models.json is created, and existing
-models.json files/symlinks are preserved. A missing catalog cannot replace an
-existing configured/custom launcher. Invalid catalogs still fail closed.
-`--no-catalog` remains an explicit generation opt-out; older installer clients
-keep their original missing-catalog behavior unless they request bootstrap.
+`--bootstrap-launchers` allows an empty or missing alias catalog on initial setup.
+It does not invent gateway models. Use `--no-catalog` to skip generation.
+Keep catalog inputs, login and gateway settings local to each machine.
 
-The renderer flag is `pi-catalog --allow-empty-catalog`. Generated `pi-regen`
-preserves that option, but refuses to erase configured launchers if a catalog
-later disappears. Once a real gateway alias export is configured at the shown
-path, `pi-regen` writes the models and reloads the model shortcuts. The installer
-prepares their profile in advance. Direct `/login` configuration alone does not
-create a gateway alias export. `pi-list` reports this unconfigured state without
-claiming gateway models are ready.
-
-Generated launchers append `~/.local/bin` to PATH once, preserving existing
-precedence, so module-owned operator commands are available. `pi-restart omlx`
-uses server-ci on managed hosts, otherwise the installed oMLX app/Homebrew CLI;
-it does not install or adopt a service.
-
-Keep each machine's alias input, gateway URL, profile/output paths, and login
-local. Generate independently on each host; do not copy generated launchers or
-credentials between machines. Provider labels are just Pi identifiers, not
-hostnames: a legacy `ls99-models` label can still point at this machine's local
-gateway. There is no automatic renaming of saved Pi sessions or settings.
-
-The generated launcher bakes in a `pi-regen()` function so it can refresh itself + `models.json` after a catalog change. In a managed pi-setup installation, `pi-shared-update` delegates to `pi-shared update`, which uses the saved selection and updates the owning CLI/runtime, selected modules and dependencies before checking and refreshing commands. Without that coordinator/receipt, it explicitly reports a resource-only update and retains the legacy fast-forward/regenerate/reload behavior. `pi-restart model-gw` auto-calls `pi-regen` — it delegates to the portable `model-gateway restart` command when available, falls back to `server-ci restart --model-gw` on ls99/dev-server installs, then refreshes the Pi artifacts. No Git or launchd watcher is needed.
-
-### Automatic prompt refresh
-
-Interactive generated launchers register one idempotent zsh `precmd` hook. The
-trusted `bin/pi-launchers-refresh` helper fingerprints bounded local inputs;
-unchanged inputs do not regenerate. The first prompt establishes the baseline.
-Changed catalog/launcher data regenerates and reloads commands, retiring only
-previously registered generated model functions. `pi-shared` is a reserved alias
-so a model shortcut cannot shadow the updater.
-
-The helper parses generated JSON argument metadata rather than evaluating old
-shell text. Only recognized options, matching installation/output identities and
-owned, non-shared-writable files/directories are accepted. It sends arguments to
-`pi-catalog --args-stdin` to avoid exposing stored gateway keys in process argv.
-Generated outputs are mode 0600. Automatic refresh is offline; minimal cached
-previously observed context/output/thinking hints are retained, not re-probed.
-The one exception is a saved remote gateway connection: `pi` launches start a
-detached, throttled `pi-gateway auto-sync` (see `docs/existing-gateway.md`).
-`pi-catalog --offline` is also available explicitly.
-
-A generated model-output digest prevents automatic overwriting of manual model
-edits. Inspect/reconcile configuration before explicit regeneration in that case.
-Unchanged failures warn once, not at every prompt, and do not exit an errexit
-shell. Prompt refresh skips while a managed setup/update holds its lock. There
-are no background upgrades, Git fetches, service restarts, model downloads or
-provider/model calls. Source the new launcher or open a new shell once to load
-the hook into an older session. See pi-setup's `docs/updates.md` for the complete
-update and migration contract.
+Alias launches and `pi models` refresh routing from local inputs. Use
+`pi --launcher-refresh` for an explicit offline refresh, or `pi --launcher-check`
+to check for drift without writing. A saved remote gateway connection also
+enables throttled background `pi-gateway auto-sync` on launches (see
+[existing gateway](existing-gateway.md)). There is no shell prompt hook.
 
 For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databricks directly), point `--gateway-url` at the endpoint and `--provider-name` at the Pi provider, and feed a catalog alias file from whatever source is appropriate.
 
@@ -533,32 +464,14 @@ When you `git add`, `git commit`, and `git push` from `pi-shared`, those resourc
 
 ### Maintainer Git topology
 
-On the maintainer server, the local bare repository is the authoritative Git remote for day-to-day work:
+The maintainer checkout publishes `main` directly to GitHub (`origin`). Check
+the remote before publishing. After local verification, push the reviewed tip
+with `git push origin main` and verify CI and secret scanning for that exact
+commit before installing with `pi-shared update --modules-only`. There is no
+intermediate bare repository or mirror sync step.
 
-```text
-~/local_code/pi-shared   --push origin-->   ~/repos/pi-shared.git
-                                      \
-                                       --github-sync hook--> GitHub
-```
-
-The checkout keeps two remotes:
-
-- `origin` — `~/repos/pi-shared.git`, the authoritative local bare repository
-- `github` — the public GitHub mirror used for distribution to other machines
-
-Publishing `main` to GitHub is automatic. The bare repository's github-sync hooks (`infra/local-ci` `github-sync/`) reject a push that is missing commits already on GitHub, then publish the accepted tip:
-
-```bash
-git fetch github && git merge github/main   # only if the push was rejected
-git push origin main                        # update the bare repository and publish to GitHub
-```
-
-GitHub outages only warn; if publishing failed, run `git push github main` once GitHub is reachable. Other branches and tags are published manually. Confirm both refs match with `git rev-parse origin/main github/main`. Consumer machines may clone or pull the GitHub repository normally; this maintainer-only topology does not apply to them.
-
-Secret scanning is enforced in three layers: tracked pre-commit/pre-push hooks,
-the local bare repository's pre-receive hook, and the pinned GitHub Gitleaks
-workflow. Install Gitleaks and activate the tracked worktree hooks once per
-clone:
+Secret scanning uses tracked pre-commit/pre-push hooks and the pinned GitHub
+Gitleaks workflow. Install Gitleaks and activate the hooks once per clone:
 
 ```bash
 brew install gitleaks
@@ -652,13 +565,11 @@ Keep the wrappers and servers separate. Do not also register the browser/search 
 ## Installation verification
 
 `bin/pi-shared-install --aliases PATH --overlay /path/to/overlay` wires the
-shared and overlay packages into both the default profile and the generated
-model profile. This does not depend on `~/.local/bin` being in a later shell's
-`PATH`. Generated launchers call the repair helper by absolute path only when
-launching Pi; sourcing the launcher no longer runs repair or patches Pi.
+shared and overlay packages into the unified profile. To check a source installation
+with gateway models (omit `--require-models` for a native-only installation):
 
 ```bash
-bin/pi-profile-check --agent-dir ~/.pi-omlx/agent --require-models \
+bin/pi-profile-check --agent-dir ~/.pi/agent --require-models \
   --expect-package "$PWD"
 python3 bin/pi-browser-check
 ```
@@ -801,24 +712,14 @@ an existing `pi` binary.
 
 If shared skills/extensions change on either machine, make the change in this repo, commit it here, push it, pull it on the other machine, and then run `/reload`.
 
-Use the generated updater on a source-only installation:
-
-```bash
-pi-shared-update
-```
-
-It requires a clean checkout on a branch with an upstream, runs `git pull --ff-only`, regenerates the configured Pi artifacts with that machine's existing catalog settings, validates the launcher with `zsh -n`, and sources it into the current shell. Run `/reload` in any Pi sessions that were already open.
-
-After first pulling the release that introduces `pi-shared-update`, bootstrap the current shell once:
+From a clean source checkout with an upstream, update and re-run the installer
+with the same options used for initial setup:
 
 ```bash
 cd ~/local_code/pi-shared
 git pull --ff-only
-pi-regen
-source ~/.pi/generated/pi-launchers.zsh
+./install.sh  # use --no-catalog if installed without catalog generation
 ```
-
-If `package.json` dependencies changed for an extension, re-run `./install.sh` (or `npm ci --ignore-scripts` in that extension directory), then run `/reload` in Pi.
 
 The browser extension's JavaScript packages are installed by `./install.sh`; the Chromium binary is a separate, explicit step (hundreds of MB) for the in-process `app_inspect`/`app_test` tools. Public browser binaries are managed separately by browser-worker:
 

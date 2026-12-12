@@ -608,8 +608,7 @@ main() {
   wire_agents_md
   generate_catalog
   codex_context_policy --apply
-  # Wire the gateway profile even for management-only launchers, so pi-regen
-  # can add a catalog later without a runtime-patching repair at shell startup.
+  # Wire any separate gateway profile now, even when the catalog is still empty.
   if [ "$GENERATE_CATALOG" -eq 1 ] && [ -s "$CLI_OUT" ] && [ -n "$CATALOG_PI_AGENT_DIR" ]; then
     wire_settings "$CATALOG_PI_AGENT_DIR"
     for overlay in "${OVERLAY_DIRS[@]:-}"; do

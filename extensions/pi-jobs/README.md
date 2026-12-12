@@ -9,7 +9,7 @@ worktrees and its web UI; these tools call its HTTP API with an API token. Runs 
 server, in a fresh git worktree from the pushed tip of the base branch, and leave changes on a
 branch, like a pull request. They never merge or deploy by themselves: a finished item is
 released only when the user approves it (`jobs_ship` or **Approve & release** in the UI), by the
-job's agent following its `releaseInstructions` or by its `shipCommand` script, unless the job
+job's agent following its `releaseInstructions`, unless the job
 has `autoRelease`.
 
 ```javascript
@@ -20,13 +20,13 @@ jobs_runs({runId:41})          // status, branch and the end of the log
 jobs_update({jobId:3, enabled:false})
 jobs_list({})
 jobs_approve({runId:42, decision:"approve"})   // or "dismiss"
-jobs_ship({runId:41})          // release that item's result (releaseInstructions or shipCommand)
+jobs_ship({runId:41})          // release that item's result (requires releaseInstructions)
 ```
 
 | Tool | Required fields | Optional fields |
 | --- | --- | --- |
 | `jobs_list` | None | `jobId` (one job, with its full instructions) |
-| `jobs_create` | `name`, `prompt` | `schedule`, `agent`, `baseRef`, `checkCommand`, `timeoutMinutes`, `webhook`, `pushBranch`, `watchCommand`, `approveRuns`, `shipCommand`, `releaseInstructions`, `autoRelease`, `enabled`, `repo`, `serverRepoPath` |
+| `jobs_create` | `name`, `prompt` | `schedule`, `agent`, `baseRef`, `checkCommand`, `timeoutMinutes`, `webhook`, `pushBranch`, `watchCommand`, `approveRuns`, `releaseInstructions`, `verifyCommand`, `autoRelease`, `enabled`, `repo`, `serverRepoPath` |
 | `jobs_update` | `jobId` | Same as `jobs_create`; only given fields change |
 | `jobs_run` | `jobId` | None |
 | `jobs_runs` | None | `jobId`, `runId`, `limit`, `logChars` |
@@ -38,14 +38,9 @@ prints with a new `id` starts one run with that line as the payload. With `appro
 the schedule, webhook or watch wait as `awaiting_approval` until `jobs_approve` or the UI decides.
 Both need pi-jobs 0.3.0 or later; older servers ignore them.
 
-`shipCommand` (pi-jobs 0.6.0) adds Ship: `jobs_ship` or the UI runs it in a checkout of a finished
-item's result, with `PI_JOBS_SHIP_COMMIT`, `PI_JOBS_SHIP_BRANCH`, `PI_JOBS_BASE_REF` and
-`PI_JOBS_REPO` set. It is never retried; when it fails, the item's next follow-up gives the agent
-its output. See pi-jobs' README, Release.
-
-`releaseInstructions` (pi-jobs 0.8.0, instead of `shipCommand`) has the job's agent release the
+`releaseInstructions` tells the job's agent how to release the
 item: it continues the item's conversation and, in that run only, may merge, push, deploy and
-publish. `autoRelease` releases every run that succeeds with changes without asking. `agent` takes
+publish. `agent` takes
 `pi`, `claude`, `codex`, any agent added in the server's Settings, or (pi-jobs 0.11.0)
 `pi:<alias>` for Pi on one of the server's model aliases, such as `pi:claude` for the Claude
 bridge. `jobs_list` names the aliases the server's `pi models` lists. Older servers ignore the new
