@@ -10,10 +10,10 @@ import { defaultToolSummaryConfig, makeCompletedSummaryRecord, TOOL_SUMMARY_COMP
 
 // Run this fixture once per installed SDK, without touching either runtime/profile:
 // PI_TEST_SDK_DIR=<pi-coding-agent package> PI_INSTALL_DIR=<same> node --test tests/self_handoff_context_projection.test.mts
-const sdkDir = process.env.PI_TEST_SDK_DIR || process.env.PI_INSTALL_DIR;
+const sdkDir = process.env.PI_TEST_SDK_DIR || process.env.PI_INSTALL_DIR ||
+	resolve(import.meta.dirname, "../tools/typecheck/node_modules/@earendil-works/pi-coding-agent");
 
 test("handoff and summary status use canonical context, with stock old-SDK fallback", { timeout: 30_000 }, async (t) => {
-	if (!sdkDir) return t.skip("Set PI_TEST_SDK_DIR or PI_INSTALL_DIR to an installed pi-coding-agent package");
 	const manifest = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8"));
 	const sdkUrl = pathToFileURL(join(sdkDir, manifest.main || "dist/index.js")).href;
 	const sdk = await import(sdkUrl);
@@ -121,6 +121,12 @@ test("handoff and summary status use canonical context, with stock old-SDK fallb
 		const ctx = { hasUI: true, sessionManager: session,
 			ui: { setStatus() {}, notify: (message: string) => notifications.push(message) } };
 		await handlers.get("session_start")({ reason: "startup" }, ctx);
+		// Restored summaries are deferred until the first provider context hook.
+		await commands.get("tool-summary").handler("status", ctx);
+		assert.match(notifications.at(-1)!, /summaries: 0; deferred for prompt cache:/);
+		const messages = session.buildSessionProjection?.().messages ??
+			session.buildContextEntries().flatMap((entry: any) => sdk.sessionEntryToContextMessages(entry));
+		await handlers.get("context")({ messages: structuredClone(messages) }, ctx);
 		return {
 			async status(action = "status") {
 				await commands.get("tool-summary").handler(action, ctx);
