@@ -293,6 +293,16 @@ phone-width terminal can show a single letter. pi-shared's footer moves the mode
 to its own line instead and otherwise matches Pi's footer.
 [Footer behavior](extensions/footer/README.md).
 
+### Execution checklists
+
+`update_steps` maintains a flat ordered checklist (up to 12 steps) above the
+editor for multi-step tasks without numeric IDs or dependency graphs. If an
+interactive top-level turn settles with steps still `pending` or `in_progress`,
+one closeout follow-up asks the agent to execute remaining work (or record an
+explicit hard-boundary `skipped` note); completed checklists clear automatically
+on the next prompt, and the widget yields to Antigravity chat when active.
+[Checklist and closeout contract](extensions/steps/README.md).
+
 ### Long-running goals
 
 `/goal` or `start_goal` persists an objective and queues continuation turns until

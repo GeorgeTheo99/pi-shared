@@ -69,7 +69,7 @@ const RECLAIMED_HANDOFF_NOTE =
 // Tools that, on their own, do not advance the goal toward the objective.
 // A turn whose only tool calls are these (and which produced a status-y
 // final assistant text block) is treated as a "summary stall".
-const BOOKKEEPING_TOOLS = new Set(["update_goal", "ask_user"]);
+const BOOKKEEPING_TOOLS = new Set(["update_goal", "ask_user", "update_steps"]);
 
 let goal: GoalState | null = null;
 
@@ -805,7 +805,7 @@ export default function goalExtension(pi: ExtensionAPI) {
     description: "Create an active durable goal from a normal session when the user explicitly requests or strongly implies long-running, multi-turn, or autonomous progress tracking. Do not use for ordinary one-shot tasks.",
     promptSnippet: "Create an active durable /goal state when durable multi-turn work is explicitly requested or strongly implied. Active goals run in autopilot: keep advancing without checking in until complete, genuinely blocked, or budget-limited.",
     promptGuidelines: [
-      "Use start_goal when the user asks for durable tracking/autonomous continuation or clearly wants work to continue across turns until complete or blocked.",
+      "Use start_goal when the user asks for durable tracking/autonomous continuation or clearly wants an open-ended sweep (e.g. clearing an inbox, queue, or multi-repo release pipeline) to continue across turns until complete or blocked.",
       "Do not use start_goal for ordinary one-shot tasks, quick questions, or routine edits that can finish in the current turn.",
       "If intent is ambiguous, ask before starting a durable goal. Once a goal is active, treat it as standing authorization for routine, reversible steps in service of the objective.",
       "After starting a goal, do not check in turn-by-turn. Only call update_goal complete after a real audit, blocked when you genuinely cannot proceed, or active when a turn produced a meaningful state change.",

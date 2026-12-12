@@ -435,6 +435,10 @@ For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databri
   - `web_search` calls the MCP broker tool `web_search(query, num_results)`, plus an optional plain-language `objective` (`deep_research` sends its question); brokers that reject `objective` are retried without it
   - `web_fetch` calls the MCP broker tool `web_fetch(url, max_chars)`
   - the broker is the stable entry point and owns provider policy. The standalone `local_web_search` service uses Brave Search or Parallel and its own bounded fetch fallbacks; Pi does not bypass the broker. See `extensions/websearch/README.md`.
+- `extensions/steps` — lean flat execution checklist and closeout check:
+  - `update_steps({ steps })` (`exposure: "model-only"`) replaces the ordered list of `0..12` `{ title, status, note? }` items (`pending`, `in_progress`, `done`, `skipped`), requiring `note` whenever a step is `skipped`
+  - `/steps [clear]` inspects or clears the checklist; completed checklists auto-clear when the next prompt starts, and UI/hooks yield automatically when the `antigravity` provider is active
+  - `agent_settled` triggers at most one `steps-reconcile` follow-up per distinct open-step state when an interactive top-level turn ends normally with `pending`/`in_progress` steps; pure bookkeeping closeouts (`update_steps` alone closing every step) terminate without an extra LLM call; see `extensions/steps/README.md`
 - `extensions/goal` — durable `/goal` loop for long-running work:
   - `/goal <objective> [--max-turns N]` starts a user-requested goal
   - `/goal status`, `/goal pause`, `/goal resume`, `/goal reclaim`, `/goal clear` control it
