@@ -9,8 +9,9 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
 - **Unified live widget above the editor**:
   - Accent header showing the currently running tool, live thinking headline, or active background subagents.
   - Rolling tail of the last 6 tool calls (`… N earlier tools`, `✓`/`✗`/`⋯`, `[kind]` tag, concise single-line title), updated in place without tearing down the widget on every event.
+  - **Human-readable activity labels (default)**: translates tool calls into concise English (`Read src/app.ts (lines 10-29)`, `Check git status`, `Run test:activity-view`, `Fetch docs.databricks.com/aws/en/ai-gateway`), condenses long absolute and `node_modules` paths, and uses leading `# <description>` comments in shell commands or `// <description>` comments in `codemode` scripts directly as labels. Switch to verbatim labels anytime with `/activity labels raw` (or `PI_ACTIVITY_LABELS=raw`); `Ctrl+O` expand and `/activity verbose` always show full raw tool cards.
   - **Live subagent visibility**: expands active `subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, and background subagent jobs into nested per-child status rows showing model, active tool + args (or child thinking headline), turn/tool counts, and elapsed time.
-  - **Live `codemode` visibility**: previews script intent (`tools.*`, `searchTools()`, or first statement), expands active `codemode` scripts into live nested tool/model call rows (`details.calls` + `parentToolCallId` titles, durations, costs, and errors), and summarizes completed scripts on a single line (`codemode — web_fetch, read ×2 (3 calls)`).
+  - **Stable live `codemode` visibility**: previews script intent (`//` leading comment, `tools.*`, `searchTools()`, or first statement), expands `codemode` scripts into nested tool/model call rows (`details.calls` + `parentToolCallId` titles, durations, costs, and errors), and keeps the latest `codemode` tool's nested call rows visible after completion during model wait until a newer tool starts—then collapses earlier completed `codemode` tools to their 1-line summary (preserving up to 2 failed nested calls).
   - **Model-wait elapsed timer**: updates Pi's working bar (`setWorkingMessage`) and widget header with `Waiting for <model> (<elapsed>)…` between tool completion (or slow initial TTFT) and the first streamed model token so provider stalls are distinguishable from tool execution.
 - **Optional compact 1-line thought headlines**:
   - Full uncondensed thinking blocks are shown by default.
@@ -29,7 +30,9 @@ Instead of flooding the chat transcript with multi-line tool cards while the age
 
 - `/activity` — toggle between `compact` and `verbose` (inline tool cards).
 - `/activity compact` | `/activity verbose` | `/activity status` — set or inspect the activity mode.
+- `/activity labels [human | raw]` — toggle or set readable (`human`, default) vs verbatim (`raw`) activity labels live.
 - `/thinking-view` — toggle between `full` (uncondensed thinking blocks, default) and `compact` (1-line thought headlines).
 - `/thinking-view full` | `/thinking-view compact` | `/thinking-view status` — set or inspect thinking display mode.
 - `PI_ACTIVITY_VIEW=verbose` (or `0` / `off`) — start sessions in stock verbose inline tool mode.
+- `PI_ACTIVITY_LABELS=raw` — start sessions with raw verbatim activity labels instead of human-readable labels.
 - `PI_THINKING_VIEW=compact` (or `on` / `1` / `true` / `headlines`) — start sessions with 1-line condensed thinking headlines.

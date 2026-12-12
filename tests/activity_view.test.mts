@@ -23,6 +23,7 @@ import {
 import {
 	extractThinkingHeadline,
 	extractThinkingHeadlines,
+	formatDisplayPath,
 	formatElapsedCompact,
 	shortModelLabel,
 } from "../extensions/_shared/activity-format.ts";
@@ -43,6 +44,7 @@ import activityView, {
 	formatToolTitle,
 	formatWorkingMessage,
 	parseInitialActivityMode,
+	parseInitialLabelStyle,
 	parseInitialThinkingMode,
 	renderActivityEntryLines,
 	renderActivityWidgetLines,
@@ -462,8 +464,10 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 	writeFileSync(join(dir, "sample.txt"), "hello world\n");
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
 	const previousEnv = process.env.PI_ACTIVITY_VIEW;
+	const previousLabelsEnv = process.env.PI_ACTIVITY_LABELS;
 	process.env.PI_SUBAGENT_DEPTH = "0";
 	delete process.env.PI_ACTIVITY_VIEW;
+	delete process.env.PI_ACTIVITY_LABELS;
 	const origFetch = globalThis.fetch;
 	globalThis.fetch = async () => { throw new Error("Network forbidden in this fixture"); };
 
@@ -583,16 +587,16 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 		// Widget unmounts cleanly once run tools finish and no background jobs remain
 		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
 
-		// Mid-run widget had rolling tool tail (8 reads -> "… 2 earlier tools" + 6 visible)
+		// Mid-run widget had rolling tool tail (8 reads -> "… 2 earlier tools" + 6 visible) with human labels by default
 		assert.equal(midRunLines.some((line) => line.includes("… 2 earlier tools")), true);
-		assert.equal(midRunLines.filter((line) => line.includes("[read] sample.txt")).length, 6);
+		assert.equal(midRunLines.filter((line) => line.includes("[read] Read sample.txt")).length, 6);
 		// Widget mounted once and updated via requestRender (no teardown/recreate churn per tool)
 		const activityMounts = widgetCalls.filter((call) => call.key === ACTIVITY_WIDGET_KEY && call.set);
 		assert.equal(activityMounts.length, 1);
 		assert.ok(renderRequests > 0);
 
 		// Working message updated during run and cleared on agent_end
-		assert.equal(workingMessages.some((msg) => typeof msg === "string" && msg.includes("[read] sample.txt")), true);
+		assert.equal(workingMessages.some((msg) => typeof msg === "string" && msg.includes("[read] Read sample.txt")), true);
 		assert.equal(workingMessages.at(-1), undefined);
 
 		// Persisted compact-activity entry appended with all 8 read tools
@@ -669,6 +673,8 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
 		if (previousEnv === undefined) delete process.env.PI_ACTIVITY_VIEW;
 		else process.env.PI_ACTIVITY_VIEW = previousEnv;
+		if (previousLabelsEnv === undefined) delete process.env.PI_ACTIVITY_LABELS;
+		else process.env.PI_ACTIVITY_LABELS = previousLabelsEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -1024,10 +1030,38 @@ test("pure helpers: codemode nested call tree, completion summaries, failures, a
 		waitLines.some((line) => line.includes("✓ [execute] codemode — web_search, web_fetch, models.classify (3 calls) (8.6s)")),
 		true,
 	);
-	// Completed codemode with 0 errors collapses nested rows cleanly
-	assert.equal(waitLines.length, 2);
+	// Latest completed codemode keeps its nested rows visible during model wait
+	assert.equal(waitLines.length, 5);
+	assert.equal(waitLines.some((line) => line.includes("✓ [search] web_search: databricks claude desktop ai gateway")), true);
+	assert.equal(waitLines.some((line) => line.includes("✓ [read] web_fetch: https://docs.databricks.com/aws/en/ai-gateway/coding-agent-claude-desktop (8.2s)")), true);
+	assert.equal(waitLines.some((line) => line.includes("✓ [agent] models.classify: typesafe/jev-latest (1.2s · $0.0014)")), true);
 
-	// Failed nested call remains visible even after codemode completes (e.g. Promise.allSettled)
+	// Once a newer tool starts after it, the earlier completed codemode collapses back to its 1-line summary
+	const supersededLines = renderActivityWidgetLines(
+		{
+			...postToolWaitState,
+			waitingForModelSince: undefined,
+			tools: [
+				...postToolWaitState.tools,
+				{
+					id: "read-after",
+					name: "read",
+					kind: "read",
+					title: "Read sample.txt",
+					status: "in_progress",
+				},
+			],
+		},
+		fakeTheme,
+		120,
+		tenMinLater,
+	);
+	assert.equal(supersededLines.length, 3);
+	assert.equal(supersededLines.some((line) => line.includes("✓ [execute] codemode — web_search, web_fetch, models.classify (3 calls) (8.6s)")), true);
+	assert.equal(supersededLines.some((line) => line.includes("⋯ [read] Read sample.txt")), true);
+	assert.equal(supersededLines.some((line) => line.includes("[agent] models.classify:")), false);
+
+	// Earlier completed codemode with a failed nested call collapses ok calls but keeps failed calls visible
 	const partialErrorCalls = [
 		finishedCalls[0],
 		{ ...finishedCalls[1], status: "error" as const, error: "HTTP 403 Forbidden" },
@@ -1046,6 +1080,13 @@ test("pure helpers: codemode nested call tree, completion summaries, failures, a
 					status: "completed",
 					codemodeCalls: partialErrorCalls,
 				},
+				{
+					id: "read-after-err",
+					name: "read",
+					kind: "read",
+					title: "Read README.md",
+					status: "completed",
+				},
 			],
 		},
 		fakeTheme,
@@ -1054,6 +1095,7 @@ test("pure helpers: codemode nested call tree, completion summaries, failures, a
 	);
 	assert.equal(partialErrorLines.some((line) => line.includes("(2 calls, 1 failed)")), true);
 	assert.equal(partialErrorLines.some((line) => line.includes("✗ [read] web_fetch:") && line.includes("HTTP 403 Forbidden")), true);
+	assert.equal(partialErrorLines.some((line) => line.includes("web_search:")), false);
 
 	// Initial turn before any tool runs: silent <2s, surfaces model wait at >=2s
 	assert.equal(
@@ -1071,8 +1113,10 @@ test("real SDK: built-in QuickJS codemode streams live nested call activity and 
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-codemode-")));
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
 	const previousActivityEnv = process.env.PI_ACTIVITY_VIEW;
+	const previousLabelsEnv = process.env.PI_ACTIVITY_LABELS;
 	process.env.PI_SUBAGENT_DEPTH = "0";
 	delete process.env.PI_ACTIVITY_VIEW;
+	delete process.env.PI_ACTIVITY_LABELS;
 	const origFetch = globalThis.fetch;
 	globalThis.fetch = async () => { throw new Error("Network forbidden in this fixture"); };
 
@@ -1212,14 +1256,14 @@ test("real SDK: built-in QuickJS codemode streams live nested call activity and 
 		await session.prompt("Check Databricks gateway docs via codemode.");
 
 		assert.deepEqual(errors, []);
-		// Mid-codemode widget showed live nested call tree (1/2 calls, web_fetch ✓, check_gateway ⋯)
-		assert.equal(midCodemodeLines[0], "Activity: codemode (1/2 calls)");
-		assert.equal(midCodemodeLines.some((line) => line.includes("✓ [read] web_fetch: https://docs.databricks.com/aws/en/ai-gateway")), true);
+		// Mid-codemode widget showed live nested call tree in human labels by default
+		assert.equal(midCodemodeLines[0], "Activity: Run web_fetch and check_gateway (1/2 calls)");
+		assert.equal(midCodemodeLines.some((line) => line.includes("✓ [read] Fetch docs.databricks.com/aws/en/ai-gateway")), true);
 		assert.equal(midCodemodeLines.some((line) => line.includes("⋯ [tool] check_gateway: model-exp")), true);
 
 		// Working bar reflected initial codemode script summary, active nested call, post-tool model wait, and final reset
 		assert.equal(
-			workingMessages.some((msg) => typeof msg === "string" && msg.includes("[execute] codemode: web_fetch, check_gateway")),
+			workingMessages.some((msg) => typeof msg === "string" && msg.includes("[execute] Run web_fetch and check_gateway")),
 			true,
 		);
 		assert.equal(
@@ -1232,17 +1276,25 @@ test("real SDK: built-in QuickJS codemode streams live nested call activity and 
 		);
 		assert.equal(workingMessages.at(-1), undefined);
 
-		// Post-tool widget snapshot shows Waiting for gpt-4o header and summarized completed codemode row
+		// Post-tool widget snapshot shows Waiting for gpt-4o header, completed codemode row, AND kept nested rows since it is the latest tool
 		assert.match(postCodemodeWaitLines[0] ?? "", /^Activity: Waiting for gpt-4o/);
 		assert.equal(
-			postCodemodeWaitLines.some((line) => line.includes("✓ [execute] codemode — web_fetch, check_gateway (2 calls)")),
+			postCodemodeWaitLines.some((line) => line.includes("✓ [execute] Run web_fetch and check_gateway (2 calls)")),
+			true,
+		);
+		assert.equal(
+			postCodemodeWaitLines.some((line) => line.includes("✓ [read] Fetch docs.databricks.com/aws/en/ai-gateway")),
+			true,
+		);
+		assert.equal(
+			postCodemodeWaitLines.some((line) => line.includes("✓ [tool] check_gateway: model-exp")),
 			true,
 		);
 
 		// Persisted compact-activity entry preserves the completed codemode call summary
 		const entries = session.sessionManager.getEntries().filter((entry: any) => entry.customType === ACTIVITY_ENTRY_TYPE);
 		assert.equal(entries.length, 1);
-		assert.equal(entries[0].data.tools[0].title, "codemode — web_fetch, check_gateway (2 calls)");
+		assert.equal(entries[0].data.tools[0].title, "Run web_fetch and check_gateway (2 calls)");
 	} finally {
 		if (session) {
 			await session.abort();
@@ -1259,6 +1311,8 @@ test("real SDK: built-in QuickJS codemode streams live nested call activity and 
 		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
 		if (previousActivityEnv === undefined) delete process.env.PI_ACTIVITY_VIEW;
 		else process.env.PI_ACTIVITY_VIEW = previousActivityEnv;
+		if (previousLabelsEnv === undefined) delete process.env.PI_ACTIVITY_LABELS;
+		else process.env.PI_ACTIVITY_LABELS = previousLabelsEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -1288,4 +1342,456 @@ test("real SDK: no pi-shared extension command conflicts with Pi built-in intera
 		getConflictDiagnostics({ getRegisteredCommands: () => registered }),
 		[],
 	);
+});
+
+test("pure helpers: human vs raw activity label formatting, path shortening, comments, and shell translation", () => {
+	assert.equal(parseInitialLabelStyle({}), "human");
+	assert.equal(parseInitialLabelStyle({ PI_ACTIVITY_LABELS: "human" }), "human");
+	assert.equal(parseInitialLabelStyle({ PI_ACTIVITY_LABELS: "raw" }), "raw");
+	assert.equal(parseInitialLabelStyle({ PI_ACTIVITY_LABELS: "RAW" }), "raw");
+
+	// Paths: relative inside cwd, $HOME -> ~, deep node_modules, long absolute paths
+	assert.equal(formatDisplayPath("/repo/src/app.ts", "/repo", "human", "/Users/alice"), "src/app.ts");
+	assert.equal(formatDisplayPath("/Users/alice/.pi/agent/settings.json", "/repo", "human", "/Users/alice"), "~/.pi/agent/settings.json");
+	assert.equal(
+		formatDisplayPath(
+			"/Users/alice/.local/share/pi-runtime/1.5.1/node_modules/@earendil-works/pi-tui/dist/components/loader.js",
+			"/repo",
+			"human",
+			"/Users/alice",
+		),
+		"pi-tui/loader.js",
+	);
+	assert.equal(
+		formatDisplayPath("/var/folders/aa/bb/T/pi-session-xyz/report.json", "/repo", "human", "/Users/alice"),
+		"pi-session-xyz/report.json",
+	);
+
+	// File and search tools: human vs raw
+	assert.equal(formatToolTitle("read", { path: "/repo/src/app.ts" }, "/repo", "human"), "Read src/app.ts");
+	assert.equal(formatToolTitle("read", { path: "/repo/src/app.ts", offset: 10, limit: 20 }, "/repo", "human"), "Read src/app.ts (lines 10-29)");
+	assert.equal(formatToolTitle("read_file", { Path: "/repo/src/app.ts", StartLine: 40 }, "/repo", "human"), "Read src/app.ts (from line 40)");
+	assert.equal(formatToolTitle("read", { path: "/repo/src/app.ts", offset: 10, limit: 20 }, "/repo", "raw"), "src/app.ts:10-29");
+	assert.equal(formatToolTitle("edit", { path: "/repo/src/app.ts" }, "/repo", "human"), "Edit src/app.ts");
+	assert.equal(formatToolTitle("write_file", { path: "/repo/src/new.ts" }, "/repo", "human"), "Write src/new.ts");
+	assert.equal(formatToolTitle("ls", { path: "/repo/extensions" }, "/repo", "human"), "List extensions");
+	assert.equal(formatToolTitle("grep", { pattern: "setWidget", path: "/repo/extensions" }, "/repo", "human"), 'Search for "setWidget" in extensions');
+	assert.equal(formatToolTitle("find", { pattern: "*.test.mts", path: "/repo/tests" }, "/repo", "human"), 'Find "*.test.mts" in tests');
+
+	// Bash leading # comment vs #! shebang
+	assert.equal(
+		formatToolTitle("bash", { command: "# Verify activity view tests\nnpm run test:activity-view" }, "/repo", "human"),
+		"Verify activity view tests",
+	);
+	assert.equal(
+		formatToolTitle("bash", { command: "# Verify activity view tests\nnpm run test:activity-view" }, "/repo", "raw"),
+		"npm run test:activity-view",
+	);
+	assert.equal(
+		formatToolTitle("bash", { command: "#!/usr/bin/env bash\ngit status --short" }, "/repo", "human"),
+		"Check git status",
+	);
+
+	// Shell command translations
+	assert.equal(formatToolTitle("bash", { command: "git status --short" }, "/repo", "human"), "Check git status");
+	assert.equal(formatToolTitle("bash", { command: "git diff --stat extensions/activity-view/index.ts" }, "/repo", "human"), "Check git diff extensions/activity-view/index.ts");
+	assert.equal(formatToolTitle("bash", { command: "git log -n 5 --oneline extensions/activity-view/index.ts" }, "/repo", "human"), "Inspect git history for extensions/activity-view/index.ts");
+	assert.equal(formatToolTitle("bash", { command: "git show HEAD~1 -- README.md" }, "/repo", "human"), "Inspect commit HEAD~1 (README.md)");
+	assert.equal(formatToolTitle("bash", { command: 'git commit -m "feat: labels"' }, "/repo", "human"), "Commit changes");
+	assert.equal(formatToolTitle("bash", { command: "git push origin main" }, "/repo", "human"), "Push changes");
+	assert.equal(formatToolTitle("bash", { command: "git pull --rebase" }, "/repo", "human"), "Pull latest changes");
+	assert.equal(formatToolTitle("bash", { command: "git fetch origin" }, "/repo", "human"), "Fetch remote updates");
+	assert.equal(formatToolTitle("bash", { command: "git branch -a" }, "/repo", "human"), "Inspect git branches");
+	assert.equal(formatToolTitle("bash", { command: "git switch -c feat/activity" }, "/repo", "human"), "Switch to feat/activity");
+	assert.equal(formatToolTitle("bash", { command: 'rg -n "extractCodemodeCalls" extensions/activity-view' }, "/repo", "human"), 'Search for "extractCodemodeCalls" in extensions/activity-view');
+	assert.equal(formatToolTitle("bash", { command: "ls -la extensions/" }, "/repo", "human"), "List extensions/");
+	assert.equal(formatToolTitle("bash", { command: "find tests -name '*.test.mts'" }, "/repo", "human"), 'Find "*.test.mts" in tests');
+	assert.equal(formatToolTitle("bash", { command: "PI_TEST_SDK_DIR=/tmp/sdk npm run test:activity-view" }, "/repo", "human"), "Run test:activity-view");
+	assert.equal(formatToolTitle("bash", { command: "npm test" }, "/repo", "human"), "Run npm test");
+	assert.equal(formatToolTitle("bash", { command: "npm run typecheck" }, "/repo", "human"), "Run npm typecheck");
+	assert.equal(formatToolTitle("bash", { command: "node --no-warnings --test tests/activity_view.test.mts" }, "/repo", "human"), "Run tests/activity_view.test.mts");
+	assert.equal(formatToolTitle("bash", { command: "pytest tests/test_core.py" }, "/repo", "human"), "Run pytest tests/test_core.py");
+	assert.equal(formatToolTitle("bash", { command: "cargo test parser" }, "/repo", "human"), "Run cargo test parser");
+	assert.equal(formatToolTitle("bash", { command: "swift test --filter LayoutTests" }, "/repo", "human"), "Run swift test LayoutTests");
+	assert.equal(formatToolTitle("bash", { command: "scripts/check-changes.sh" }, "/repo", "human"), "Run scripts/check-changes.sh");
+	assert.equal(formatToolTitle("bash", { command: "jq '.scripts' /repo/package.json" }, "/repo", "human"), "Inspect package.json");
+	assert.equal(
+		formatToolTitle("bash", { command: 'echo "---"; true && git status --short && npm run test:docs' }, "/repo", "human"),
+		"Check git status and run test:docs",
+	);
+	assert.equal(
+		formatToolTitle("bash", { command: "npm run typecheck && npm run test:docs" }, "/repo", "human"),
+		"Run npm typecheck and test:docs",
+	);
+	assert.equal(
+		formatToolTitle(
+			"bash",
+			{ command: "wc -l /Users/alice/.local/share/pi-runtime/1.5.1/node_modules/@earendil-works/pi-tui/dist/components/loader.js" },
+			"/repo",
+			"human",
+		),
+		"Run wc -l pi-tui/loader.js",
+	);
+
+	// Codemode leading // comment, tools, discovery, and nested call titles
+	assert.equal(
+		formatToolTitle(
+			"codemode",
+			{ code: '// @options: {"timeoutMs": 30000}\n// Fetch Databricks gateway docs\nconst r = await tools.web_fetch({ url: "https://docs.databricks.com" });\nreturn r;' },
+			"/repo",
+			"human",
+		),
+		"Fetch Databricks gateway docs",
+	);
+	assert.equal(
+		formatToolTitle(
+			"codemode",
+			{ code: 'const a = await tools.web_fetch({ url: "https://example.com" });\nconst b = await tools.check_gateway({ name: "x" });' },
+			"/repo",
+			"human",
+		),
+		"Run web_fetch and check_gateway",
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return searchTools("databricks genie");' }, "/repo", "human"),
+		'Search tools for "databricks genie"',
+	);
+	assert.equal(
+		formatCodemodeCallTitle("read", '{"path":"/repo/src/index.ts","offset":5,"limit":10}', "/repo", "human"),
+		"Read src/index.ts (lines 5-14)",
+	);
+	assert.equal(
+		formatCodemodeCallTitle("web_fetch", '{"url":"https://docs.databricks.com/aws/en/ai-gateway","headers":{"Accept":"text/markdown...', "/repo", "human"),
+		"Fetch docs.databricks.com/aws/en/ai-gateway",
+	);
+
+	// Web, memory, MCP, and explicit toolSummary/title
+	assert.equal(formatToolTitle("web_search", { query: "pi-tui loader" }, "/repo", "human"), 'Search web for "pi-tui loader"');
+	assert.equal(formatToolTitle("web_fetch", { url: "https://docs.databricks.com/aws/en/ai-gateway" }, "/repo", "human"), "Fetch docs.databricks.com/aws/en/ai-gateway");
+	assert.equal(formatToolTitle("deep_research", { question: "Compare QuickJS sandboxes" }, "/repo", "human"), 'Research "Compare QuickJS sandboxes"');
+	assert.equal(formatToolTitle("memory_read", {}, "/repo", "human"), "Read project memory");
+	assert.equal(formatToolTitle("memory_write", { section: "Architecture" }, "/repo", "human"), "Update project memory (Architecture)");
+	assert.equal(formatToolTitle("mcp__peekaboo__click", { label: "Submit" }, "/repo", "human"), "peekaboo click: Submit");
+	assert.equal(formatToolTitle("custom_mcp_tool", { title: "Check staging health" }, "/repo", "human"), "Check staging health");
+});
+
+test("pure helpers: extractCodemodeCalls preserves resolved parallel /? IDs and claims pre-queued nested starts", () => {
+	const t0 = Date.parse("2026-12-10T18:00:00.000Z");
+
+	// 1. Nested tool_execution_start arrived BEFORE tool_execution_update: claim from pendingStarts queue
+	const pendingStarts = new Map([
+		[
+			"web_fetch",
+			[
+				{
+					id: "cm-1/1",
+					title: "Fetch docs.databricks.com/a",
+					rawTitle: "web_fetch: https://docs.databricks.com/a",
+					humanTitle: "Fetch docs.databricks.com/a",
+				},
+				{
+					id: "cm-1/2",
+					title: "Fetch docs.databricks.com/b",
+					rawTitle: "web_fetch: https://docs.databricks.com/b",
+					humanTitle: "Fetch docs.databricks.com/b",
+				},
+			],
+		],
+	]);
+	const nestedTitles = new Map([
+		["cm-1/1", { raw: "web_fetch: https://docs.databricks.com/a", human: "Fetch docs.databricks.com/a" }],
+		["cm-1/2", { raw: "web_fetch: https://docs.databricks.com/b", human: "Fetch docs.databricks.com/b" }],
+	]);
+
+	const firstPass = extractCodemodeCalls(
+		{
+			calls: [
+				{ id: "cm-1/?", name: "web_fetch", args: '{"url":"https://docs.databricks.com/a","trunc...', status: "running" },
+			],
+		},
+		{ nestedTitles, pendingStarts, labelStyle: "human", nowMs: t0 },
+	);
+	assert.ok(firstPass);
+	assert.equal(firstPass.length, 1);
+	assert.equal(firstPass[0].id, "cm-1/1");
+	assert.equal(firstPass[0].title, "Fetch docs.databricks.com/a");
+	assert.equal(firstPass[0].rawTitle, "web_fetch: https://docs.databricks.com/a");
+
+	// 2. Parallel re-publish where call 0 still reports cm-1/? with truncated JSON and call 1 also reports cm-1/?
+	const secondPass = extractCodemodeCalls(
+		{
+			calls: [
+				{ id: "cm-1/?", name: "web_fetch", args: '{"headers":{"x":"very-long-trunc...', status: "running" },
+				{ id: "cm-1/?", name: "web_fetch", args: '{"headers":{"x":"very-long-trunc...', status: "running" },
+			],
+		},
+		{ previous: firstPass, nestedTitles, pendingStarts, labelStyle: "human", nowMs: t0 + 500 },
+	);
+	assert.ok(secondPass);
+	assert.equal(secondPass.length, 2);
+	// Call 0 preserved its concrete id and exact nested title instead of reverting to /?
+	assert.equal(secondPass[0].id, "cm-1/1");
+	assert.equal(secondPass[0].title, "Fetch docs.databricks.com/a");
+	assert.equal(secondPass[0].startedAt, t0);
+	// Call 1 claimed the second queued pending start
+	assert.equal(secondPass[1].id, "cm-1/2");
+	assert.equal(secondPass[1].title, "Fetch docs.databricks.com/b");
+	assert.equal(secondPass[1].startedAt, t0 + 500);
+	assert.equal(pendingStarts.size, 0);
+});
+
+test("real SDK: out-of-order nested starts, empty parentToolCallId, reused toolCallId archiving, and live /activity labels toggling", { timeout: 20000 }, async () => {
+	resetActivityStateForTests();
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-races-")));
+	writeFileSync(join(dir, "sample.txt"), "hello\n");
+	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
+	const previousActivityEnv = process.env.PI_ACTIVITY_VIEW;
+	const previousLabelsEnv = process.env.PI_ACTIVITY_LABELS;
+	process.env.PI_SUBAGENT_DEPTH = "0";
+	delete process.env.PI_ACTIVITY_VIEW;
+	delete process.env.PI_ACTIVITY_LABELS;
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = async () => { throw new Error("Network forbidden in this fixture"); };
+
+	let session: any;
+	const errors: any[] = [];
+	const widgets = new Map<string, any>();
+	const notifications: string[] = [];
+	const fakeTui: any = { requestRender: () => {} };
+
+	const ui: any = {
+		notify: (msg: string) => notifications.push(msg),
+		onTerminalInput: () => () => {},
+		setStatus: () => undefined,
+		setWorkingMessage: () => undefined,
+		setWorkingVisible: () => undefined,
+		setWorkingIndicator: () => undefined,
+		setHiddenThinkingLabel: () => undefined,
+		setWidget: (key: string, content: any) => {
+			if (content === undefined) {
+				widgets.get(key)?.dispose?.();
+				widgets.delete(key);
+				return;
+			}
+			widgets.set(key, typeof content === "function" ? content(fakeTui, fakeTheme) : content);
+		},
+		setFooter: () => undefined,
+		setHeader: () => undefined,
+		setTitle: () => undefined,
+		pasteToEditor: () => undefined,
+		setEditorText: () => undefined,
+		addAutocompleteProvider: () => undefined,
+		setEditorComponent: () => undefined,
+		setToolsExpanded: () => undefined,
+		select: async () => undefined,
+		confirm: async () => false,
+		input: async () => undefined,
+		custom: async () => undefined,
+		editor: async () => undefined,
+		getEditorText: () => "",
+		getEditorComponent: () => undefined,
+		getAllThemes: () => [],
+		getTheme: () => undefined,
+		getToolsExpanded: () => false,
+		setTheme: () => ({ success: false, error: "fixture" }),
+	};
+
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: new InMemoryCredentialStore(),
+			modelsPath: join(dir, "models.json"),
+			modelsStorePath: join(dir, "models-store.json"),
+			allowModelNetwork: false,
+		});
+		const model = runtime.getModel("openai", "gpt-4o");
+		assert(model);
+		await runtime.setRuntimeApiKey("openai", "local-fixture-not-a-real-key");
+
+		const settingsManager = SettingsManager.inMemory(
+			{ compaction: { enabled: false }, retry: { enabled: false } },
+			{ projectTrusted: true },
+		);
+		const loader = new DefaultResourceLoader({
+			cwd: dir,
+			agentDir: dir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [activityView],
+		});
+		await loader.reload();
+
+		({ session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			resourceLoader: loader,
+			modelRuntime: runtime,
+			model,
+			settingsManager,
+			sessionManager: SessionManager.create(dir, join(dir, "sessions")),
+		}));
+		await session.bindExtensions({ uiContext: ui, onError: (error: any) => errors.push(error) });
+
+		const cmdCtx: any = {
+			cwd: dir,
+			hasUI: true,
+			model,
+			sessionManager: session.sessionManager,
+			ui,
+		};
+		const activityCmd = session.extensionRunner.getCommand("activity");
+		assert.ok(activityCmd);
+
+		await session.extensionRunner.emit({ type: "agent_start" });
+
+		// 1. Start top-level codemode tool
+		await session.extensionRunner.emit({
+			type: "tool_execution_start",
+			toolCallId: "cm-reuse",
+			toolName: "codemode",
+			args: { code: '// Fetch gateway docs\nawait tools.web_fetch({ url: "https://docs.databricks.com/aws/en/ai-gateway" });' },
+		});
+
+		// 2. Nested tool_execution_start arrives BEFORE tool_execution_update!
+		await session.extensionRunner.emit({
+			type: "tool_execution_start",
+			toolCallId: "cm-reuse/1",
+			parentToolCallId: "cm-reuse",
+			toolName: "web_fetch",
+			args: { url: "https://docs.databricks.com/aws/en/ai-gateway" },
+		});
+
+		// 3. Empty-string parentToolCallId must be treated as nested, NOT a top-level tool
+		await session.extensionRunner.emit({
+			type: "tool_execution_start",
+			toolCallId: "/1",
+			parentToolCallId: "",
+			toolName: "bash",
+			args: { command: "echo should-not-appear-top-level" },
+		});
+		await session.extensionRunner.emit({
+			type: "tool_execution_end",
+			toolCallId: "/1",
+			parentToolCallId: "",
+			toolName: "bash",
+			result: { content: [] },
+			isError: false,
+		});
+
+		// 4. Now tool_execution_update arrives with placeholder id cm-reuse/? and truncated args
+		await session.extensionRunner.emit({
+			type: "tool_execution_update",
+			toolCallId: "cm-reuse",
+			toolName: "codemode",
+			args: { code: '// Fetch gateway docs\nawait tools.web_fetch({ url: "https://docs.databricks.com/aws/en/ai-gateway" });' },
+			partialResult: {
+				content: [],
+				details: {
+					calls: [
+						{ id: "cm-reuse/?", name: "web_fetch", args: '{"headers":{"x":"truncated...', status: "running" },
+					],
+				},
+			},
+		});
+
+		const humanLines: string[] = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+		assert.equal(humanLines.some((line) => line.includes("Fetch gateway docs (0/1 call)")), true);
+		assert.equal(humanLines.some((line) => line.includes("⋯ [read] Fetch docs.databricks.com/aws/en/ai-gateway")), true);
+		// Empty-string parentToolCallId call must NOT appear as a top-level tool
+		assert.equal(humanLines.some((line) => line.includes("should-not-appear-top-level")), false);
+
+		// 5. Toggle /activity labels raw -> live widget switches to raw labels immediately
+		await activityCmd.handler("labels raw", cmdCtx);
+		const rawLines: string[] = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+		assert.equal(rawLines.some((line) => line.includes("codemode (0/1 call)")), true);
+		assert.equal(rawLines.some((line) => line.includes("⋯ [read] web_fetch: https://docs.databricks.com/aws/en/ai-gateway")), true);
+
+		await activityCmd.handler("status", cmdCtx);
+		assert.equal(notifications.at(-1)?.includes("labels: raw"), true);
+
+		// Toggle back to human labels
+		await activityCmd.handler("labels human", cmdCtx);
+		const backToHumanLines: string[] = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+		assert.equal(backToHumanLines.some((line) => line.includes("⋯ [read] Fetch docs.databricks.com/aws/en/ai-gateway")), true);
+
+		// 6. Finish cm-reuse -> stays expanded while it is the latest tool
+		await session.extensionRunner.emit({
+			type: "tool_execution_end",
+			toolCallId: "cm-reuse",
+			toolName: "codemode",
+			result: {
+				content: [],
+				details: {
+					calls: [
+						{ id: "cm-reuse/1", name: "web_fetch", args: '{"url":"https://docs.databricks.com/aws/en/ai-gateway"}', status: "ok", durationMs: 120 },
+					],
+				},
+			},
+			isError: false,
+		});
+		const latestDoneLines: string[] = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+		assert.equal(latestDoneLines.some((line) => line.includes("✓ [execute] Fetch gateway docs")), true);
+		assert.equal(latestDoneLines.some((line) => line.includes("✓ [read] Fetch docs.databricks.com/aws/en/ai-gateway (120ms)")), true);
+
+		// 7. Reuse the SAME toolCallId "cm-reuse" for a new turn's codemode call:
+		//    - previous completed tool must be archived (not erased) and collapse its nested rows
+		//    - stale nestedCallTitles for "cm-reuse/1" must be cleared so the new call doesn't inherit the old URL!
+		await session.extensionRunner.emit({
+			type: "tool_execution_start",
+			toolCallId: "cm-reuse",
+			toolName: "codemode",
+			args: { code: '// Second run\nawait tools.read({ path: "sample.txt" });' },
+		});
+		await session.extensionRunner.emit({
+			type: "tool_execution_update",
+			toolCallId: "cm-reuse",
+			toolName: "codemode",
+			args: { code: '// Second run\nawait tools.read({ path: "sample.txt" });' },
+			partialResult: {
+				content: [],
+				details: {
+					calls: [
+						{ id: "cm-reuse/1", name: "read", args: '{"path":"sample.txt"}', status: "ok", durationMs: 5 },
+					],
+				},
+			},
+		});
+
+		const reusedLines: string[] = widgets.get(ACTIVITY_WIDGET_KEY)?.render(120) ?? [];
+		// Earlier completed codemode was archived and collapsed (no old web_fetch nested row)
+		assert.equal(reusedLines.some((line) => line.includes("✓ [execute] Fetch gateway docs")), true);
+		assert.equal(reusedLines.some((line) => line.includes("docs.databricks.com")), false);
+		// New active call uses fresh read title, NOT stale cm-reuse/1 web_fetch title
+		assert.equal(reusedLines.some((line) => line.includes("⋯ [execute] Second run (1/1 call)")), true);
+		assert.equal(reusedLines.some((line) => line.includes("✓ [read] Read sample.txt (5ms)")), true);
+
+		await session.extensionRunner.emit({ type: "agent_end", messages: [] });
+		const entries = session.sessionManager.getEntries().filter((entry: any) => entry.customType === ACTIVITY_ENTRY_TYPE);
+		assert.equal(entries.length, 1);
+		// Both the archived first tool and the reused second tool are preserved in history!
+		assert.equal(entries[0].data.tools.length, 2);
+		assert.deepEqual(errors, []);
+	} finally {
+		if (session) {
+			await session.abort();
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "exit" });
+			session.dispose();
+		}
+		for (const widget of widgets.values()) {
+			widget?.dispose?.();
+		}
+		widgets.clear();
+		resetActivityStateForTests();
+		globalThis.fetch = origFetch;
+		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+		if (previousActivityEnv === undefined) delete process.env.PI_ACTIVITY_VIEW;
+		else process.env.PI_ACTIVITY_VIEW = previousActivityEnv;
+		if (previousLabelsEnv === undefined) delete process.env.PI_ACTIVITY_LABELS;
+		else process.env.PI_ACTIVITY_LABELS = previousLabelsEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
