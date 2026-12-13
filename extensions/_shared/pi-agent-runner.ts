@@ -17,6 +17,7 @@ import {
 } from "./managed-process.ts";
 import { ProcessGroupLedger } from "./process-group-ledger.ts";
 import { truncateUtf8Head } from "./text-bounds.ts";
+import { appendAuthRecoveryHint } from "./auth-hints.ts";
 import {
 	type ActivityToolKind,
 	classifyToolKind,
@@ -393,8 +394,13 @@ function applyPiAgentEvent(
 			if (!result.model && message.model) result.model = message.model;
 			if (message.stopReason) result.stopReason = message.stopReason;
 			if (message.errorMessage) {
-				result.errorMessage = message.errorMessage;
-				assistantErrors.set(result, message.errorMessage);
+				const annotated = appendAuthRecoveryHint(message.errorMessage, {
+					provider: (message as { provider?: string }).provider,
+					model: message.model,
+					surface: "headless",
+				});
+				result.errorMessage = annotated;
+				assistantErrors.set(result, annotated);
 			} else if (message.stopReason !== "error" && message.stopReason !== "aborted") {
 				// Pi retries transient provider errors in-process; a later success supersedes them.
 				if (result.errorMessage === assistantErrors.get(result)) delete result.errorMessage;

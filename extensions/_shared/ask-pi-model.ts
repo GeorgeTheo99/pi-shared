@@ -24,6 +24,7 @@ import {
 	readAntigravityQuotaSummary,
 	type AntigravityListedModel,
 } from "./antigravity.ts";
+import { appendAuthRecoveryHint } from "./auth-hints.ts";
 
 export const DEFAULT_ASK_TIMEOUT_MS = 600_000;
 export const MAX_OUTPUT_CHARS = 100_000;
@@ -719,8 +720,13 @@ async function runAntigravityAsk(
 		: runResult.code !== 0
 			? `exit code ${runResult.code ?? "unknown"}`
 			: "no response";
+	const baseMessage = `Antigravity (${target.resolvedModel}) failed (${reason})${detail ? `: ${detail}` : ""}.${quotaNote} ${NO_SILENT_API_FALLBACK_NOTE}`;
 	throw new Error(
-		`Antigravity (${target.resolvedModel}) failed (${reason})${detail ? `: ${detail}` : ""}.${quotaNote} ${NO_SILENT_API_FALLBACK_NOTE}`,
+		appendAuthRecoveryHint(baseMessage, {
+			provider: "antigravity",
+			model: target.resolvedModel,
+			surface: "headless",
+		}),
 	);
 }
 
@@ -803,7 +809,27 @@ function runPiAsk(
 			if (code !== 0) {
 				const reason = exitSignal ? `signal ${exitSignal}` : `exit code ${code ?? "unknown"}`;
 				const detail = cleanErr || cleanOut;
-				finish(new Error(`Pi (${target.resolvedModel}) failed (${reason})${detail ? `: ${detail}` : ""}`));
+				const slash = target.resolvedModel.indexOf("/");
+				let inferredProvider: string | undefined;
+				if (slash > 0) {
+					inferredProvider = target.resolvedModel.slice(0, slash);
+				} else if (/^(?:openai|astra|sol|luna|terra)\d*$/i.test(target.resolvedModel)) {
+					inferredProvider = "openai";
+				} else if (CLAUDE_KNOWN_SHORTCUT_RE.test(target.resolvedModel)) {
+					inferredProvider = "claude-bridge";
+				} else if (/^anthropic$/i.test(target.resolvedModel)) {
+					inferredProvider = "anthropic";
+				}
+				const baseMessage = `Pi (${target.resolvedModel}) failed (${reason})${detail ? `: ${detail}` : ""}`;
+				finish(
+					new Error(
+						appendAuthRecoveryHint(baseMessage, {
+							provider: inferredProvider,
+							model: target.resolvedModel,
+							surface: "headless",
+						}),
+					),
+				);
 				return;
 			}
 			finish(

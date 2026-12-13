@@ -293,6 +293,15 @@ phone-width terminal can show a single letter. pi-shared's footer moves the mode
 to its own line instead and otherwise matches Pi's footer.
 [Footer behavior](extensions/footer/README.md).
 
+### Auth recovery hints
+
+When a settled model turn fails with an expired token, 401 authentication
+rejection, or missing credential, pi-shared displays a path-specific
+re-authentication command (`/login openai`, `claude auth login`, `agy login`,
+`model-gateway chatgpt login`, or `model-gateway admin`) below the error without
+adding noise to the conversation history.
+[Covered paths](extensions/auth-hints/README.md).
+
 ### Execution checklists
 
 `update_steps` maintains a flat ordered checklist (up to 12 steps) above the
