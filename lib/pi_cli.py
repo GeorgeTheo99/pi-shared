@@ -290,26 +290,44 @@ def build_family_aliases(models, parser, *, exclude=()):
     return dict(sorted(aliases.items()))
 
 
+TIERS = ("subscription", "databricks", "api", "local")
+TIER_FLAGS = {"--" + tier for tier in TIERS}
+GOOGLE_MODEL_RE = re.compile(r"^gemini-(\d{1,3})(?:[.-](\d{1,2}))?-(carbon|neon|argon|hydrogen)$")
+GOOGLE_ALIAS_RE = re.compile(r"^(carbon|neon|argon|hydrogen)\d*$")
+WORK_PROVIDERS = ["model-gateway", "databricks-direct-openai", "databricks-direct-claude",
+                  "databricks-direct-chat", "databricks-direct-gemini"]
+
+
 def model_policy(profile):
-    """Opt-in profile policy. Never store derived routes in launcher.json."""
-    raw = read_owned(Path(profile).expanduser() / "pi-model-policy.json", missing=True)
-    if not raw:
-        if (Path(profile).expanduser() / "pi-model-policy.json").exists():
-            raise ValueError("Empty pi-model-policy.json")
-        return None
-    policy = json.loads(raw)
-    if (not isinstance(policy, dict) or policy.get("version") != 1
-            or set(policy) != {"version", "prefer", "gatewayPrefixes"}
-            or any(not isinstance(policy[k], list) or not policy[k]
-                   or any(not isinstance(v, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+", v) for v in policy[k])
-                   for k in ("prefer", "gatewayPrefixes"))):
-        raise ValueError("Invalid pi-model-policy.json")
-    return policy
+    """The order of automatic tiers is significant. All other tiers fail closed."""
+    path = Path(profile).expanduser() / "pi-model-policy.json"
+    raw = read_owned(path, missing=True)
+    data = json.loads(raw) if raw or path.exists() else {
+        "version": 2, "auto": ["subscription"], "explicit": ["api", "databricks", "local"]}
+    error = "Invalid pi-model-policy.json"
+    if not isinstance(data, dict) or type(data.get("version")) is not int:
+        raise ValueError(error)
+    if data["version"] == 1 and set(data) == {"version", "prefer", "gatewayPrefixes"}:
+        data.update(version=2, auto=["databricks"], explicit=["subscription", "local"])
+    if data["version"] != 2 or not {"auto", "explicit"} <= data.keys() or set(data) - {
+            "version", "auto", "explicit", "prefer", "gatewayPrefixes"}:
+        raise ValueError(error)
+    data.setdefault("prefer", WORK_PROVIDERS)
+    data.setdefault("gatewayPrefixes", ["system.ai.", "databricks-"])
+    for key in ("auto", "explicit", "prefer", "gatewayPrefixes"):
+        items = data[key]
+        if (not isinstance(items, list) or (key != "explicit" and not items)
+                or any(not isinstance(s, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+", s) for s in items)
+                or len(set(items)) != len(items)):
+            raise ValueError(error)
+    if (not set(data["auto"] + data["explicit"]) <= set(TIERS)
+            or set(data["auto"]) & set(data["explicit"])):
+        raise ValueError(error)
+    return data
 
 
-def preferred_model(policy, route):
-    return (route["provider"] in policy["prefer"] and
-            (not route["gateway"] or route["model"].startswith(tuple(policy["gatewayPrefixes"]))))
+def subscription_first(policy):
+    return policy["auto"][0] == "subscription"
 
 
 def parse_family(model, policy):
@@ -317,80 +335,228 @@ def parse_family(model, policy):
         if model.startswith(prefix):
             model = model[len(prefix):]
             break
+    # Some gateway catalogs use provider-qualified IDs; only strip recognized lab prefixes.
+    model = re.sub(r"^(?:openai|anthropic|google)/", "", model)
+    google = GOOGLE_MODEL_RE.fullmatch(model)
+    if google:
+        return google[3], int(google[1]), int(google[2]) if google[2] else None
     model = re.sub(r"^gpt-(\d+)-(\d+)-", r"gpt-\1.\2-", model)
     return parse_openai_subscription_model(model) or parse_claude_model(model)
 
 
-def policy_routes(config, profile, policy):
-    """Rank by version first, then preferred provider. Keep original wire IDs and profiles."""
-    routes = config["routes"].copy()
-    if not policy:
-        return routes
-    raw = read_owned(Path(profile).expanduser() / "models.json", missing=True)
-    providers = (json.loads(raw) if raw else {}).get("providers", {})
-    candidates = {}
-    gateway = generation_values(config["generation"]["args"]).get("--provider-name", "model-gateway")
-    for provider in policy["prefer"]:
-        if provider == gateway:
-            # Only use eligible, exported routes, not raw models omitted by catalog policy.
-            for route in config["routes"].values():
-                if route["gateway"] and preferred_model(policy, route):
-                    candidates.setdefault(route["model"], route)
-        else:
+def catalog_entries(config):
+    from pi_catalog import _eligible_entries
+    values = generation_values(config["generation"]["args"])
+    if "--direct-only" in values:
+        return []
+    raw = read_owned(Path(values["--aliases"]), missing="--allow-empty-catalog" in values)
+    if digest(raw) != config["generation"]["aliasesSha256"]:
+        raise ValueError("Catalog changed while listing models; retry pi models")
+    return _eligible_entries(json.loads(raw) if raw else {}, claude_bridge_only="--claude-bridge-only" in values)
+
+
+class ModelRoutes:
+    """One ranked inventory for launch, list, saved families and explanation.
+
+    A candidate keeps the original wire ID. Neither catalog order nor a higher
+    version in a different tier can override an earlier automatic tier.
+    """
+    def __init__(self, policy):
+        self.policy = policy
+        self.by_alias = {}
+        self.candidates = []
+        self.families = {"astra", "sol", "luna", "terra", *CLAUDE_FAMILIES}
+
+    def family_alias(self, alias):
+        return bool(GOOGLE_ALIAS_RE.fullmatch(alias) or alias.rstrip("0123456789") in self.families)
+
+    def add(self, tier, route, names=(), *, label=None, group=None, identity=None):
+        model = route["model"]
+        parsed = parse_family(identity or model, self.policy)
+        aliases = list(names)
+        version = (-1, -1)
+        family = pin = None
+        if parsed:
+            family, major, minor = parsed
+            self.families.add(family)
+            version = _version_rank(major, minor)
+            pin = family + str(major) + (str(minor) if minor is not None else "")
+            aliases = [a for a in (family, pin) if a not in RESERVED_SHORTCUTS] + aliases
+        # Unaliased native entries still validate a concrete model saved through /model.
+        aliases = list(dict.fromkeys(aliases))
+        candidate = dict(tier=tier, route=route, aliases=aliases, family=family, version=version,
+                         label=label or model, group=group or "direct", pin=pin)
+        self.candidates.append(candidate)
+        for alias in aliases:
+            self.by_alias.setdefault(alias, []).append(candidate)
+
+    def mode(self, candidate, alias):
+        tier = candidate["tier"]
+        if self.family_alias(alias):
+            # A stale catalog nickname cannot claim a different family or version.
+            if alias not in (candidate["family"], candidate["pin"]):
+                return "disabled"
+            if GOOGLE_ALIAS_RE.fullmatch(alias) and tier == "local":
+                return "disabled"
+        if tier in self.policy["auto"]:
+            # An agy entry is never an implicit Gemini API candidate.
+            return "explicit" if candidate["route"]["provider"] == "antigravity" else "enabled"
+        if tier not in self.policy["explicit"]:
+            return "disabled"
+        # On ordinary Pi a Google name is itself an API selector. Other
+        # explicit, non-family catalog shortcuts remain usable as before.
+        if subscription_first(self.policy) and tier in ("api", "local") and (
+                (tier == "api" and GOOGLE_ALIAS_RE.fullmatch(alias)) or not self.family_alias(alias)):
+            return "enabled"
+        return "explicit"
+
+    def rank(self, item):
+        order = self.policy["auto"]
+        providers = self.policy["prefer"]
+        provider = item["route"]["provider"]
+        major, minor = item["version"]
+        return (order.index(item["tier"]) if item["tier"] in order else len(order),
+                -major, -minor, providers.index(provider) if provider in providers else len(providers))
+
+    def resolve(self, alias, tier=None):
+        matches = (c for c in self.by_alias.get(alias, ())
+                   if (self.mode(c, alias) == "enabled" if tier is None else
+                       c["tier"] == tier and self.mode(c, alias) != "disabled"))
+        return min(matches, key=self.rank, default=None)
+
+    def explain(self, alias, tier=None):
+        winner = self.resolve(alias, tier)
+        choices = []
+        for item in sorted(self.by_alias.get(alias, ()), key=self.rank):
+            mode = self.mode(item, alias)
+            if item is winner:
+                reason = "explicit selection" if tier else "latest in preferred tier"
+            elif mode == "disabled":
+                reason = "disabled"
+            elif tier and item["tier"] != tier:
+                reason = "different tier"
+            elif not tier and mode == "explicit":
+                reason = "explicit only"
+            elif winner and item["tier"] != winner["tier"]:
+                reason = "lower priority tier"
+            elif winner and item["version"] != winner["version"]:
+                reason = "older version"
+            else:
+                reason = "lower provider priority"
+            choices.append({"tier": item["tier"], **item["route"], "reason": reason, "selected": item is winner})
+        return {"alias": alias, "requestedTier": tier, "selected": next((c for c in choices if c["selected"]), None),
+                "candidates": choices}
+
+
+def route_inventory(config, profile, policy, *, token=None, tier=None, explain=False):
+    from pi_catalog import _is_cloud_key, _norm_provider, _pi_hints
+    table = ModelRoutes(policy)
+    if tier != "subscription":
+        for key, meta in catalog_entries(config):
+            names = [name for name in [meta["alias"], *(_pi_hints(meta).get("aliases") or [])]
+                     if name in config["routes"] and config["routes"][name]["gateway"]]
+            if not names:
+                continue
+            route = config["routes"][names[0]]
+            group = ("gateway" if _norm_provider(meta) == "model-gateway" else
+                     "cloud" if _is_cloud_key(key) else "local")
+            identity = meta.get("provider_model_id") or route["model"]
+            workspace = (route["provider"] in policy["prefer"] and
+                         identity.startswith(tuple(policy["gatewayPrefixes"])))
+            kind = "local" if group == "local" else "databricks" if workspace else "api"
+            table.add(kind, route, names, label=_pi_hints(meta).get("name") or meta.get("name"),
+                      group=group, identity=identity)
+        gateway = generation_values(config["generation"]["args"]).get("--provider-name", "model-gateway")
+        path = Path(profile).expanduser() / "models.json"
+        try:
+            raw = read_owned(path, missing=True)
+            providers = (json.loads(raw) if raw else {}).get("providers", {})
+        except (ValueError, OSError):
+            if "databricks" in policy["auto"]:
+                raise
+            providers = {}
+        for provider in policy["prefer"]:
+            if provider == gateway:
+                continue
             for model in providers.get(provider, {}).get("models", []):
                 mid = model.get("id") if isinstance(model, dict) else None
                 if isinstance(mid, str) and model.get("type", "chat") == "chat":
-                    candidates.setdefault(mid, {"provider": provider, "model": mid, "profile": None, "gateway": False})
-    for alias, mid in build_family_aliases(candidates, lambda m: parse_family(m, policy)).items():
-        routes[alias] = candidates[mid]
-    return routes
+                    table.add("databricks", dict(provider=provider, model=mid, profile=None, gateway=False))
+
+    # Antigravity is a separate explicit namespace: its models are never
+    # candidates for bare names, even when a subscription is the first tier.
+    if tier and tier != "subscription":  # Never probe plan providers for an explicit API/work launch.
+        return table
+    if token and not tier and "subscription" not in policy["auto"] and not explain:
+        return table
+    plan = config["routes"].get("openai")
+    if plan and not plan["gateway"] and plan["provider"] == "openai":
+        try:
+            provider = subscription_provider(profile)
+        except ValueError:
+            provider = "openai"  # launch rechecks billing safety; listing stays offline
+        for mid in openai_subscription_models(profile):
+            if parse_openai_subscription_model(mid):
+                table.add("subscription", {**plan, "model": mid, "provider": provider},
+                          label=f"{mid} · ChatGPT subscription")
+    if loads_claude_bridge(profile):
+        models = []
+        if token is None:
+            models = _claude_bridge_models_for_listing(profile)
+        elif token != "claude":
+            known = CLAUDE_KNOWN_SHORTCUT_RE.fullmatch(token) or any(
+                "claude-" in c["route"]["model"] for c in table.by_alias.get(token, ()))
+            cached, _ = _read_claude_bridge_cache(profile, None)
+            if known or token in build_family_aliases(cached, parse_claude_model):
+                models = _claude_bridge_models_for_listing(profile)
+                if token not in build_family_aliases(models, parse_claude_model) and os.environ.get("PI_UPSTREAM_BIN"):
+                    models, _ = claude_bridge_models_cached(upstream(), profile, os.environ, refresh=True)
+        for mid in models:
+            if parse_claude_model(mid):
+                table.add("subscription", dict(provider="claude-bridge", model=mid, profile=None, gateway=False),
+                          label=f"{mid} · Claude Code bridge (claude-bridge)")
+    return table
 
 
-def policy_default(config, routes, policy, profile):
-    """Resolve a saved family each launch; a concrete saved work model is a pin."""
-    saved = saved_model_default(config, profile)
-    raw = read_owned(Path(profile) / "settings.json", missing=True)
-    follow = (json.loads(raw) if raw else {}).get("piSharedDefaultFamily")
-    family = None
-    if saved and isinstance(follow, dict) and all(follow.get(k) == saved[k] for k in ("model", "provider")):
-        family = follow.get("family")
-    elif saved and saved["provider"] in policy["prefer"]:
-        # Never let a missing pin turn into stock Pi's automatic provider fallback.
-        gateway = generation_values(config["generation"]["args"]).get("--provider-name", "model-gateway")
-        if saved["provider"] == gateway:
-            if any(preferred_model(policy, r) and r["gateway"] and r["model"] == saved["model"] for r in routes.values()):
-                return saved
-        else:
-            data = read_owned(Path(profile) / "models.json", missing=True)
-            provider = (json.loads(data) if data else {}).get("providers", {}).get(saved["provider"], {})
-            if any(m.get("id") == saved["model"] for m in provider.get("models", [])):
-                return saved
+def saved_family(profile, saved):
+    if not saved:
         return None
-    elif saved:
-        # A pre-policy subscription default may map to a work family, never the other way around.
-        parsed = parse_family(saved["model"], policy)
-        family = parsed[0] if parsed else None
-    else:
-        family = next((a for a, r in routes.items() if preferred_model(policy, r)
-                       and (parsed := parse_family(r["model"], policy)) and parsed[0] == a), None)
-    route = routes.get(family)
-    if route and preferred_model(policy, route):
-        return {"provider": route["provider"], "model": route["model"], "profile": str(route["profile"] or profile)}
+    raw = read_owned(Path(profile).expanduser() / "settings.json", missing=True)
+    follow = (json.loads(raw) if raw else {}).get("piSharedDefaultFamily")
+    if (isinstance(follow, dict) and isinstance(follow.get("family"), str)
+            and all(follow.get(k) == saved[k] for k in ("model", "provider"))):
+        return follow["family"]
     return None
 
 
-def grouped_family_aliases(models, parser, *, exclude=()):
-    """Group generated aliases by target model, putting the family alias first."""
-    aliases = build_family_aliases(models, parser, exclude=exclude)
-    by_model = {}
-    for alias, model_id in aliases.items():
-        by_model.setdefault(model_id, []).append(alias)
-    grouped = []
-    for model_id, names in by_model.items():
-        names.sort(key=lambda a: (len(a), a))
-        grouped.append((names, model_id))
-    grouped.sort(key=lambda item: item[0][0])
-    return grouped
+def policy_default(config, table, profile):
+    """Leave existing personal defaults alone; only a saved floating family follows changes."""
+    policy = table.policy
+    saved = saved_model_default(config, profile)
+    family = saved_family(profile, saved)
+    if not family:
+        if subscription_first(policy):
+            return saved_model_default(config)
+        if saved:
+            for candidate in table.candidates:
+                route = candidate["route"]
+                if all(route[k] == saved[k] for k in ("model", "provider")):
+                    if candidate["tier"] in policy["auto"]:
+                        return saved
+                    break
+            # Don't silently retarget a missing pin within the work tier.
+            if saved["provider"] in policy["prefer"]:
+                return None
+            parsed = parse_family(saved["model"], policy)
+            family = parsed[0] if parsed else None
+        else:
+            family = next((c["family"] for c in sorted(table.candidates, key=table.rank)
+                           if c["family"] and c["tier"] in policy["auto"]), None)
+    item = table.resolve(family)
+    if not item:
+        return None
+    route = item["route"]
+    return {"provider": route["provider"], "model": route["model"], "profile": str(route["profile"] or profile)}
 
 
 def openai_subscription_models(profile):
@@ -1277,6 +1443,11 @@ def pick_antigravity_model(listed, selector):
     if len(suffix_matches) == 1:
         return suffix_matches[0], thinking
     if len(suffix_matches) > 1:
+        # A named Gemini line follows its highest numeric version. Arbitrary
+        # suffixes and orchestrator names still fail closed on ambiguity.
+        versions = [GOOGLE_MODEL_RE.fullmatch(base) for base in suffix_matches]
+        if all(versions):
+            return max(versions, key=lambda m: (int(m[1]), int(m[2] or 0)))[0], thinking
         raise ValueError(f"pi agy: ambiguous model {selector!r}; matches: {', '.join(suffix_matches)}")
 
     claude_pat = re.compile(rf"^claude-{re.escape(target)}-(\d+)(?:-(\d+))?$")
@@ -1340,102 +1511,103 @@ def native_default_route(route, config, profile):
     return route
 
 
-def model_listing(config, *, include_all=True):
-    """Join refreshed routes to catalog presentation metadata without changing schema."""
-    from pi_catalog import _eligible_entries, _is_cloud_key, _norm_provider, _pi_hints
-    values = generation_values(config["generation"]["args"])
-    aliases = {}
-    if "--direct-only" not in values:
-        raw = read_owned(Path(values["--aliases"]), missing="--allow-empty-catalog" in values)
-        if digest(raw) != config["generation"]["aliasesSha256"]:
-            raise ValueError("Catalog changed while listing models; retry pi models")
-        aliases = json.loads(raw) if raw else {}
-    native_profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
-    policy = model_policy(native_profile)
-    include_all = include_all or not policy
-    routes, rows, covered = policy_routes(config, native_profile, policy), [], set()
-    default = policy_default(config, routes, policy, native_profile) if policy else saved_model_default(config)
-    preferred = {}
-    if policy:
-        for name, route in routes.items():
-            if preferred_model(policy, route):
-                preferred.setdefault((route["provider"], route["model"]), []).append(name)
-    if policy and not include_all:
-        routes = {a: r for a, r in routes.items() if preferred_model(policy, r)}
-    agy_listed = []
-    if include_all and (ag := antigravity_route(config)) is not None:
-        agy_listed = antigravity_models(timeout=8)
-        if agy_listed:
-            ag = {**ag, "model": agy_listed[0][1]}
-        routes["agy"] = ag
-    if include_all and (cl := claude_route(config)) is not None:
-        routes["claude"] = cl
-    for alias, provider in (("openai", "openai"), ("anthropic", "anthropic"),
-                            ("agy", "antigravity"), ("claude", "claude-bridge")):
-        if alias in routes and routes[alias]["provider"] == provider and not routes[alias]["gateway"]:
-            routes[alias] = native_default_route(routes[alias], config, native_profile)
+def add_agy_models(table, config):
+    if antigravity_route(config) is None or antigravity_nesting_blocked():
+        return
+    for mid in antigravity_base_models(antigravity_models()):
+        if GOOGLE_MODEL_RE.fullmatch(mid):
+            table.add("subscription", dict(provider="antigravity", model=mid, profile=None, gateway=False))
 
-    def add(names, name, group, route_override=None):
-        route = route_override if route_override is not None else routes[names[0]]
-        profile = Path(os.environ.get("PI_CODING_AGENT_DIR") or route["profile"]
-                       or Path.home() / ".pi/agent").expanduser().resolve()
+
+def model_listing(config, *, include_all=True):
+    profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
+    policy = model_policy(profile)
+    table = route_inventory(config, profile, policy)
+    default = policy_default(config, table, profile)
+    rows = []
+
+    def add(names, name, group, route):
+        selected_profile = Path(os.environ.get("PI_CODING_AGENT_DIR") or route["profile"]
+                                or Path.home() / ".pi/agent").expanduser().resolve()
         rows.append({"alias": names[0], "aliases": names[1:], "name": str(name),
                      "group": group, **route,
                      "default": default == {"provider": route["provider"],
-                                            "model": route["model"], "profile": str(profile)}})
-        covered.update(names)
+                                            "model": route["model"], "profile": str(selected_profile)}})
 
-    for (provider, model), names in preferred.items():
-        parsed = parse_family(model, policy)
-        names.sort(key=lambda n: (not parsed or n != parsed[0], len(n), n))
-        add(names, f"{model} · {provider}", "preferred")
-    for key, meta in _eligible_entries(aliases):
-        names = [name for name in [str(meta["alias"]), *(_pi_hints(meta).get("aliases") or [])]
-                 if name in routes and name not in covered and routes[name]["gateway"]]
+    for item in table.candidates:
+        route, tier = item["route"], item["tier"]
+        names = []
+        for alias in item["aliases"]:
+            if table.resolve(alias) is item:
+                names.append(alias)
+            elif include_all and table.resolve(alias, tier) is item:
+                names.append(f"{alias} --{tier}")
         if not names:
             continue
-        # Canonical remote discovery uses cloud: for transport, not hosting.
-        group = ("gateway" if _norm_provider(meta) == "model-gateway" else
-                 "cloud" if _is_cloud_key(key) else "local")
-        name = _pi_hints(meta).get("name") or meta.get("name") or routes[names[0]]["model"]
-        add(names, name, group)
-    for alias, route in sorted(routes.items()):
-        if alias not in covered:
-            label = {"openai": " · ChatGPT subscription", "anthropic": " · Claude (OAuth or API key)",
-                     "agy": " · Google Antigravity (agy)", "claude": " · Claude Code bridge (claude-bridge)"}
-            add([alias], (route["model"] or "Pi default model") + (label.get(alias, "") if not route["gateway"] else ""),
-                "gateway" if route["gateway"] else "direct")
-    if agy_listed and "agy" in routes and routes["agy"]["provider"] == "antigravity" and not routes["agy"]["gateway"]:
-        for base, clean_name in antigravity_base_entries(agy_listed):
-            selector = antigravity_short_selector(agy_listed, base)
-            add([f"agy {selector}"], f"{clean_name} · Google Antigravity (agy)", "direct",
-                route_override={"provider": "antigravity", "model": base, "profile": None, "gateway": False})
-    if "openai" in routes and routes["openai"]["provider"] == "openai" and not routes["openai"]["gateway"]:
-        openai_profile = routes["openai"]["profile"] or native_profile
-        for names, model_id in grouped_family_aliases(
-            openai_subscription_models(openai_profile),
-            parse_openai_subscription_model,
-            exclude=() if policy else routes,
-        ):
-            if policy:
-                names = [f"{name} --subscription" for name in names]
-            add(names, f"{model_id} · ChatGPT subscription", "direct",
-                route_override={"provider": "openai", "model": model_id,
-                                "profile": routes["openai"]["profile"], "gateway": False})
-    if "claude" in routes and routes["claude"]["provider"] == "claude-bridge" and not routes["claude"]["gateway"]:
-        for names, model_id in grouped_family_aliases(
-            _claude_bridge_models_for_listing(native_profile),
-            parse_claude_model,
-            exclude=() if policy else routes,
-        ):
-            if policy:
-                names = [f"{name} --subscription" for name in names]
-            add(names, f"{model_id} · Claude Code bridge (claude-bridge)", "direct",
-                route_override={"provider": "claude-bridge", "model": model_id,
-                                "profile": None, "gateway": False})
+        # A bare shortcut takes precedence over flag-qualified variants in a row.
+        names.sort(key=lambda n: " " in n)
+        if tier == "databricks":
+            add(names, f"{route['model']} · {route['provider']}", "preferred", route)
+        else:
+            add(names, item["label"], item["group"], route)
+    if include_all or "subscription" in policy["auto"]:
+        direct = {a: r for a, r in config["routes"].items() if not r["gateway"]}
+        allowed = policy["auto"] + policy["explicit"]
+        if "subscription" not in allowed:
+            direct.pop("openai", None)
+        if "api" not in allowed:
+            direct.pop("anthropic", None)
+        if "subscription" in allowed and (cl := claude_route(config)) is not None:
+            direct["claude"] = cl
+        if "subscription" in allowed and (ag := antigravity_route(config)) is not None:
+            listed = antigravity_models(timeout=8)
+            direct["agy"] = {**ag, "model": listed[0][1]} if listed else ag
+            for base, name in antigravity_base_entries(listed):
+                selector = antigravity_short_selector(listed, base)
+                add([f"agy {selector}"], f"{name} · Google Antigravity (agy)", "direct", {**ag, "model": base})
+        labels = {"openai": "ChatGPT subscription", "anthropic": "Claude (OAuth or API key)",
+                  "agy": "Google Antigravity (agy)", "claude": "Claude Code bridge (claude-bridge)"}
+        for alias, route in direct.items():
+            route = native_default_route(route, config, profile)
+            add([alias], f"{route['model'] or 'Pi default model'} · {labels[alias]}", "direct", route)
     order = list(MODEL_GROUPS)
     rows.sort(key=lambda row: (order.index(row["group"]), row["alias"]))
     return {"version": 1, "models": rows, "savedDefault": default}
+
+
+def explain_model(config, args):
+    profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
+    policy = model_policy(profile)
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    agy = len(args) == 2 and args[0] == "agy"
+    if agy:
+        args = [args[1], "--subscription"]
+    if (len(args) not in (1, 2) or not re.fullmatch(r"[a-z0-9]+", args[0])
+            or (len(args) == 2 and args[1] not in TIER_FLAGS)):
+        raise ValueError("Usage: pi models --explain <family> [--subscription|--databricks|--api|--local] [--json]")
+    alias = args[0]
+    tier = args[1][2:] if len(args) == 2 else None
+    if agy:
+        table = ModelRoutes(policy)
+        if antigravity_route(config) and not antigravity_nesting_blocked():
+            model, _ = pick_antigravity_model(antigravity_models(), alias)
+            table.add("subscription", dict(provider="antigravity", model=model, profile=None, gateway=False), [alias])
+    else:
+        table = route_inventory(config, profile, policy, token=alias, explain=True)
+        if GOOGLE_ALIAS_RE.fullmatch(alias):
+            add_agy_models(table, config)
+    result = table.explain(alias, tier)
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        winner = result["selected"]
+        label = f"{winner['provider']}/{winner['model']}" if winner else "no eligible route"
+        print(f"{alias} → {label}")
+        for item in result["candidates"]:
+            print(f"  {'*' if item['selected'] else '-'} {item['tier']}: {item['provider']}/{item['model']} · {item['reason']}")
+        print("Catalog selection only; no live authentication or inference check.")
+    return 0 if result["selected"] else 1
 
 
 def print_models(config, flags):
@@ -1489,11 +1661,14 @@ def main(argv=None):
             if argv[1:] in (["--help"], ["-h"]):
                 print(MODELS_USAGE + "\nList configured aliases offline, grouped by hosting/route.\n"
                       "--local/--cloud filter gateway hosting; --direct selects subscription presets.\n"
+                      "--explain <alias> [--subscription|--databricks|--api|--local] [--json] shows tier choices.\n"
                       "--all includes fallback routes; --refresh reloads local catalogs (no inference).\n"
                       "--verbose shows full route IDs and profiles; --json emits structured data.\n"
                       "No availability/authentication checks. pi list lists packages.\n"
                       "Legacy tab-separated output: pi --launcher-list")
                 return 0
+            if argv[1:2] == ["--explain"]:
+                return explain_model(refresh(path, load_config(path)), argv[2:])
             flags = set(argv[1:])
             if (flags - {"--local", "--cloud", "--direct", "--all", "--refresh", "--verbose", "--json"}
                     or len(flags & {"--local", "--cloud", "--direct", "--all"}) > 1):
@@ -1538,7 +1713,8 @@ def main(argv=None):
             print("pi <exact-alias> [Pi options] | pi <alias> --default (save and exit)\n"
                   "pi claude | pi <family>[<version>] (e.g. fable, fable52, opus, sonnet, haiku): Claude Code bridge (when pi-claude-bridge installed)\n"
                   "pi openai | pi <family>[<version>] (e.g. astra, astra62, sol, luna, terra): ChatGPT subscription presets (when direct routes enabled)\n"
-                  "Preferred profiles: pi <family> follows work models; pi <family> --subscription explicitly uses a plan for one invocation.\n"
+                  "pi <family> [--subscription|--databricks|--api|--local]: select one access tier; pi models --explain <family>\n"
+                  "Google: pi agy carbon uses Antigravity; pi carbon selects a configured API route.\n"
                   "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
                   "pi agy [model]: Google Antigravity CLI chat preset (e.g. pi agy carbon, pi agy neon; when direct routes enabled and agy installed)\n"
@@ -1587,38 +1763,9 @@ def main(argv=None):
             config = load_config(path)
             config = refresh(path, config, check=argv == ["--launcher-check"])
             if argv == ["--launcher-list"]:
-                profile = os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent"
-                if model_policy(profile):
-                    for row in model_listing(config)["models"]:
-                        for name in [row["alias"], *row["aliases"]]:
-                            if " " not in name:
-                                print(f"{name}\t{row['provider']}/{row['model'] or '(Pi default)'}")
-                    return 0
-                listed = dict(config["routes"])
-                if (ag := antigravity_route(config)) is not None:
-                    listed["agy"] = ag
-                if (cl := claude_route(config)) is not None:
-                    listed["claude"] = cl
-                if "openai" in listed and listed["openai"]["provider"] == "openai" and not listed["openai"]["gateway"]:
-                    openai_profile = listed["openai"]["profile"] or profile
-                    for alias_name, model_id in build_family_aliases(
-                        openai_subscription_models(openai_profile),
-                        parse_openai_subscription_model,
-                        exclude=listed,
-                    ).items():
-                        listed[alias_name] = {"provider": "openai", "model": model_id,
-                                              "profile": listed["openai"]["profile"], "gateway": False}
-                if "claude" in listed and listed["claude"]["provider"] == "claude-bridge" and not listed["claude"]["gateway"]:
-                    for alias_name, model_id in build_family_aliases(
-                        _claude_bridge_models_for_listing(profile),
-                        parse_claude_model,
-                        exclude=listed,
-                    ).items():
-                        listed[alias_name] = {"provider": "claude-bridge", "model": model_id,
-                                              "profile": None, "gateway": False}
+                listed = {a: row for row in model_listing(config)["models"]
+                          for a in [row["alias"], *row["aliases"]] if " " not in a}
                 for alias, route in sorted(listed.items()):
-                    if alias in ("openai", "anthropic", "agy", "claude") and not route["gateway"]:
-                        route = native_default_route(route, config, profile)
                     print(f"{alias}\t{route['provider']}/{route['model'] or '(Pi default)'}")
             else:
                 print("Pi launcher configuration OK (offline; no inference).")
@@ -1696,115 +1843,88 @@ def main(argv=None):
         active_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi/agent")
         # Utilities and literal prompts must work even if launcher metadata is broken.
         literal = argv[:1] == ["--"]
-        policy = model_policy(active_profile) if not utility and path.exists() else None
-        subscription = not literal and not utility and argv[1:2] == ["--subscription"]
-        if subscription:
-            if argv[0].startswith("-") or explicit_model or "--default" in opts:
-                raise ValueError("Use pi <family> --subscription without a provider/model override or --default")
-            argv.pop(1)
-        routes = {}
-        if not utility and not literal and argv[:1] == ["agy"] and antigravity_nesting_blocked(env):
-            raise ValueError("pi agy is disabled inside a nested Pi session started by Antigravity "
-                             "(PI_ANTIGRAVITY_NO_NEST=1)")
+        policy = model_policy(active_profile) if not utility else None
+        tier = None
+        table = selected = None
+        token = argv[0] if argv and not argv[0].startswith("-") and not utility else None
+        if not token and not utility and opts & TIER_FLAGS:
+            raise ValueError("Place the tier flag after a family, e.g. pi astra --subscription")
+        if token and opts & TIER_FLAGS:
+            if (len(argv) < 2 or argv[1] not in TIER_FLAGS or len(opts & TIER_FLAGS) != 1
+                    or options(argv[2:]) & TIER_FLAGS or explicit_model or "--default" in opts):
+                raise ValueError("Use one tier flag immediately after a family, without --model, --provider or --default")
+            tier = argv.pop(1)[2:]
         if not utility and not literal and path.exists():
             config = load_config(path)
-            if argv and not argv[0].startswith("-"):
-                # Explicit plan recovery must work even if gateway export/refresh is broken.
-                if subscription or (policy and argv[0] in ("openai", "claude")):
-                    routes = config["routes"]
-                else:
-                    config = refresh(path, config)
-                    routes = policy_routes(config, active_profile, policy)
-                route = None if subscription else routes.get(argv[0])
-                if route is not None and argv[0] == "openai" and route["provider"] == "openai" and not route["gateway"]:
+        if token == "agy" and antigravity_nesting_blocked(env):
+            raise ValueError("pi agy is disabled inside a nested Pi session (PI_ANTIGRAVITY_NO_NEST=1)")
+        if token and config:
+            plan_only = tier == "subscription" or token in ("openai", "claude", "agy")
+            if not plan_only or (token in ("claude", "agy") and token in config["routes"]):
+                config = refresh(path, config)
+            preset = config["routes"].get(token)
+            if not tier and preset and not preset["gateway"]:
+                route = preset
+                if token == "openai":
                     shortcut_kind = "openai"
-                if not subscription and route is None and argv[0] == "agy":
-                    route = antigravity_route(config, env)
-                    if route is None and "--direct-launchers" in generation_values(config["generation"]["args"]):
-                        raise ValueError("pi agy requires the Antigravity CLI (agy). Install it or set "
-                                         "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- agy")
-        if not utility and not literal and route is None and argv and not argv[0].startswith("-"):
-            token = argv[0]
-            openai_direct = config["routes"].get("openai") if config is not None else None
-            if openai_direct and not openai_direct["gateway"] and openai_direct["provider"] == "openai":
-                openai_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or openai_direct["profile"] or str(Path.home() / ".pi/agent")
-                openai_aliases = build_family_aliases(
-                    openai_subscription_models(openai_profile),
-                    parse_openai_subscription_model,
-                    exclude=() if subscription else routes,
-                )
-                if token in openai_aliases:
-                    if policy and not subscription:
-                        raise ValueError(f"No preferred route for {token}; use pi {token} --subscription explicitly")
-                    route = {
-                        "provider": "openai",
-                        "model": None if explicit_model else openai_aliases[token],
-                        "profile": openai_direct["profile"],
-                        "gateway": False,
-                    }
-                    shortcut_kind = "openai"
-        if not utility and not literal and route is None and argv and not argv[0].startswith("-"):
-            token = argv[0]
-            known_claude = bool(CLAUDE_KNOWN_SHORTCUT_RE.match(token))
-            if policy and not subscription and token != "claude" and (known_claude or re.fullmatch(r"(?:astra|luna|sol|terra)\d*", token)):
+            elif not tier and token == "agy" and not preset:
+                route = antigravity_route(config, env)
+                if route is None and "--direct-launchers" in generation_values(config["generation"]["args"]):
+                    raise ValueError("pi agy requires the Antigravity CLI (agy). Install it or set "
+                                     "PI_ANTIGRAVITY_BIN. For a literal prompt, use pi -- agy")
+            elif token != "claude" or preset:
+                table = route_inventory(config, active_profile, policy, token=token, tier=tier)
+                if tier == "subscription" and GOOGLE_ALIAS_RE.fullmatch(token):
+                    add_agy_models(table, config)
+                selected = table.resolve(token, tier)
+                if selected:
+                    route = selected["route"]
+                    if selected["tier"] == "subscription":
+                        shortcut_kind = "openai" if route["provider"] in ("openai", "openai-codex") else route["provider"]
+                elif token in table.by_alias or tier:
+                    raise ValueError(f"No eligible {tier or 'automatic'} route for {token}; see pi models --explain {token}")
+        if token and route is None:
+            known_claude = bool(CLAUDE_KNOWN_SHORTCUT_RE.fullmatch(token))
+            if table and token[-1:].isdigit() and table.family_alias(token) and not known_claude:
+                raise ValueError(f"No matching model for {token}; check pi models or use pi -- {token} for a literal prompt")
+            if token != "claude" and (GOOGLE_ALIAS_RE.fullmatch(token) or
+                    (not subscription_first(policy) and (known_claude or re.fullmatch(r"(?:astra|luna|sol|terra)\d*", token)))):
                 raise ValueError(f"No preferred route for {token}; check pi models or use pi {token} --subscription")
-            bridge_loaded = loads_claude_bridge(active_profile)
-            if not bridge_loaded and known_claude:
-                raise ValueError(claude_missing_error(token, active_profile, env))
-            if bridge_loaded:
-                if known_claude:
-                    if explicit_model:
-                        route = {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
-                        shortcut_kind = "claude-bridge"
-                    else:
-                        models, from_cache = claude_bridge_models_cached(executable, active_profile, env)
-                        if token == "claude":
-                            chosen = pick_claude_model(models, saved_default=saved_model_default(config, active_profile))
-                        else:
-                            chosen = build_family_aliases(models, parse_claude_model).get(token)
-                            if chosen is None and from_cache:
-                                refreshed, _ = claude_bridge_models_cached(executable, active_profile, env, refresh=True)
-                                chosen = build_family_aliases(refreshed, parse_claude_model).get(token)
-                        if chosen is not None:
-                            route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
-                            shortcut_kind = "claude-bridge"
-                        else:
-                            removed = removed_claude_shortcut(config, token) if config is not None else None
-                            if removed:
-                                route = {"provider": "claude-bridge", "model": removed, "profile": None, "gateway": False}
-                                shortcut_kind = "claude-bridge"
-                            elif token == "claude" or token in CLAUDE_FAMILIES:
-                                detail = f"{token} " if token != "claude" else ""
-                                raise ValueError(f"pi {token}: no claude-bridge {detail}model is available; "
-                                                 f"check pi claude --list-models")
-                            else:
-                                raise ValueError(f"pi {token}: no claude-bridge model matches {token!r}; "
-                                                 f"check pi claude --list-models (or use pi -- {token} for a literal prompt)")
+            if known_claude:
+                if not loads_claude_bridge(active_profile):
+                    raise ValueError(claude_missing_error(token, active_profile, env))
+                if explicit_model:
+                    chosen = None
+                elif token == "claude":
+                    models, _ = claude_bridge_models_cached(executable, active_profile, env)
+                    chosen = pick_claude_model(models, saved_default=saved_model_default(config, active_profile))
+                    if not chosen:
+                        raise ValueError("pi claude: no claude-bridge model is available; check pi claude --list-models")
+                elif not config:
+                    models, _ = claude_bridge_models_cached(executable, active_profile, env)
+                    chosen = build_family_aliases(models, parse_claude_model).get(token)
+                    if not chosen:
+                        raise ValueError(f"pi {token}: no claude-bridge model matches {token!r}")
                 else:
-                    cached_models, fresh = _read_claude_bridge_cache(active_profile, executable, env)
-                    if cached_models and token in build_family_aliases(cached_models, parse_claude_model):
-                        if policy and not subscription:
-                            raise ValueError(f"Use pi {token} --subscription explicitly")
-                        if explicit_model:
-                            route = {"provider": "claude-bridge", "model": None, "profile": None, "gateway": False}
-                            shortcut_kind = "claude-bridge"
-                        else:
-                            models = cached_models
-                            if not fresh:
-                                models, _ = claude_bridge_models_cached(executable, active_profile, env, refresh=True)
-                            chosen = build_family_aliases(models, parse_claude_model).get(token)
-                            if chosen is not None:
-                                route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
-                                shortcut_kind = "claude-bridge"
-        if subscription and shortcut_kind not in ("openai", "claude-bridge"):
-            raise ValueError("No matching subscription model; check pi models --direct")
-        if not policy and not utility and not literal and config is not None and route is None and argv and not argv[0].startswith("-"):
-            if (model := removed_claude_shortcut(config, argv[0])) is not None:
+                    raise ValueError(f"pi {token}: no claude-bridge model matches {token!r}; check pi claude --list-models")
+                route = {"provider": "claude-bridge", "model": chosen, "profile": None, "gateway": False}
+                shortcut_kind = "claude-bridge"
+            elif config and subscription_first(policy) and (model := removed_claude_shortcut(config, token)) is not None:
                 route = claude_shortcut_route(model, env)
                 if route is None:
-                    raise ValueError(f"'{argv[0]}' is not available: Claude runs only through claude-bridge here; "
-                                     f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {argv[0]} for a literal prompt)")
+                    raise ValueError(f"'{token}' is not available: Claude runs only through claude-bridge here; "
+                                     f"use pi --model claude-bridge/{model or '<model>'} (or pi -- {token} for a literal prompt)")
                 shortcut_kind = "claude-bridge"
+        if tier and not selected:
+            raise ValueError("No matching tier route; check pi models --all")
+        if route and not route["gateway"]:
+            if route["provider"] == "antigravity" and antigravity_nesting_blocked(env):
+                raise ValueError("pi agy is disabled inside a nested Pi session started by Antigravity "
+                                 "(PI_ANTIGRAVITY_NO_NEST=1)")
+            if route["provider"] in ("openai", "openai-codex", "claude-bridge", "antigravity", "anthropic"):
+                kind = "api" if route["provider"] == "anthropic" else "subscription"
+                if kind not in policy["auto"] + policy["explicit"]:
+                    raise ValueError(f"{kind} is disabled in pi-model-policy.json")
         if direct_shortcut and route is None:
             raise ValueError(f"pi {argv[0]} is unavailable; check pi models --direct or run "
                              f"pi-shared setup to enable direct shortcuts. For a literal prompt, use pi -- {argv[0]}")
@@ -1827,7 +1947,7 @@ def main(argv=None):
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     argv = ["--provider", "anthropic", *argv]
                 # A GPT model override stays on the ChatGPT plan, never an OpenAI API key.
-                if (shortcut_kind == "openai" and route["provider"] == "openai"
+                if (shortcut_kind == "openai" and route["provider"] in ("openai", "openai-codex")
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
                     argv = ["--provider", subscription_provider(profile), *argv]
@@ -1847,8 +1967,10 @@ def main(argv=None):
             profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
             if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and route["profile"]:
                 env["PI_CODING_AGENT_DIR"] = profile
-            if shortcut_kind == "openai" and route["provider"] == "openai" and not route["gateway"]:
+            if shortcut_kind == "openai" and route["provider"] in ("openai", "openai-codex") and not route["gateway"]:
                 route = {**route, "provider": subscription_provider(profile, require_login=save)}
+            if shortcut_kind == "antigravity":
+                env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(antigravity_models(env))
             if alias in ("openai", "anthropic", "agy") and not route["gateway"]:
                 default = saved_model_default(config, profile)
                 route = native_default_route(route, config, profile)
@@ -1889,13 +2011,11 @@ def main(argv=None):
                 settings = json.loads(raw) if raw else {}
                 if not isinstance(settings, dict):
                     raise ValueError("Expected settings object")
-                if policy:
-                    if not preferred_model(policy, route):
-                        raise ValueError("Choose a preferred model for --default; fallback routes are per invocation")
-                    settings.pop("piSharedDefaultFamily", None)
-                    parsed = parse_family(route["model"], policy)
-                    if parsed and alias == parsed[0]:
-                        settings["piSharedDefaultFamily"] = {"family": alias, "provider": route["provider"], "model": route["model"]}
+                if not subscription_first(policy) and (not selected or selected["tier"] not in policy["auto"]):
+                    raise ValueError("Choose a preferred model for --default; fallback routes are per invocation")
+                settings.pop("piSharedDefaultFamily", None)
+                if selected and alias == selected["family"]:
+                    settings["piSharedDefaultFamily"] = {"family": alias, "provider": route["provider"], "model": route["model"]}
                 settings.update(defaultProvider=route["provider"], defaultModel=route["model"])
                 atomic_write(settings_path, dump(settings))
                 # Explicit profiles never change the profile of future unqualified invocations.
@@ -1913,19 +2033,30 @@ def main(argv=None):
             model = pi_default_model(executable, provider) if provider else None
             if model:
                 argv = ["--model", model, *argv]
-        elif (config or (literal and policy)) and not explicit_model and not opts & {"--resume", "-r", "--continue", "-c", "--session", "--fork"}:
+        elif (config or (literal and path.exists())) and not explicit_model and not opts & {"--resume", "-r", "--continue", "-c", "--session", "--fork"}:
             if config is None:
                 config = load_config(path)
-            if policy and "--models" not in opts:
-                if not routes:
-                    config = refresh(path, config)
-                    routes = policy_routes(config, active_profile, policy)
-                default = policy_default(config, routes, policy, active_profile)
+            default_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR") or config.get("defaultProfile") or active_profile
+            saved = saved_model_default(config, default_profile)
+            family = saved_family(default_profile, saved)
+            if (family and saved["provider"] in ("openai", "openai-codex")
+                    and "openai" not in config["routes"] and subscription_first(policy)):
+                # Turning off native shortcuts restores stock handling, not implicit API routing.
+                family = None
+            if "--models" not in opts and (not subscription_first(policy) or family):
+                config = refresh(path, config)
+                table = route_inventory(config, default_profile, policy, token=family)
+                default = policy_default(config, table, default_profile)
                 if not default:
                     raise ValueError("No preferred default available; choose pi <alias> --default from pi models")
-                argv = ["--provider", default["provider"], "--model", default["model"], *argv]
-            if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and config.get("defaultProfile"):
-                env["PI_CODING_AGENT_DIR"] = config["defaultProfile"]
+                provider = default["provider"]
+                if provider in ("openai", "openai-codex"):
+                    provider = subscription_provider(default_profile)
+                    shortcut_kind = "openai"
+                argv = ["--provider", provider, "--model", default["model"], *argv]
+                default_profile = default["profile"]
+            if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and (config.get("defaultProfile") or default_profile != active_profile):
+                env["PI_CODING_AGENT_DIR"] = str(default_profile)
         if not utility:
             sanitize_profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
             sanitize_provider_env(env, sanitize_profile, config, route=route, alias=alias,

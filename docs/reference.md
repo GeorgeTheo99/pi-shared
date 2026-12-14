@@ -356,27 +356,44 @@ enables throttled background `pi-gateway auto-sync` on launches (see
 
 For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databricks directly), point `--gateway-url` at the endpoint and `--provider-name` at the Pi provider, and feed a catalog alias file from whatever source is appropriate.
 
-### Optional preferred-provider profiles
+### Access tiers and family defaults
 
-A profile can opt into work-first routing with an owned `pi-model-policy.json`
-next to its settings. Example:
+With no policy file, Pi prefers subscriptions for named GPT and Claude families.
+This includes profiles with a gateway alias of the same name. Versioned aliases
+follow the same rule: if the plan lacks Astra 6.5, use `pi astra65 --api` to
+select an available API route deliberately. A newer paid version never upgrades
+an automatic subscription choice. Existing concrete personal defaults stay stock.
 
-    {"version":1,"prefer":["model-gateway","workspace"],"gatewayPrefixes":["system.ai.","databricks-"]}
+Google has two namespaces. `pi agy carbon` and `pi agy neon` use Antigravity;
+`pi carbon` and `pi neon` use configured API routes (Databricks on a work profile).
+A missing route never changes one into the other. The same distinction applies
+to Argon and Hydrogen. The usual full slugs and effort suffixes work after `agy`.
 
-Named GPT and Claude family aliases select the highest eligible numeric version;
-provider order resolves ties. The launcher reads exported gateway IDs matching
-those prefixes and the listed native providers' local models. It keeps wire IDs
-and generated configuration unchanged. `pi astra --default` follows the family;
-`pi astra63 --default` pins a specific route. A pre-existing plan default is
-mapped to its work family for new sessions, not rewritten. Missing pins or
-families require a new choice. Explicit stock selections and resumes stay stock.
+An optional owned `pi-model-policy.json` next to `settings.json` sets the tier order.
+The built-in policy is equivalent to:
 
-`pi models` lists preferred aliases; `--all` includes fallback routes, and
-`--refresh` reloads local inputs like a normal listing, not remote discovery.
-Use `pi openai`, `pi claude` or `pi astra --subscription` for an explicit plan
-launch. There is no automatic retry to a plan. This is a launcher preference,
-not an access restriction on explicit providers or the interactive model picker.
-Without a policy file, ordinary subscription and catalog precedence is unchanged.
+    {"version":2,"auto":["subscription"],"explicit":["databricks","api","local"]}
+
+- Choose the first tier in `auto` with a matching model, then the highest numeric
+  version, then provider priority. This is catalog selection, not a retry after
+  a provider failure. `explicit` allows one-invocation overrides. Omit a tier from
+  both lists to disable its shortcuts. On subscription-first profiles, Google
+  API names and existing unrelated exact API/local catalog aliases count as
+  explicit requests; no API fallback is inferred from a missing plan model.
+- Examples: `pi astra --subscription`, `pi astra --api`, `pi astra --databricks`,
+  `pi <alias> --local`. Put one flag immediately after the alias. API/local
+  routes come from the enabled gateway catalog, not ambient API keys. The launcher
+  preserves gateway IDs; gateway-side routing and billing are separately configured.
+- A work policy sets `auto` to `["databricks"]`. Its optional `prefer` provider
+  list breaks ties within that tier. `gatewayPrefixes` defaults to `system.ai.` and
+  `databricks-`. Version 1 work policies remain readable. The launcher also reads
+  the configured native workspace providers, without rewriting generated files.
+- `pi astra --default` follows the family, `pi astra63 --default` pins the version.
+  Resumes and stock provider/model options retain their normal semantics.
+- `pi models --explain astra` shows candidate routes and reasons; add `--json` or a
+  tier flag to inspect an override. `pi models --all` includes explicit alternatives;
+  `--refresh` reloads the local catalog, not workspace discovery. No inference is
+  performed. These are launcher preferences, not access controls on the Pi picker.
 
 ## Included shared extensions
 
