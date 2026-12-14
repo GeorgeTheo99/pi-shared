@@ -356,6 +356,28 @@ enables throttled background `pi-gateway auto-sync` on launches (see
 
 For a machine that does NOT use the local model-gateway (e.g. Pi hitting Databricks directly), point `--gateway-url` at the endpoint and `--provider-name` at the Pi provider, and feed a catalog alias file from whatever source is appropriate.
 
+### Optional preferred-provider profiles
+
+A profile can opt into work-first routing with an owned `pi-model-policy.json`
+next to its settings. Example:
+
+    {"version":1,"prefer":["model-gateway","workspace"],"gatewayPrefixes":["system.ai.","databricks-"]}
+
+Named GPT and Claude family aliases select the highest eligible numeric version;
+provider order resolves ties. The launcher reads exported gateway IDs matching
+those prefixes and the listed native providers' local models. It keeps wire IDs
+and generated configuration unchanged. `pi astra --default` follows the family;
+`pi astra63 --default` pins a specific route. A pre-existing plan default is
+mapped to its work family for new sessions, not rewritten. Missing pins or
+families require a new choice. Explicit stock selections and resumes stay stock.
+
+`pi models` lists preferred aliases; `--all` includes fallback routes, and
+`--refresh` reloads local inputs like a normal listing, not remote discovery.
+Use `pi openai`, `pi claude` or `pi astra --subscription` for an explicit plan
+launch. There is no automatic retry to a plan. This is a launcher preference,
+not an access restriction on explicit providers or the interactive model picker.
+Without a policy file, ordinary subscription and catalog precedence is unchanged.
+
 ## Included shared extensions
 
 - `extensions/tool-summary` — raw-first deterministic oversized tool-result reduction and image aging:
