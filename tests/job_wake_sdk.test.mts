@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import activityView from "../extensions/activity-view/index.ts";
+import { BACKGROUND_WIDGET_KEY } from "../extensions/activity-view/background.ts";
 import commandJobs from "../extensions/command-jobs/index.ts";
 import waitFor from "../extensions/wait-for/index.ts";
 
@@ -51,7 +53,9 @@ Object.assign(ui, { select: async () => undefined, confirm: async () => false, i
 	getEditorText: () => "", getEditorComponent: () => undefined, getAllThemes: () => [], getTheme: () => undefined, getToolsExpanded: () => false,
 	setTheme: () => ({ success: false, error: "fixture" }) });
 
-async function fixture(run: (session: any) => Promise<void>, env: Record<string, string> = {}, interactive = true) {
+interface Display { widget?: { render(width: number): string[] }; footer?: string; history: string[] }
+
+async function fixture(run: (session: any, display: Display) => Promise<void>, env: Record<string, string> = {}, interactive = true) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-command-wake-sdk-")));
 	const variables = ["PI_COMMAND_STATE_DIR", "PI_SUBAGENT_STATE_DIR", "PI_SUBAGENT_DEPTH"];
 	const previous = variables.map((key) => process.env[key]);
@@ -68,11 +72,23 @@ async function fixture(run: (session: any) => Promise<void>, env: Record<string,
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }, { projectTrusted: true });
 		const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager,
 			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-			extensionFactories: [commandJobs, waitFor] });
+			extensionFactories: [commandJobs, waitFor, activityView] });
 		await loader.reload();
 		({ session } = await createAgentSession({ cwd: dir, agentDir: dir, resourceLoader: loader, modelRuntime: runtime, model, settingsManager, sessionManager: SessionManager.create(dir, join(dir, "sessions")) }));
-		await session.bindExtensions({ ...(interactive ? { uiContext: ui } : {}), onError: (error: any) => errors.push(error) });
-		await run(session);
+		const display: Display = { history: [] };
+		const uiContext = {
+			...ui,
+			setWidget(key: string, factory: any) {
+				if (key === BACKGROUND_WIDGET_KEY) display.widget = factory?.({ requestRender() {} }, { fg: (_: string, text: string) => text });
+			},
+			setStatus(key: string, status?: string) {
+				if (key !== BACKGROUND_WIDGET_KEY) return;
+				display.footer = status;
+				if (status) display.history.push(status);
+			},
+		};
+		await session.bindExtensions({ ...(interactive ? { uiContext } : {}), onError: (error: any) => errors.push(error) });
+		await run(session, display);
 		assert.deepEqual(errors, []);
 	} finally {
 		if (session) {
@@ -87,15 +103,19 @@ async function fixture(run: (session: any) => Promise<void>, env: Record<string,
 }
 
 test("real SDK: an idle session wakes once when an opted-in command finishes", { timeout: 20000 }, async () => {
-	await fixture(async (session) => {
+	await fixture(async (session, display) => {
 		const contexts: string[] = [];
 		session.agent.streamFunction = (model: any, context: any) => {
 			contexts.push(JSON.stringify(context.messages));
-			return completion(model, contexts.length === 1 ? [start({ notify_on_complete: true })] : [{ type: "text", text: contexts.length === 2 ? "Started; ask me anything." : "Build finished." }]);
+			return completion(model, contexts.length === 1 ? [start({ notify_on_complete: true, args: ["-c", "sleep 1"] })] : [{ type: "text", text: contexts.length === 2 ? "Started; ask me anything." : "Build finished." }]);
 		};
 		await session.prompt("Run the build in the background.");
 		assert.equal(contexts.length, 2);
+		assert.equal(display.footer, "monitoring 1");
+		assert.match(display.widget!.render(100).join(" "), /Monitoring · \d+s · automatic follow-up · Exit cancels local jobs +fixture build/);
 		await waitUntil(() => contexts.length === 3 && session.isIdle);
+		assert.equal(display.widget, undefined);
+		assert.equal(display.footer, undefined);
 		assert.match(contexts[2], /Automatic background job update/);
 		assert.match(contexts[2], /command cmd_[0-9a-f-]+ succeeded: \\"fixture build \(exit 0/);
 		assert.equal(wakes(session).length, 1);
@@ -105,7 +125,7 @@ test("real SDK: an idle session wakes once when an opted-in command finishes", {
 });
 
 test("real SDK: commands without opt-in, or observed by wait_for_jobs, never wake", { timeout: 20000 }, async () => {
-	await fixture(async (session) => {
+	await fixture(async (session, display) => {
 		let calls = 0;
 		session.agent.streamFunction = (model: any, context: any) => {
 			calls++;
@@ -117,9 +137,28 @@ test("real SDK: commands without opt-in, or observed by wait_for_jobs, never wak
 			return completion(model, [{ type: "text", text: "Both done." }]);
 		};
 		await session.prompt("Build and wait.");
+		assert.ok(display.history.includes("background 1"));
+		assert.ok(display.history.some(status => status.includes("waiting 1")));
+		assert.equal(display.widget, undefined);
+		assert.equal(display.footer, undefined);
 		assert.equal(calls, 3);
 		await sleep(2000);
 		assert.equal(calls, 3);
+		assert.equal(wakes(session).length, 0);
+	});
+});
+
+test("real SDK: a timeout shows attention, not a running monitor or command arguments", async () => {
+	await fixture(async (session, display) => {
+		let calls = 0;
+		session.agent.streamFunction = (model: any) => completion(model, ++calls === 1
+			? [start({ args: ["-c", "sleep 10 # private-argument"], timeout_seconds: 0.15 })]
+			: [{ type: "text", text: "Started." }]);
+		await session.prompt("Test timeout.");
+		await waitUntil(() => display.footer === "attention 1");
+		const lines = display.widget!.render(100).join(" ");
+		assert.match(lines, /Attention · timed out +fixture build/);
+		assert.doesNotMatch(lines, /private-argument|Exit cancels|Monitoring/);
 		assert.equal(wakes(session).length, 0);
 	});
 });

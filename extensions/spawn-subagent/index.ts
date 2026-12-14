@@ -73,9 +73,10 @@ import {
 	shortModelLabel,
 } from "../_shared/activity-format.ts";
 import {
-	type ActivityBackgroundSubagentJob,
+	type ActivityBackgroundJob,
+	type BackgroundActivity,
 	type ActivitySubagentChild,
-	publishBackgroundSubagentJobs,
+	BACKGROUND_ACTIVITY,
 } from "../_shared/activity-state.ts";
 
 const MAX_RETURN_CHARS = 24000;
@@ -1110,8 +1111,9 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
       (job) => job.owner?.id === BACKGROUND_OWNER_ID && !TERMINAL_JOB_STATUS.has(job.status),
     );
 
-  const publishLiveBackgroundSubagents = () => {
-    const snapshots: ActivityBackgroundSubagentJob[] = localActiveJobs()
+  const publishLiveBackgroundSubagents = (finished?: BackgroundSubagentJob) => {
+    if (!waker.enabled) return;
+    const snapshots: ActivityBackgroundJob[] = localActiveJobs()
       .filter((job) => job.isBackground)
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
       .map((job) => ({
@@ -1119,6 +1121,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
         mode: job.mode,
         status: job.status,
         label: sanitizePersistedText(job.label, 120),
+        automatic: Boolean(job.wake),
         startedAt: job.startedAt,
         children: (job.result?.details?.results ?? []).map((item): ActivitySubagentChild => ({
           agent: item.agent,
@@ -1137,7 +1140,12 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
           completedAt: item.completedAt,
         })),
       }));
-    publishBackgroundSubagentJobs(snapshots);
+    const failed = finished?.isBackground && finished.status === "failed" ? {
+      id: finished.id, mode: finished.mode, status: finished.status,
+      label: sanitizePersistedText(finished.label, 120), automatic: Boolean(finished.wake),
+      startedAt: finished.startedAt, children: [],
+    } : undefined;
+    pi.events.emit(BACKGROUND_ACTIVITY, { source: "subagents", jobs: snapshots, failed } satisfies BackgroundActivity);
   };
 
   const stopBackgroundHeartbeatIfIdle = () => {
@@ -1216,7 +1224,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
       maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
     });
     notifyJobFinished(job, notify);
-    publishLiveBackgroundSubagents();
+    publishLiveBackgroundSubagents(job);
     stopBackgroundHeartbeatIfIdle();
   };
 
@@ -1243,7 +1251,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
           maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
         }).catch(() => undefined);
         notifyJobFinished(job, notify);
-        publishLiveBackgroundSubagents();
+        publishLiveBackgroundSubagents(job);
         stopBackgroundHeartbeatIfIdle();
       });
     job.completion = completion;
@@ -1253,7 +1261,6 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     // Owned jobs are canceled during teardown; that is not news for the next session.
     waker.stop();
-    publishBackgroundSubagentJobs([]);
     lifecycleAbort.abort(new Error("Pi session is shutting down."));
     const active = localActiveJobs();
     for (const job of active) {
@@ -1851,7 +1858,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
             maxAgeMs: MAX_PERSISTED_JOB_AGE_MS,
           }).catch(() => undefined);
           notifyJobFinished(job, completionNotify);
-          publishLiveBackgroundSubagents();
+          publishLiveBackgroundSubagents(job);
           stopBackgroundHeartbeatIfIdle();
           return {
             content: [{ type: "text", text: `Interactive subagent could not start: ${job.error}` }],
@@ -2193,7 +2200,7 @@ export default function spawnSubagentExtension(pi: ExtensionAPI) {
             notifyJobFinished(job, completionNotify);
           })
           .finally(() => {
-            publishLiveBackgroundSubagents();
+            publishLiveBackgroundSubagents(job);
             stopBackgroundHeartbeatIfIdle();
           });
         job.completion = completion;

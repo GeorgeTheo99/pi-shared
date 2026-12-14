@@ -26,43 +26,19 @@ export interface ActivitySubagentChild {
 	completedAt?: string;
 }
 
-export interface ActivityBackgroundSubagentJob {
+export interface ActivityBackgroundJob {
 	id: string;
-	mode: "single" | "parallel" | "chain";
+	mode: "single" | "parallel" | "chain" | "command" | "wait";
+	automatic: boolean;
 	status: string;
 	label: string;
 	startedAt: string;
 	children: ActivitySubagentChild[];
 }
 
-type BackgroundSubagentsListener = (jobs: ActivityBackgroundSubagentJob[]) => void;
-
-let currentBackgroundJobs: ActivityBackgroundSubagentJob[] = [];
-
-const backgroundSubagentsListeners = new Set<BackgroundSubagentsListener>();
-
-export function publishBackgroundSubagentJobs(jobs: ActivityBackgroundSubagentJob[]): void {
-	currentBackgroundJobs = jobs.map((job) => ({
-		...job,
-		children: job.children.map((child) => ({ ...child })),
-	}));
-	for (const listener of backgroundSubagentsListeners) {
-		listener(currentBackgroundJobs);
-	}
-}
-
-export function getBackgroundSubagentJobs(): ActivityBackgroundSubagentJob[] {
-	return currentBackgroundJobs;
-}
-
-export function subscribeBackgroundSubagentJobs(listener: BackgroundSubagentsListener): () => void {
-	backgroundSubagentsListeners.add(listener);
-	return () => {
-		backgroundSubagentsListeners.delete(listener);
-	};
-}
-
-export function resetActivityStateForTests(): void {
-	currentBackgroundJobs = [];
-	backgroundSubagentsListeners.clear();
-}
+// The session's event bus crosses extension loader boundaries without a process-wide
+// job list. Only display metadata goes here, never command arguments or output.
+export const BACKGROUND_ACTIVITY = "pi-shared:background-activity";
+export type BackgroundActivity =
+	| { source: "subagents"; jobs: ActivityBackgroundJob[]; failed?: ActivityBackgroundJob }
+	| { source: "command"; job: ActivityBackgroundJob };

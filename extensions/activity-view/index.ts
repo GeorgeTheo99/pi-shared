@@ -20,12 +20,10 @@ import {
 	summarizeCodemodeScript,
 } from "../_shared/activity-format.ts";
 import {
-	type ActivityBackgroundSubagentJob,
 	type ActivitySubagentChild,
 	type ActivitySubagentStatus,
-	getBackgroundSubagentJobs,
-	subscribeBackgroundSubagentJobs,
 } from "../_shared/activity-state.ts";
+import { registerBackgroundActivity } from "./background.ts";
 import { ANTIGRAVITY_PROVIDER } from "../_shared/antigravity.ts";
 
 export {
@@ -108,7 +106,6 @@ export interface CompactActivityEntryData {
 export interface ActivityWidgetState {
 	running: boolean;
 	tools: ActivityToolItem[];
-	backgroundJobs?: ActivityBackgroundSubagentJob[];
 	liveThinking?: string;
 	waitingForModelSince?: number;
 	modelLabel?: string;
@@ -761,8 +758,7 @@ export function renderActivityWidgetLines(
 	width: number,
 	nowMs = Date.now(),
 ): string[] {
-	const bgJobs = state.backgroundJobs ?? [];
-	if (state.tools.length === 0 && bgJobs.length === 0 && !state.liveThinking) {
+	if (state.tools.length === 0 && !state.liveThinking) {
 		return [];
 	}
 
@@ -777,9 +773,7 @@ export function renderActivityWidgetLines(
 			? `Activity: Thinking — ${state.liveThinking}`
 			: waitStatus
 				? `Activity: ${waitStatus}`
-				: state.tools.length > 0
-					? "Activity"
-					: `Background subagents (${bgJobs.length})`;
+				: "Activity";
 	lines.push(truncateToWidth(theme.fg("accent", header), width));
 
 	if (state.tools.length > 0) {
@@ -823,36 +817,6 @@ export function renderActivityWidgetLines(
 					}
 				}
 			}
-		}
-	}
-
-	if (bgJobs.length > 0) {
-		for (const job of bgJobs.slice(0, 3)) {
-			const elapsed = formatElapsedCompact(job.startedAt, undefined, nowMs);
-			const elapsedSuffix = elapsed ? theme.fg("dim", ` (${elapsed})`) : "";
-			const icon = job.status === "awaiting_answer" ? "?" : "⋯";
-			const label = job.children.length > 1
-				? `${job.mode} (${job.children.filter((c) => isTerminalSubagentStatus(c.status)).length}/${job.children.length} done)`
-				: collapseLine(job.label, 64);
-			lines.push(
-				truncateToWidth(
-					`  ${theme.fg("warning", icon)} [bg] ${label}${elapsedSuffix}`,
-					width,
-				),
-			);
-			if (job.children.length > 0) {
-				const showIndex = job.children.length > 1;
-				const { items, hiddenCount } = selectVisibleSubagentChildren(job.children, MAX_WIDGET_SUBAGENT_LINES);
-				for (const { child, index } of items) {
-					lines.push(formatSubagentChildLine(child, showIndex ? index : undefined, theme, width, nowMs));
-				}
-				if (hiddenCount > 0) {
-					lines.push(truncateToWidth(theme.fg("dim", `    … +${hiddenCount} more subagents`), width));
-				}
-			}
-		}
-		if (bgJobs.length > 3) {
-			lines.push(truncateToWidth(theme.fg("dim", `  … +${bgJobs.length - 3} more background jobs`), width));
 		}
 	}
 
@@ -1052,7 +1016,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	let liveThinking: string | undefined;
 	let waitingForModelSince: number | undefined;
 	let lastWorkingMessage: string | undefined | "__unset__" = "__unset__";
-	let backgroundJobs: ActivityBackgroundSubagentJob[] = getBackgroundSubagentJobs();
 	const runTools = new Map<string, ActivityToolItem>();
 	const nestedCallTitles = new Map<string, ActivityTitlePair>();
 	const nestedTitleKeysByParent = new Map<string, Set<string>>();
@@ -1164,7 +1127,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 	const hasActiveLiveTimers = (): boolean => {
 		if (running) return true;
-		if (backgroundJobs.length > 0) return true;
 		for (const tool of runTools.values()) {
 			if (tool.status === "in_progress") {
 				return true;
@@ -1231,7 +1193,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	const currentWidgetState = (): ActivityWidgetState => ({
 		running,
 		tools: [...runTools.values()],
-		backgroundJobs,
 		liveThinking,
 		waitingForModelSince,
 		modelLabel: activeModelId ?? currentCtx?.model?.id,
@@ -1268,7 +1229,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 
 		if (
 			state.tools.length === 0 &&
-			(state.backgroundJobs?.length ?? 0) === 0 &&
 			!state.liveThinking
 		) {
 			unmountWidget(ctx);
@@ -1304,9 +1264,12 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		widgetRequestRender?.();
 	};
 
-	const unsubscribeBackgroundJobs = subscribeBackgroundSubagentJobs((jobs) => {
-		backgroundJobs = jobs;
-		syncUi(currentCtx, { touchWorkingMessage: running });
+	registerBackgroundActivity(pi, (job, theme, width, now) => {
+		const { items, hiddenCount } = selectVisibleSubagentChildren(job.children);
+		const lines = items.map(({ child, index }) =>
+			formatSubagentChildLine(child, job.children.length > 1 ? index : undefined, theme, width, now));
+		if (hiddenCount) lines.push(truncateToWidth(theme.fg("dim", `    … +${hiddenCount} more subagents`), width));
+		return lines;
 	});
 
 	pi.registerToolRenderer((toolName, next) => {
@@ -1467,7 +1430,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		widgetMounted = false;
 		widgetRequestRender = undefined;
 		stopSubagentTicker();
-		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
 
@@ -1480,7 +1442,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 		waitingForModelSince = undefined;
 		lastWorkingMessage = "__unset__";
 		clearRunTracking();
-		backgroundJobs = getBackgroundSubagentJobs();
 		syncUi(ctx, { touchWorkingMessage: false });
 	});
 
@@ -1752,7 +1713,6 @@ export default function activityViewExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
-		unsubscribeBackgroundJobs();
 		unmountWidget(currentCtx);
 		stopSubagentTicker();
 		running = false;

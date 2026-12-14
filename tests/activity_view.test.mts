@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
+	createEventBus,
 	createCodemodeExtension,
 	DefaultResourceLoader,
 	InteractiveMode,
@@ -16,10 +17,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
-import {
-	publishBackgroundSubagentJobs,
-	resetActivityStateForTests,
-} from "../extensions/_shared/activity-state.ts";
+import { BACKGROUND_ACTIVITY } from "../extensions/_shared/activity-state.ts";
+import { BACKGROUND_WIDGET_KEY, renderBackground } from "../extensions/activity-view/background.ts";
 import {
 	extractThinkingHeadline,
 	extractThinkingHeadlines,
@@ -212,6 +211,27 @@ test("pure helpers: thinking headline extraction, compact markdown transform, an
 	assert.equal(formatElapsedCompact("2026-12-05T20:00:00.000Z", "2026-12-05T20:02:05.000Z"), "2m05s");
 });
 
+test("background display is bounded on phones, strips terminal controls, and distinguishes questions", () => {
+	const job = { id: "a", mode: "command" as const, automatic: true, status: "running",
+		startedAt: "2026-12-05T20:00:00.000Z", label: "Music\n#224\x1b[2J and iPad 🎧".repeat(10), children: [] };
+	const now = Date.parse("2026-12-05T20:18:00.000Z");
+	for (const width of [20, 32, 42, 80, 120]) {
+		const lines = renderBackground([job], fakeTheme, width, () => [], now);
+		assert.match(lines[0], /Monitoring · 18m/);
+		assert.match(lines.join(" "), /Exit cancels/);
+		for (const line of lines) {
+			assert.doesNotMatch(line.replaceAll("\x1b[0m", ""), /[\n\r\x1b]/);
+			assert.ok(visibleWidth(line) <= width);
+		}
+	}
+	const parallel = { ...job, mode: "parallel" as const, children: [
+		{ agent: "worker", status: "completed" as const }, { agent: "worker", status: "running" as const },
+	] };
+	assert.match(renderBackground([parallel], fakeTheme, 100, () => [], now)[1], /parallel \(1\/2 done\)/);
+	const question = { ...job, mode: "single" as const, status: "awaiting_answer" };
+	assert.match(renderBackground([question], fakeTheme, 100, () => [], now)[0], /Attention · awaiting answer/);
+});
+
 test("pure helpers: live subagent tree rendering for foreground and background subagents", () => {
 	const nowMs = Date.parse("2026-12-05T20:01:00.000Z");
 	const children = extractSubagentChildren({
@@ -266,7 +286,7 @@ test("pure helpers: live subagent tree rendering for foreground and background s
 		],
 		backgroundJobs: [
 			{
-				id: "sub_bg_1",
+				id: "sub_bg_1", automatic: true,
 				mode: "single" as const,
 				status: "running",
 				label: "scout: inspect extensions",
@@ -291,8 +311,8 @@ test("pure helpers: live subagent tree rendering for foreground and background s
 	assert.equal(lines.some((line) => line.includes("1. worker · claude-opus-5-5 — done (4t · 9 tools · 41s)")), true);
 	assert.equal(lines.some((line) => line.includes("2. worker · claude-opus-5-5 — [edit] lib/pi_agy_sync.py (2t · 5 tools · 28s)")), true);
 	assert.equal(lines.some((line) => line.includes("3. reviewer · fable-5-2 — thinking: Checking edge cases (14s)")), true);
-	assert.equal(lines.some((line) => line.includes("[bg] scout: inspect extensions (20s)")), true);
-	assert.equal(lines.some((line) => line.includes("scout · gemini-4-neon — [read] extensions/activity-view/index.ts (20s)")), true);
+	const background = renderBackground(state.backgroundJobs, fakeTheme, 110, () => [], nowMs);
+	assert.match(background.join(" "), /Monitoring · 20s · automatic follow-up · Exit cancels local jobs +scout: inspect extensions/);
 	for (const line of lines) {
 		assert.ok(visibleWidth(line) <= 110, `Expected line <= 110 cells: ${line}`);
 	}
@@ -459,7 +479,6 @@ test("createCompactToolRenderer hides collapsed calls, preserves lastComponent w
 });
 
 test("real SDK: unified widget shows rolling tool tail, persists summary, and /activity toggles cleanly", { timeout: 20000 }, async () => {
-	resetActivityStateForTests();
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-sdk-")));
 	writeFileSync(join(dir, "sample.txt"), "hello world\n");
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
@@ -535,7 +554,9 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 			{ compaction: { enabled: false }, retry: { enabled: false } },
 			{ projectTrusted: true },
 		);
+		const eventBus = createEventBus();
 		const loader = new DefaultResourceLoader({
+			eventBus,
 			cwd: dir,
 			agentDir: dir,
 			settingsManager,
@@ -615,18 +636,18 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 		}));
 		assert.equal(resolvedAskUser?.renderShell, undefined);
 
-		// Keep a background job active to verify /activity verbose <-> compact widget mount toggling
-		publishBackgroundSubagentJobs([
+		// Background visibility survives verbose mode and model switches.
+		eventBus.emit(BACKGROUND_ACTIVITY, { source: "subagents", jobs: [
 			{
 				id: "sub_toggle",
-				mode: "single",
+				mode: "single", automatic: true,
 				status: "running",
 				label: "scout: toggle test",
 				startedAt: new Date().toISOString(),
 				children: [],
 			},
-		]);
-		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), true);
+		] });
+		assert.equal(widgets.has(BACKGROUND_WIDGET_KEY), true);
 
 		const activityCmd = session.extensionRunner.getCommand("activity");
 		assert.ok(activityCmd);
@@ -638,6 +659,7 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 			ui,
 		} as any);
 		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
+		assert.equal(widgets.has(BACKGROUND_WIDGET_KEY), true);
 
 		await activityCmd.handler("compact", {
 			cwd: dir,
@@ -646,7 +668,7 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 			sessionManager: session.sessionManager,
 			ui,
 		} as any);
-		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), true);
+		assert.equal(widgets.has(BACKGROUND_WIDGET_KEY), true);
 
 		// Switching model to antigravity yields widget cleanly
 		await session.extensionRunner.emit({
@@ -656,6 +678,7 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 			source: "set",
 		});
 		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
+		assert.equal(widgets.has(BACKGROUND_WIDGET_KEY), true);
 		assert.deepEqual(errors, []);
 	} finally {
 		if (session) {
@@ -667,7 +690,6 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 			widget?.dispose?.();
 		}
 		widgets.clear();
-		resetActivityStateForTests();
 		globalThis.fetch = origFetch;
 		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
 		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
@@ -680,7 +702,6 @@ test("real SDK: unified widget shows rolling tool tail, persists summary, and /a
 });
 
 test("real SDK: live subagent tool_execution_update, background subagent snapshots, and /thinking-view toggle", { timeout: 20000 }, async () => {
-	resetActivityStateForTests();
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-subagents-")));
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
 	const previousActivityEnv = process.env.PI_ACTIVITY_VIEW;
@@ -799,7 +820,9 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 			{ compaction: { enabled: false }, retry: { enabled: false } },
 			{ projectTrusted: true },
 		);
+		const eventBus = createEventBus();
 		const loader = new DefaultResourceLoader({
+			eventBus,
 			cwd: dir,
 			agentDir: dir,
 			settingsManager,
@@ -893,10 +916,10 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 		assert.equal(workingMessages.some((msg) => typeof msg === "string" && msg.includes("subagent_parallel (1/2 done)")), true);
 
 		// Background subagents mount widget even while parent is idle and unmount when finished
-		publishBackgroundSubagentJobs([
+		eventBus.emit(BACKGROUND_ACTIVITY, { source: "subagents", jobs: [
 			{
 				id: "sub_bg_live",
-				mode: "single",
+				mode: "single", automatic: false,
 				status: "running",
 				label: "scout: map tests",
 				startedAt: new Date().toISOString(),
@@ -909,13 +932,21 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 					},
 				],
 			},
-		]);
-		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), true);
-		const bgLines = widgets.get(ACTIVITY_WIDGET_KEY).render(100);
+		] });
+		assert.equal(widgets.has(BACKGROUND_WIDGET_KEY), true);
+		const bgLines = widgets.get(BACKGROUND_WIDGET_KEY).render(100);
 		assert.equal(bgLines.some((line: string) => line.includes("thinking: Scanning test suite")), true);
 
-		publishBackgroundSubagentJobs([]);
-		assert.equal(widgets.has(ACTIVITY_WIDGET_KEY), false);
+		assert.match(bgLines.join(" "), /Background .*no follow-up/);
+		await session.extensionRunner.emit({ type: "tool_execution_start", toolName: "wait_for_jobs",
+			toolCallId: "wait", args: { jobs: ["sub_bg_live"] } });
+		const waiting = widgets.get(BACKGROUND_WIDGET_KEY).render(100).join(" ");
+		assert.match(waiting, /Waiting .*scout: map tests/);
+		assert.doesNotMatch(waiting, /Background|Monitoring|Job completion/);
+		await session.extensionRunner.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
+		assert.match(widgets.get(BACKGROUND_WIDGET_KEY).render(100)[0], /Background/);
+		eventBus.emit(BACKGROUND_ACTIVITY, { source: "subagents", jobs: [] });
+		assert.equal(widgets.has(BACKGROUND_WIDGET_KEY), false);
 		assert.deepEqual(errors, []);
 	} finally {
 		if (session) {
@@ -927,7 +958,6 @@ test("real SDK: live subagent tool_execution_update, background subagent snapsho
 			widget?.dispose?.();
 		}
 		widgets.clear();
-		resetActivityStateForTests();
 		globalThis.fetch = origFetch;
 		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
 		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
@@ -1109,7 +1139,6 @@ test("pure helpers: codemode nested call tree, completion summaries, failures, a
 });
 
 test("real SDK: built-in QuickJS codemode streams live nested call activity and post-tool model wait", { timeout: 30000 }, async () => {
-	resetActivityStateForTests();
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-codemode-")));
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
 	const previousActivityEnv = process.env.PI_ACTIVITY_VIEW;
@@ -1305,7 +1334,6 @@ test("real SDK: built-in QuickJS codemode streams live nested call activity and 
 			widget?.dispose?.();
 		}
 		widgets.clear();
-		resetActivityStateForTests();
 		globalThis.fetch = origFetch;
 		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
 		else process.env.PI_SUBAGENT_DEPTH = previousDepth;
@@ -1541,7 +1569,6 @@ test("pure helpers: extractCodemodeCalls preserves resolved parallel /? IDs and 
 });
 
 test("real SDK: out-of-order nested starts, empty parentToolCallId, reused toolCallId archiving, and live /activity labels toggling", { timeout: 20000 }, async () => {
-	resetActivityStateForTests();
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-activity-view-races-")));
 	writeFileSync(join(dir, "sample.txt"), "hello\n");
 	const previousDepth = process.env.PI_SUBAGENT_DEPTH;
@@ -1611,7 +1638,9 @@ test("real SDK: out-of-order nested starts, empty parentToolCallId, reused toolC
 			{ compaction: { enabled: false }, retry: { enabled: false } },
 			{ projectTrusted: true },
 		);
+		const eventBus = createEventBus();
 		const loader = new DefaultResourceLoader({
+			eventBus,
 			cwd: dir,
 			agentDir: dir,
 			settingsManager,
@@ -1784,7 +1813,6 @@ test("real SDK: out-of-order nested starts, empty parentToolCallId, reused toolC
 			widget?.dispose?.();
 		}
 		widgets.clear();
-		resetActivityStateForTests();
 		globalThis.fetch = origFetch;
 		if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
 		else process.env.PI_SUBAGENT_DEPTH = previousDepth;

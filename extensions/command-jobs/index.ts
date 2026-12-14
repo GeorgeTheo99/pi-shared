@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { BACKGROUND_ACTIVITY, type BackgroundActivity } from "../_shared/activity-state.ts";
 import { commandLogs, getCommandRunner, shutdownCommandRunner } from "../_shared/command-job-runner.ts";
 import { COMMAND_TERMINAL, type CommandRecord } from "../_shared/command-job-store.ts";
 import { createJobWaker, markJobObserved } from "../_shared/job-wake.ts";
@@ -41,8 +42,19 @@ function observeTerminal(record: CommandRecord) {
 
 export default function commandJobs(pi: ExtensionAPI) {
 	const waker = createJobWaker(pi);
-	const wakeOnFinish = (id: string) => {
-		void getCommandRunner().completion(id).then((record) => {
+	const trackCommand = (start: CommandRecord, automatic: boolean) => {
+		const publish = (status: string) => {
+			if (!waker.enabled) return;
+			pi.events.emit(BACKGROUND_ACTIVITY, {
+				source: "command",
+				job: { id: start.id, mode: "command", label: start.label, startedAt: new Date(start.createdAt).toISOString(),
+					automatic, status, children: [] },
+			} satisfies BackgroundActivity);
+		};
+		publish(start.status);
+		void getCommandRunner().completion(start.id).then((record) => {
+			publish(record && COMMAND_TERMINAL.has(record.status) ? record.status : "lost");
+			if (!automatic) return;
 			// The requester already knows about its own cancellation.
 			if (!record || !COMMAND_TERMINAL.has(record.status) || (record.status === "canceled" && record.cancelRequested)) return;
 			const exit = record.exitCode === undefined || record.exitCode === null ? "no exit code" : `exit ${record.exitCode}`;
@@ -51,7 +63,7 @@ export default function commandJobs(pi: ExtensionAPI) {
 				summary: `${record.label} (${exit}${record.reason ? `; ${record.reason}` : ""})`,
 				inspect: `command_status({id:"${record.id}"}) and command_logs({id:"${record.id}"})`,
 			});
-		}, () => undefined);
+		}, () => publish("lost"));
 	};
 	pi.registerTool(structuredTool(operationTool(defineTool({
 		name: "command_start",
@@ -87,7 +99,7 @@ export default function commandJobs(pi: ExtensionAPI) {
 			if (args.notify_on_complete && !waker.enabled) {
 				return evidence(record, "notify_on_complete is unavailable in this session (non-interactive or delegated); use wait_for_jobs before relying on the outcome.");
 			}
-			if (args.notify_on_complete) wakeOnFinish(record.id);
+			if (waker.enabled) trackCommand(record, Boolean(args.notify_on_complete));
 			return evidence(record);
 		},
 	})), Type.Object({ job: commandSchema }, { additionalProperties: false }), result => ({ data: { job: result.details } })));

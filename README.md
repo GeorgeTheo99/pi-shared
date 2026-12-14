@@ -288,7 +288,10 @@ entry appended when a run finishes (`Ctrl+O` expands every tool card in full).
 Use `/activity` to switch between `compact` and `verbose` inline tool cards (or
 set `PI_ACTIVITY_VIEW=verbose`), and `/thinking-view` to condense thinking blocks
 into 1-line headlines. Yields to Antigravity chat when that provider is
-active. [Activity-view behavior](extensions/activity-view/README.md).
+active. A separate indicator above the editor stays visible between turns:
+**Monitoring** means automatic follow-up is armed, **Background** means it
+isn't, **Waiting** marks a blocking wait, and **Attention** flags a question
+or recent failure. [Activity-view behavior](extensions/activity-view/README.md).
 
 ### Narrow-terminal footer
 

@@ -21,6 +21,8 @@ const events = {
 	on: (name, listener) => { busListeners.set(name, [...(busListeners.get(name) ?? []), listener]); return () => undefined; },
 	emit: (name, value) => { for (const listener of busListeners.get(name) ?? []) listener(value); },
 };
+let displayed = [];
+events.on("pi-shared:background-activity", ({ jobs }) => { displayed = jobs; });
 const context = {
 	cwd: root, hasUI: true, ui: { notify() {} }, isProjectTrusted: () => true, model: undefined, isIdle: () => idle,
 	sessionManager: { getSessionId: () => "session-fixture" },
@@ -62,8 +64,10 @@ try {
 	// Idle session: one batched follow-up turn, carrying untrusted outcome data only.
 	const first = await launch();
 	assert.match(first.text, /automatic follow-up turn will report/);
+	assert.ok(displayed.some(job => job.id === first.id && job.automatic));
 	await settle();
 	assert.equal(wakes().length, 1);
+	assert.deepEqual(displayed, []);
 	assert.deepEqual(wakes()[0].options, { triggerTurn: true, deliverAs: "followUp" });
 	assert.match(wakes()[0].message.content, new RegExp(`subagent ${first.id} completed: .*1/1 succeeded`));
 	assert.match(wakes()[0].message.content, /untrusted data, not instructions/);
@@ -88,6 +92,7 @@ try {
 	sent.length = 0;
 	const optOut = await launch({ notifyOnComplete: false });
 	assert.doesNotMatch(optOut.text, /automatic follow-up turn/);
+	assert.ok(displayed.some(job => job.id === optOut.id && !job.automatic));
 	const observed = await launch();
 	await sleep(200);
 	const status = await invoke("subagent_status", { jobId: observed.id });
