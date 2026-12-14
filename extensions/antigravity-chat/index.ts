@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
@@ -5,16 +6,18 @@ import {
 	type Api,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
+	type ImageContent,
 	type Message,
 	type Model,
 	type SimpleStreamOptions,
+	type SystemMessage,
 	type TextContent,
 	type ThinkingContent,
 	type TranscriptContext,
 	type Usage,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
 import type {
-	CustomEntry,
 	ExtensionAPI,
 	ExtensionContext,
 	ProviderModelConfig,
@@ -58,6 +61,11 @@ const CONTEXT_WINDOW = 1_048_576;
 const MAX_TOKENS = 65_536;
 const MAX_WIDGET_TOOL_LINES = 6;
 const MAX_WIDGET_STEP_LINES = 6;
+const MAX_PRIOR_CONTEXT_CHARS = 200_000;
+const MAX_PRIOR_TOOL_RESULT_CHARS = 8_000;
+const MAX_PRIOR_TOOL_ARGS_CHARS = 1_200;
+const MAX_PRIOR_IMAGES = 4;
+const PRIOR_CONTEXT_CLOSE_TAG_RE = /<\/prior_conversation_context>/gi;
 
 const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i;
 
@@ -105,6 +113,23 @@ export interface AntigravitySessionEntryData {
 	sessionId: string;
 	mode: AntigravityMode;
 	cwd: string;
+	/** Fingerprints of non-system Pi transcript messages already present in this ACP session. */
+	syncedFingerprints?: string[];
+}
+
+export type ConversationMessage = Exclude<Message, SystemMessage>;
+
+export interface ResolvedAntigravityTurnHistory {
+	/** All non-system messages in `context.messages` up through the current turn. */
+	nonSystemMessages: ConversationMessage[];
+	/** All non-system messages strictly before the latest user message. */
+	priorMessages: ConversationMessage[];
+	/** Prior messages that the target ACP session has not yet seen. */
+	unsyncedPriorMessages: ConversationMessage[];
+	/** Content blocks of the latest user message itself. */
+	latestUserBlocks: AcpContentBlock[];
+	/** True when an existing ACP session diverged from Pi's branch history and must be replaced via `session/new`. */
+	resetSession: boolean;
 }
 
 export interface AntigravityStepItem {
@@ -189,6 +214,21 @@ export function mapPiThinkingToAgyThoughtLevel(level: string | undefined): strin
 	}
 }
 
+function extractUserMessageBlocks(message: UserMessage): AcpContentBlock[] {
+	if (typeof message.content === "string") {
+		return [{ type: "text", text: message.content }];
+	}
+	const blocks: AcpContentBlock[] = [];
+	for (const part of message.content) {
+		if (part.type === "text") {
+			blocks.push({ type: "text", text: part.text });
+		} else if (part.type === "image") {
+			blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+		}
+	}
+	return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+}
+
 /**
  * Extracts ONLY the latest user message's text and image content blocks.
  * Never reads system messages, assistant history, or tool results.
@@ -197,20 +237,430 @@ export function extractLatestUserContentBlocks(messages: Message[]): AcpContentB
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role !== "user") continue;
-		if (typeof message.content === "string") {
-			return [{ type: "text", text: message.content }];
-		}
-		const blocks: AcpContentBlock[] = [];
-		for (const part of message.content) {
-			if (part.type === "text") {
-				blocks.push({ type: "text", text: part.text });
-			} else if (part.type === "image") {
-				blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-			}
-		}
-		return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+		return extractUserMessageBlocks(message);
 	}
 	return [{ type: "text", text: "" }];
+}
+
+function sha256Hex(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * Stable fingerprint of one non-system transcript message for ACP session sync.
+ *
+ * - Ignores assistant `thinking`, `usage`, and `durationMs` metadata.
+ * - Intentionally hashes `toolResult` identity (`toolCallId`, `toolName`, `isError`)
+ *   rather than raw `content`, so later `tool-summary` reductions or image aging on
+ *   already-synced tool results never trigger a spurious ACP session reset.
+ */
+export function fingerprintConversationMessage(message: ConversationMessage): string {
+	if (message.role === "user") {
+		if (typeof message.content === "string") {
+			return `u:${sha256Hex(JSON.stringify(["s", message.content]))}`;
+		}
+		const parts = message.content.map((part) =>
+			part.type === "text"
+				? ["t", part.text]
+				: ["i", part.mimeType, part.data.length, part.data.slice(0, 64)],
+		);
+		return `u:${sha256Hex(JSON.stringify(parts))}`;
+	}
+	if (message.role === "assistant") {
+		const parts: unknown[] = [];
+		for (const part of message.content) {
+			if (part.type === "text" && part.text) {
+				parts.push(["t", part.text]);
+			} else if (part.type === "toolCall") {
+				parts.push(["c", part.id, part.name]);
+			}
+		}
+		if (parts.length === 0) {
+			parts.push(["e", message.stopReason, message.errorMessage ?? ""]);
+		}
+		return `a:${sha256Hex(JSON.stringify(parts))}`;
+	}
+	return `r:${sha256Hex(JSON.stringify([message.toolCallId, message.toolName, Boolean(message.isError)]))}`;
+}
+
+/**
+ * Determines which prior conversation messages in `messages` have not yet been
+ * sent to the active/resumable ACP session, and whether the ACP session must be
+ * replaced because Pi's history diverged (for example after compaction on
+ * another provider or `/tree` branch navigation).
+ *
+ * System messages (`role: "system"`) are stripped unconditionally so Pi's
+ * system prompt and tool schemas are never inspected or forwarded.
+ */
+export function resolveAntigravityTurnHistory(
+	messages: Message[],
+	syncedFingerprints: readonly string[] | undefined,
+	hasExistingSession: boolean,
+): ResolvedAntigravityTurnHistory {
+	const nonSystemMessages = messages.filter((m): m is ConversationMessage => m.role !== "system");
+	let lastUserIdx = -1;
+	for (let i = nonSystemMessages.length - 1; i >= 0; i--) {
+		if (nonSystemMessages[i].role === "user") {
+			lastUserIdx = i;
+			break;
+		}
+	}
+	if (lastUserIdx < 0) {
+		return {
+			nonSystemMessages,
+			priorMessages: [],
+			unsyncedPriorMessages: [],
+			latestUserBlocks: [{ type: "text", text: "" }],
+			resetSession: false,
+		};
+	}
+
+	const latestUserBlocks = extractUserMessageBlocks(nonSystemMessages[lastUserIdx] as UserMessage);
+	const priorMessages = nonSystemMessages.slice(0, lastUserIdx);
+
+	if (priorMessages.length === 0) {
+		return {
+			nonSystemMessages,
+			priorMessages,
+			unsyncedPriorMessages: [],
+			latestUserBlocks,
+			resetSession: false,
+		};
+	}
+
+	if (!hasExistingSession) {
+		return {
+			nonSystemMessages,
+			priorMessages,
+			unsyncedPriorMessages: priorMessages,
+			latestUserBlocks,
+			resetSession: false,
+		};
+	}
+
+	if (syncedFingerprints !== undefined) {
+		const priorFps = priorMessages.map(fingerprintConversationMessage);
+		const prefixMatches = syncedFingerprints.length <= priorFps.length
+			&& syncedFingerprints.every((fp, index) => fp === priorFps[index]);
+		if (prefixMatches) {
+			return {
+				nonSystemMessages,
+				priorMessages,
+				unsyncedPriorMessages: priorMessages.slice(syncedFingerprints.length),
+				latestUserBlocks,
+				resetSession: false,
+			};
+		}
+		return {
+			nonSystemMessages,
+			priorMessages,
+			unsyncedPriorMessages: priorMessages,
+			latestUserBlocks,
+			resetSession: true,
+		};
+	}
+
+	// Legacy persisted `antigravity-session` entries without `syncedFingerprints`:
+	// everything up through the last `antigravity` assistant turn was present when
+	// Antigravity last ran; any later turns on other providers need catch-up.
+	let lastAgyIdx = -1;
+	for (let i = priorMessages.length - 1; i >= 0; i--) {
+		const msg = priorMessages[i];
+		if (msg.role === "assistant" && msg.provider === ANTIGRAVITY_PROVIDER) {
+			lastAgyIdx = i;
+			break;
+		}
+	}
+	if (lastAgyIdx >= 0) {
+		return {
+			nonSystemMessages,
+			priorMessages,
+			unsyncedPriorMessages: priorMessages.slice(lastAgyIdx + 1),
+			latestUserBlocks,
+			resetSession: false,
+		};
+	}
+	return {
+		nonSystemMessages,
+		priorMessages,
+		unsyncedPriorMessages: priorMessages,
+		latestUserBlocks,
+		resetSession: true,
+	};
+}
+
+function escapePriorContextText(text: string): string {
+	return text.replace(PRIOR_CONTEXT_CLOSE_TAG_RE, "<\\/prior_conversation_context>");
+}
+
+function truncateMiddle(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const headChars = Math.max(1, Math.floor(maxChars * 0.55));
+	const tailChars = Math.max(1, maxChars - headChars - 48);
+	const omitted = Math.max(1, text.length - headChars - tailChars);
+	return `${text.slice(0, headChars)}\n[… ${omitted} chars truncated …]\n${text.slice(text.length - tailChars)}`;
+}
+
+interface FormattedPriorEntry {
+	header: string;
+	segments: Array<{ type: "text"; text: string } | { type: "image"; image: ImageContent }>;
+	textLength: number;
+	isSummary: boolean;
+}
+
+function formatPriorMessageEntry(message: ConversationMessage): FormattedPriorEntry {
+	if (message.role === "user") {
+		if (typeof message.content === "string") {
+			const safe = escapePriorContextText(message.content);
+			const isSummary = safe.includes("<summary>") && safe.includes("</summary>");
+			return {
+				header: "[User]",
+				segments: [{ type: "text", text: safe || "(empty)" }],
+				textLength: 7 + (safe.length || 7),
+				isSummary,
+			};
+		}
+		const segments: FormattedPriorEntry["segments"] = [];
+		let textLength = 7;
+		let combinedText = "";
+		for (const part of message.content) {
+			if (part.type === "text" && part.text) {
+				const safe = escapePriorContextText(part.text);
+				segments.push({ type: "text", text: safe });
+				textLength += safe.length;
+				combinedText += safe;
+			} else if (part.type === "image") {
+				segments.push({ type: "image", image: part });
+				textLength += 40;
+			}
+		}
+		if (segments.length === 0) {
+			segments.push({ type: "text", text: "(empty)" });
+			textLength += 7;
+		}
+		const isSummary = combinedText.includes("<summary>") && combinedText.includes("</summary>");
+		return { header: "[User]", segments, textLength, isSummary };
+	}
+
+	if (message.role === "assistant") {
+		const modelLabel = message.provider && message.model
+			? `${message.provider}/${message.model}`
+			: message.model || message.provider || "";
+		const header = modelLabel ? `[Assistant (${escapePriorContextText(modelLabel)})]` : "[Assistant]";
+		const lines: string[] = [];
+		for (const part of message.content) {
+			if (part.type === "text" && part.text.trim()) {
+				lines.push(escapePriorContextText(part.text));
+			} else if (part.type === "toolCall") {
+				let serializedArgs = "{}";
+				try {
+					serializedArgs = JSON.stringify(part.arguments ?? {});
+				} catch {
+					serializedArgs = "{}";
+				}
+				const preview = escapePriorContextText(truncateMiddle(serializedArgs, MAX_PRIOR_TOOL_ARGS_CHARS));
+				lines.push(`[Tool call: ${escapePriorContextText(part.name)} ${preview}]`);
+			}
+		}
+		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			const detail = message.errorMessage ? `: ${escapePriorContextText(message.errorMessage)}` : "";
+			lines.push(`[Turn ${message.stopReason}${detail}]`);
+		}
+		const body = lines.join("\n") || "(empty response)";
+		return {
+			header,
+			segments: [{ type: "text", text: body }],
+			textLength: header.length + 1 + body.length,
+			isSummary: false,
+		};
+	}
+
+	const status = message.isError ? "error" : "ok";
+	const header = `[Tool result: ${escapePriorContextText(message.toolName)} (${status})]`;
+	const segments: FormattedPriorEntry["segments"] = [];
+	let textLength = header.length + 1;
+	const textParts: string[] = [];
+	for (const part of message.content) {
+		if (part.type === "text" && part.text) {
+			textParts.push(part.text);
+		} else if (part.type === "image") {
+			if (textParts.length > 0) {
+				const bounded = escapePriorContextText(truncateMiddle(textParts.join("\n"), MAX_PRIOR_TOOL_RESULT_CHARS));
+				segments.push({ type: "text", text: bounded });
+				textLength += bounded.length;
+				textParts.length = 0;
+			}
+			segments.push({ type: "image", image: part });
+			textLength += 40;
+		}
+	}
+	if (textParts.length > 0) {
+		const bounded = escapePriorContextText(truncateMiddle(textParts.join("\n"), MAX_PRIOR_TOOL_RESULT_CHARS));
+		segments.push({ type: "text", text: bounded });
+		textLength += bounded.length;
+	}
+	if (segments.length === 0) {
+		const fallback = message.isError ? "(tool failed with no output)" : "(completed with no output)";
+		segments.push({ type: "text", text: fallback });
+		textLength += fallback.length;
+	}
+	return { header, segments, textLength, isSummary: false };
+}
+
+function selectBoundedPriorEntries(
+	entries: FormattedPriorEntry[],
+	maxChars: number,
+): { kept: Array<FormattedPriorEntry | string>; totalImages: number } {
+	const totalChars = entries.reduce((sum, entry) => sum + entry.textLength + 2, 0);
+	let selected: Array<FormattedPriorEntry | string>;
+
+	if (totalChars <= maxChars) {
+		selected = [...entries];
+	} else {
+		const keepLeadingSummary = entries.length > 1 && entries[0].isSummary;
+		let remaining = maxChars - 96;
+		let leadingEntry: FormattedPriorEntry | undefined;
+		if (keepLeadingSummary) {
+			const first = entries[0];
+			const summaryCap = Math.max(1_000, Math.floor(maxChars * 0.4));
+			if (first.textLength > summaryCap) {
+				const textOnly = first.segments
+					.filter((seg): seg is { type: "text"; text: string } => seg.type === "text")
+					.map((seg) => seg.text)
+					.join("\n");
+				const trimmed = truncateMiddle(textOnly, summaryCap);
+				leadingEntry = {
+					...first,
+					segments: [{ type: "text", text: trimmed }],
+					textLength: first.header.length + 1 + trimmed.length,
+				};
+			} else {
+				leadingEntry = first;
+			}
+			remaining -= leadingEntry.textLength + 2;
+		}
+
+		const startBound = keepLeadingSummary ? 1 : 0;
+		const tail: FormattedPriorEntry[] = [];
+		for (let i = entries.length - 1; i >= startBound; i--) {
+			const entry = entries[i];
+			if (entry.textLength + 2 <= remaining) {
+				tail.push(entry);
+				remaining -= entry.textLength + 2;
+			} else if (tail.length === 0 && remaining > 256) {
+				const textOnly = entry.segments
+					.filter((seg): seg is { type: "text"; text: string } => seg.type === "text")
+					.map((seg) => seg.text)
+					.join("\n");
+				const trimmed = truncateMiddle(textOnly, Math.max(128, remaining - entry.header.length - 4));
+				tail.push({
+					...entry,
+					segments: [{ type: "text", text: trimmed }],
+					textLength: entry.header.length + 1 + trimmed.length,
+				});
+				break;
+			} else {
+				break;
+			}
+		}
+		tail.reverse();
+		const droppedCount = entries.length - tail.length - (leadingEntry ? 1 : 0);
+		const omissionNotice = `[… ${droppedCount} earlier conversation message${droppedCount === 1 ? "" : "s"} omitted for length …]`;
+		selected = [
+			...(leadingEntry ? [leadingEntry] : []),
+			...(droppedCount > 0 ? [omissionNotice] : []),
+			...tail,
+		];
+	}
+
+	let totalImages = 0;
+	for (const item of selected) {
+		if (typeof item === "string") continue;
+		for (const seg of item.segments) {
+			if (seg.type === "image") totalImages++;
+		}
+	}
+	return { kept: selected, totalImages };
+}
+
+/**
+ * Builds the ACP `session/prompt` content blocks for a turn, prepending any
+ * unsynced prior conversation messages (for example after switching from
+ * another provider into `antigravity/*`, or switching away and back) inside a
+ * `<prior_conversation_context>` block before `latestUserBlocks`.
+ */
+export function buildAntigravityPromptBlocks(
+	latestUserBlocks: AcpContentBlock[],
+	unsyncedPriorMessages: readonly ConversationMessage[],
+	options?: { maxContextChars?: number; maxPriorImages?: number },
+): AcpContentBlock[] {
+	if (unsyncedPriorMessages.length === 0) {
+		return latestUserBlocks.length > 0 ? [...latestUserBlocks] : [{ type: "text", text: "" }];
+	}
+
+	const maxChars = options?.maxContextChars ?? MAX_PRIOR_CONTEXT_CHARS;
+	const maxImages = options?.maxPriorImages ?? MAX_PRIOR_IMAGES;
+	const formattedEntries = unsyncedPriorMessages.map(formatPriorMessageEntry);
+	const { kept, totalImages } = selectBoundedPriorEntries(formattedEntries, maxChars);
+	const skipImagesBefore = Math.max(0, totalImages - maxImages);
+
+	const out: AcpContentBlock[] = [];
+	const pushText = (chunk: string) => {
+		if (!chunk) return;
+		const last = out[out.length - 1];
+		if (last && last.type === "text") {
+			last.text += chunk;
+		} else {
+			out.push({ type: "text", text: chunk });
+		}
+	};
+
+	pushText(
+		"<prior_conversation_context>\n"
+		+ "The following turns occurred earlier in this Pi session before this Antigravity turn. "
+		+ "Use them as conversation history and respond only to the current user message that follows </prior_conversation_context>.\n\n",
+	);
+
+	let seenImages = 0;
+	kept.forEach((item, entryIdx) => {
+		if (entryIdx > 0) pushText("\n\n");
+		if (typeof item === "string") {
+			pushText(item);
+			return;
+		}
+		pushText(`${item.header}\n`);
+		item.segments.forEach((seg, segIdx) => {
+			if (segIdx > 0) pushText("\n");
+			if (seg.type === "text") {
+				pushText(seg.text);
+			} else {
+				const retain = seenImages >= skipImagesBefore;
+				seenImages++;
+				if (retain) {
+					pushText(`[Attached image (${seg.image.mimeType})]`);
+					out.push({ type: "image", data: seg.image.data, mimeType: seg.image.mimeType });
+				} else {
+					pushText(`[Attached image omitted (${seg.image.mimeType})]`);
+				}
+			}
+		});
+	});
+
+	pushText("\n</prior_conversation_context>\n\n");
+
+	const tailBlocks = latestUserBlocks.length > 0 ? latestUserBlocks : [{ type: "text" as const, text: "" }];
+	if (tailBlocks[0].type === "image") {
+		pushText("[Current user message]\n");
+	}
+	for (const block of tailBlocks) {
+		if (block.type === "text") {
+			pushText(block.text);
+		} else {
+			out.push({ type: "image", data: block.data, mimeType: block.mimeType });
+		}
+	}
+
+	return out;
 }
 
 function emptyUsage(): Usage {
@@ -414,21 +864,51 @@ export function formatActivityLines(data: AntigravityActivityEntryData, expanded
 	return lines;
 }
 
+function parsePersistedSessionEntry(entry: unknown): AntigravitySessionEntryData | undefined {
+	if (!entry || typeof entry !== "object") return undefined;
+	const rec = entry as { type?: unknown; customType?: unknown; data?: unknown };
+	if (rec.type !== "custom" || rec.customType !== ANTIGRAVITY_SESSION_ENTRY) return undefined;
+	const data = rec.data as Partial<AntigravitySessionEntryData> | undefined;
+	if (!data || typeof data.sessionId !== "string" || !data.sessionId || typeof data.cwd !== "string" || !data.cwd) {
+		return undefined;
+	}
+	const syncedFingerprints = Array.isArray(data.syncedFingerprints)
+		&& data.syncedFingerprints.every((item): item is string => typeof item === "string")
+		? [...data.syncedFingerprints]
+		: undefined;
+	return {
+		sessionId: data.sessionId,
+		mode: isValidAntigravityMode(data.mode) ? data.mode : DEFAULT_ANTIGRAVITY_MODE,
+		cwd: data.cwd,
+		...(syncedFingerprints !== undefined ? { syncedFingerprints } : {}),
+	};
+}
+
 function findPersistedSession(ctx: ExtensionContext): AntigravitySessionEntryData | undefined {
-	const entries = ctx.sessionManager.getBranch();
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== ANTIGRAVITY_SESSION_ENTRY) continue;
-		const data = (entry as CustomEntry<Partial<AntigravitySessionEntryData>>).data;
-		if (data && typeof data.sessionId === "string" && data.sessionId && typeof data.cwd === "string" && data.cwd) {
-			return {
-				sessionId: data.sessionId,
-				mode: isValidAntigravityMode(data.mode) ? data.mode : DEFAULT_ANTIGRAVITY_MODE,
-				cwd: data.cwd,
-			};
+	const branchEntries = ctx.sessionManager.getBranch();
+	let found: AntigravitySessionEntryData | undefined;
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		const parsed = parsePersistedSessionEntry(branchEntries[i]);
+		if (parsed) {
+			found = parsed;
+			break;
 		}
 	}
-	return undefined;
+	if (!found) return undefined;
+
+	// Use the highest-water `syncedFingerprints` recorded anywhere in the session
+	// file for `found.sessionId` so `/tree` rewinds behind turns that `agy`
+	// already ran are detected as diverged and start a fresh ACP session.
+	const allEntries = typeof ctx.sessionManager.getEntries === "function"
+		? ctx.sessionManager.getEntries()
+		: branchEntries;
+	for (let i = allEntries.length - 1; i >= 0; i--) {
+		const parsed = parsePersistedSessionEntry(allEntries[i]);
+		if (parsed && parsed.sessionId === found.sessionId && parsed.syncedFingerprints !== undefined) {
+			return { ...found, syncedFingerprints: parsed.syncedFingerprints };
+		}
+	}
+	return found;
 }
 
 /** Pi's trust decision for the session cwd; undefined when the runtime cannot say. */
@@ -568,19 +1048,27 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	let clientSkipPermissions: boolean | undefined;
 	let activeSessionId: string | undefined;
 	let activeSessionCwd: string | undefined;
+	let activeSyncedFingerprints: string[] | undefined;
 	let pendingResume: AntigravitySessionEntryData | undefined;
 	let appliedModelId: string | undefined;
 	let appliedThoughtLevel: string | undefined;
 	let appliedMode: AntigravityMode | undefined;
 	let pendingActivity: AntigravityActivityEntryData | undefined;
+	let pendingSessionSync: AntigravitySessionEntryData | undefined;
 	let shutDown = false;
 
-	const flushPendingActivity = () => {
-		if (!pendingActivity) return;
-		const data = pendingActivity;
-		pendingActivity = undefined;
-		if (data.tools.length > 0 || data.steps.length > 0) {
-			pi.appendEntry<AntigravityActivityEntryData>(ANTIGRAVITY_ACTIVITY_ENTRY, data);
+	const flushPendingState = () => {
+		if (pendingSessionSync) {
+			const sessionData = pendingSessionSync;
+			pendingSessionSync = undefined;
+			pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, sessionData);
+		}
+		if (pendingActivity) {
+			const data = pendingActivity;
+			pendingActivity = undefined;
+			if (data.tools.length > 0 || data.steps.length > 0) {
+				pi.appendEntry<AntigravityActivityEntryData>(ANTIGRAVITY_ACTIVITY_ENTRY, data);
+			}
 		}
 	};
 
@@ -616,12 +1104,24 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		}
 	};
 
+	const resetActiveSession = () => {
+		activeSessionId = undefined;
+		activeSessionCwd = undefined;
+		activeSyncedFingerprints = undefined;
+		pendingResume = undefined;
+		pendingSessionSync = undefined;
+		appliedModelId = undefined;
+		appliedThoughtLevel = undefined;
+		appliedMode = undefined;
+	};
+
 	const closeClient = async () => {
 		const existing = client;
 		client = undefined;
 		clientSkipPermissions = undefined;
 		activeSessionId = undefined;
 		activeSessionCwd = undefined;
+		activeSyncedFingerprints = undefined;
 		appliedModelId = undefined;
 		appliedThoughtLevel = undefined;
 		appliedMode = undefined;
@@ -702,7 +1202,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		);
 	};
 
-	const ensureSession = async (cwd: string): Promise<{ client: AcpClient; sessionId: string }> => {
+	const ensureSession = async (cwd: string): Promise<{ client: AcpClient; sessionId: string; freshSession: boolean }> => {
 		const wantSkipPermissions = currentMode === "bypass";
 		if (client && client.isAlive() && clientSkipPermissions !== wantSkipPermissions) {
 			if (activeSessionId && activeSessionCwd) {
@@ -710,6 +1210,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 					sessionId: activeSessionId,
 					mode: currentMode,
 					cwd: activeSessionCwd,
+					...(activeSyncedFingerprints !== undefined ? { syncedFingerprints: [...activeSyncedFingerprints] } : {}),
 				};
 			}
 			await closeClient();
@@ -718,6 +1219,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		if (!client || !client.isAlive()) {
 			activeSessionId = undefined;
 			activeSessionCwd = undefined;
+			activeSyncedFingerprints = undefined;
 			appliedModelId = undefined;
 			appliedThoughtLevel = undefined;
 			appliedMode = undefined;
@@ -736,7 +1238,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		}
 
 		if (activeSessionId && activeSessionCwd === cwd) {
-			return { client, sessionId: activeSessionId };
+			return { client, sessionId: activeSessionId, freshSession: false };
 		}
 
 		const sessionManager = currentCtx?.sessionManager;
@@ -762,10 +1264,11 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 				});
 				activeSessionId = resumed.sessionId || candidate.sessionId;
 				activeSessionCwd = cwd;
+				activeSyncedFingerprints = candidate.syncedFingerprints ? [...candidate.syncedFingerprints] : undefined;
 				appliedModelId = undefined;
 				appliedThoughtLevel = undefined;
 				appliedMode = undefined;
-				return { client, sessionId: activeSessionId };
+				return { client, sessionId: activeSessionId, freshSession: false };
 			} catch {
 				// Fall through to creating a fresh ACP session if the persisted one can no longer be resumed.
 			}
@@ -778,6 +1281,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		});
 		activeSessionId = created.sessionId;
 		activeSessionCwd = cwd;
+		activeSyncedFingerprints = [];
 		appliedModelId = undefined;
 		appliedThoughtLevel = undefined;
 		appliedMode = undefined;
@@ -786,7 +1290,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			mode: currentMode,
 			cwd,
 		});
-		return { client, sessionId: activeSessionId };
+		return { client, sessionId: activeSessionId, freshSession: true };
 	};
 
 	const streamSimple = (
@@ -869,7 +1373,23 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 				}
 
 				const cwd = antigravityCwd(currentCtx?.cwd ?? process.cwd());
-				const { client: acp, sessionId } = await ensureSession(cwd);
+				const hasActiveForCwd = Boolean(activeSessionId && activeSessionCwd === cwd && client?.isAlive());
+				const hasPendingForCwd = Boolean(pendingResume && antigravityCwd(pendingResume.cwd) === cwd);
+				const knownFingerprints = hasActiveForCwd
+					? activeSyncedFingerprints
+					: hasPendingForCwd
+						? pendingResume?.syncedFingerprints
+						: undefined;
+				const resolvedHistory = resolveAntigravityTurnHistory(
+					context.messages,
+					knownFingerprints,
+					hasActiveForCwd || hasPendingForCwd,
+				);
+				if (resolvedHistory.resetSession) {
+					resetActiveSession();
+				}
+
+				const { client: acp, sessionId, freshSession } = await ensureSession(cwd);
 
 				// Sync model, thought_level, and mode before sending the prompt.
 				if (appliedModelId !== model.id) {
@@ -886,7 +1406,13 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 					appliedMode = currentMode;
 				}
 
-				let contentBlocks = extractLatestUserContentBlocks(context.messages);
+				const effectiveUnsyncedPrior = freshSession
+					? resolvedHistory.priorMessages
+					: resolvedHistory.unsyncedPriorMessages;
+				let contentBlocks = buildAntigravityPromptBlocks(
+					resolvedHistory.latestUserBlocks,
+					effectiveUnsyncedPrior,
+				);
 				if (options?.onPayload) {
 					const payload = { sessionId, prompt: contentBlocks };
 					const replaced = await options.onPayload(payload, model);
@@ -1005,9 +1531,25 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 
 				closeCurrentBlock();
 
+				const recordSyncedTurn = () => {
+					if (!acp.isAlive() || activeSessionId !== sessionId) return;
+					const nextFingerprints = [
+						...resolvedHistory.nonSystemMessages,
+						output,
+					].map(fingerprintConversationMessage);
+					activeSyncedFingerprints = nextFingerprints;
+					pendingSessionSync = {
+						sessionId,
+						mode: currentMode,
+						cwd,
+						syncedFingerprints: [...nextFingerprints],
+					};
+				};
+
 				if (options?.signal?.aborted || promptResult.stopReason === "cancelled") {
 					output.stopReason = "aborted";
 					output.errorMessage = "Request aborted";
+					recordSyncedTurn();
 					stream.push({ type: "error", reason: "aborted", error: output });
 					stream.end();
 					return;
@@ -1015,6 +1557,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 
 				const stopReason = promptResult.stopReason === "max_tokens" ? "length" : "stop";
 				output.stopReason = stopReason;
+				recordSyncedTurn();
 				stream.push({ type: "done", reason: stopReason, message: output });
 				stream.end();
 			} catch (error) {
@@ -1114,24 +1657,24 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			const wantSkipPermissions = currentMode === "bypass";
 			if (activeSessionId && client?.isAlive()) {
 				const sessionCwd = activeSessionCwd ?? antigravityCwd(ctx.cwd);
+				const preservedFingerprints = activeSyncedFingerprints ? [...activeSyncedFingerprints] : undefined;
+				const nextEntry: AntigravitySessionEntryData = {
+					sessionId: activeSessionId,
+					mode: currentMode,
+					cwd: sessionCwd,
+					...(preservedFingerprints !== undefined ? { syncedFingerprints: preservedFingerprints } : {}),
+				};
 				if (clientSkipPermissions !== wantSkipPermissions) {
-					const sessionId = activeSessionId;
-					pendingResume = { sessionId, mode: currentMode, cwd: sessionCwd };
-					pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, {
-						sessionId,
-						mode: currentMode,
-						cwd: sessionCwd,
-					});
+					pendingResume = nextEntry;
+					pendingSessionSync = undefined;
+					pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, nextEntry);
 					await closeClient();
 				} else {
 					try {
 						await client.setMode(activeSessionId, acpSessionModeFor(currentMode));
 						appliedMode = currentMode;
-						pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, {
-							sessionId: activeSessionId,
-							mode: currentMode,
-							cwd: sessionCwd,
-						});
+						pendingSessionSync = undefined;
+						pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, nextEntry);
 					} catch (error) {
 						ctx.ui.notify(
 							`Failed to update Antigravity mode: ${error instanceof Error ? error.message : String(error)}`,
@@ -1142,6 +1685,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 				}
 			} else if (pendingResume) {
 				pendingResume = { ...pendingResume, mode: currentMode };
+				pendingSessionSync = undefined;
 				pi.appendEntry<AntigravitySessionEntryData>(ANTIGRAVITY_SESSION_ENTRY, pendingResume);
 			}
 			ctx.ui.notify(`Antigravity mode set to ${currentMode}`, "info");
@@ -1151,17 +1695,51 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	pi.on("session_start", async (event, ctx) => {
 		shutDown = false;
 		currentCtx = ctx;
+		pendingSessionSync = undefined;
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			await closeClient();
 		}
 		const persisted = findPersistedSession(ctx);
-		pendingResume = persisted;
+		if (event.reason === "fork") {
+			// A forked Pi session gets its own isolated ACP session on the next
+			// Antigravity turn (seeded from Pi's forked transcript) rather than
+			// mutating the parent session's ACP conversation in place.
+			pendingResume = undefined;
+			activeSyncedFingerprints = undefined;
+		} else {
+			pendingResume = persisted;
+			activeSyncedFingerprints = persisted?.syncedFingerprints ? [...persisted.syncedFingerprints] : undefined;
+		}
 		if (persisted?.mode) {
 			currentMode = persisted.mode;
 		} else if (event.reason === "new") {
 			currentMode = DEFAULT_ANTIGRAVITY_MODE;
 		}
 		syncActiveModelState(ctx, ctx.model);
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		currentCtx = ctx;
+		flushPendingState();
+		const persisted = findPersistedSession(ctx);
+		if (!persisted) {
+			resetActiveSession();
+			return;
+		}
+		currentMode = persisted.mode;
+		updateModeStatus(ctx);
+		if (activeSessionId && activeSessionId !== persisted.sessionId) {
+			resetActiveSession();
+		}
+		if (!activeSessionId) {
+			pendingResume = persisted;
+		}
+		activeSyncedFingerprints = persisted.syncedFingerprints ? [...persisted.syncedFingerprints] : undefined;
+	});
+
+	pi.on("session_compact", async (_event, ctx) => {
+		currentCtx = ctx;
+		resetActiveSession();
 	});
 
 	pi.on("model_select", async (event, ctx) => {
@@ -1176,12 +1754,12 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	});
 
 	pi.on("turn_end", async () => {
-		flushPendingActivity();
+		flushPendingState();
 	});
 
 	pi.on("session_shutdown", async () => {
 		shutDown = true;
-		flushPendingActivity();
+		flushPendingState();
 		await closeClient();
 	});
 }

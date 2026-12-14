@@ -5,7 +5,7 @@ Uses Google's unmodified Antigravity CLI (`agy acp`) as an interactive chat prov
 ## Compliance and boundaries
 
 - Pi spawns `agy acp` unmodified over stdio JSON-RPC 2.0 and lets Antigravity own its own authentication, system prompt, tools, permissions, compaction, and agent loop.
-- Pi never sends Pi's system prompt, tool definitions, or conversation history to `agy`, and never executes tool calls on `agy`'s behalf. Each turn forwards only the latest user message (text and images); `session/new` adds only a short note naming the `pi-session` tools.
+- Pi never sends Pi's system prompt or tool definitions to `agy`, and never executes tool calls on `agy`'s behalf. Consecutive Antigravity turns forward only the latest user message (text and images); when switching into `antigravity/*` from another provider (or returning after turns on another provider, branch navigation, compaction, or a non-resumable ACP session), unsynced non-system conversation turns are prepended inside `<prior_conversation_context>` so `agy` retains the conversation history. `session/new` adds only a short note naming the `pi-session` tools.
 - When an `antigravity/*` model is active, Pi hides its own active tools (`pi.setActiveTools([])`) and cancels Pi-side compaction (`session_before_compact`), restoring Pi tools when you switch to another provider.
 
 ## Features

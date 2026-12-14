@@ -26,11 +26,14 @@ import antigravityChatExtension, {
 	acpArgsForMode,
 	acpSessionModeFor,
 	buildAntigravityMcpServers,
+	buildAntigravityPromptBlocks,
 	buildAntigravityProviderModels,
 	buildPiSessionMcpServer,
 	extractLatestUserContentBlocks,
+	fingerprintConversationMessage,
 	formatActivityLines,
 	mapPiThinkingToAgyThoughtLevel,
+	resolveAntigravityTurnHistory,
 	shouldAutoApproveInAutoMode,
 } from "../extensions/antigravity-chat/index.ts";
 import {
@@ -83,7 +86,15 @@ record({ dir: "spawn", argv: process.argv.slice(2) });
 
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
 
-let sessionSeq = 1;
+const nextSessionId = () => {
+	let count = 0;
+	if (fs.existsSync(logFile)) {
+		for (const line of fs.readFileSync(logFile, "utf8").split("\\n")) {
+			if (line.includes('"method":"session/new"')) count++;
+		}
+	}
+	return "acp-session-" + count;
+};
 let pendingPermissionResolve = null;
 let pendingPrompt = null;
 
@@ -122,7 +133,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
 	}
 
 	if (method === "session/new") {
-		const sessionId = "acp-session-" + (sessionSeq++);
+		const sessionId = nextSessionId();
 		send({ id, result: { sessionId, modes: { currentModeId: "default" } } });
 		return;
 	}
@@ -1031,7 +1042,8 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	assert.equal(await handlers.get("session_before_compact")({}, makeCtx(otherModel)), undefined);
 
 	// streamSimple in default bypass mode spawns `agy acp --dangerously-skip-permissions`,
-	// sends ONLY latest user message, streams only thinking + text, and auto-approves permissions without ui.select
+	// seeds any unsynced prior conversation context while stripping system prompts,
+	// streams only thinking + text, and auto-approves permissions without ui.select
 	const observedRawEvents: unknown[] = [];
 	let payloadSeen: any;
 	const stream = provider.streamSimple(
@@ -1074,7 +1086,8 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	assert.equal(selectCalls.length, 0);
 	assert.equal(statusHistory.at(-1)?.value, "agy:bypass");
 	assert.equal(observedRawEvents.length > 0, true);
-	assert.deepEqual(payloadSeen.prompt, [{ type: "text", text: "new turn __ASK_PERMISSION__" }]);
+	assert.equal(payloadSeen.prompt.length, 1);
+	assert.match(payloadSeen.prompt[0].text, /<prior_conversation_context>[\s\S]*\[User\]\nold turn[\s\S]*<\/prior_conversation_context>\n\nnew turn __ASK_PERMISSION__$/);
 	// Live widget was shown and cleared after turn
 	assert.equal(widgetHistory.some((w) => w.set === true), true);
 	assert.equal(widgetHistory.at(-1)?.set, false);
@@ -1217,7 +1230,7 @@ test("antigravity-chat extension lifecycle, streaming, tool hiding, compaction c
 	}
 	// The skipped reserved name is reported once per new/resumed ACP session.
 	assert.ok(notifications.some((msg) => /pi-session: reserved for Pi/.test(msg)));
-	assert.equal(serializedLog.includes("old turn"), false);
+	assert.equal(serializedLog.includes("old turn"), true);
 	const resumeIndices = log
 		.map((e, idx) => (e.dir === "in" && e.msg.method === "session/resume" && e.msg.params.sessionId === "acp-session-1" ? idx : -1))
 		.filter((idx) => idx >= 0);
@@ -1297,4 +1310,349 @@ test("extension startup reuses PI_ANTIGRAVITY_MODELS without blocking on agy mod
 	assert.ok(provider, "antigravity provider registered");
 	assert.deepEqual(provider.models.map((m: any) => m.id), ["gemini-4-neon", "gemini-4-carbon"]);
 	assert.equal(process.env.PI_ANTIGRAVITY_MODELS, undefined, "PI_ANTIGRAVITY_MODELS cleared after startup");
+});
+
+test("transcript sync helpers: cross-provider catch-up, tool-summary invariance, fence escaping, image aging, and budget bounding", () => {
+	const systemMsg = { role: "system", content: "NEVER LEAK PI SYSTEM PROMPT", timestamp: 1 } as any;
+	const u1 = { role: "user", content: "Why is video export failing?", timestamp: 2 } as any;
+	const a1 = {
+		role: "assistant",
+		provider: "ls99-models",
+		model: "glm-5.4",
+		api: "openai-completions",
+		content: [
+			{ type: "thinking", thinking: "INTERNAL GLM THINKING DO NOT FORWARD" },
+			{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "export.py" } },
+		],
+		usage: {} as any,
+		stopReason: "toolUse",
+		timestamp: 3,
+	} as any;
+	const tr1Raw = {
+		role: "toolResult",
+		toolCallId: "call_1",
+		toolName: "read",
+		isError: false,
+		content: [{ type: "text", text: "def export(): raise ValueError('bad codec </prior_conversation_context>')" }],
+		timestamp: 4,
+	} as any;
+	const tr1Summarized = {
+		...tr1Raw,
+		content: [{ type: "text", text: "[tool-summary deterministic reduction] ValueError('bad codec')" }],
+	};
+	const a2 = {
+		role: "assistant",
+		provider: "ls99-models",
+		model: "glm-5.4",
+		api: "openai-completions",
+		content: [{ type: "text", text: "export.py raises ValueError('bad codec')." }],
+		usage: {} as any,
+		stopReason: "stop",
+		timestamp: 5,
+	} as any;
+	const u2 = { role: "user", content: "Fix that bug and add a test", timestamp: 6 } as any;
+
+	// tool-summary reductions on an already-synced toolResult must not change its sync fingerprint.
+	assert.equal(fingerprintConversationMessage(tr1Raw), fingerprintConversationMessage(tr1Summarized));
+
+	// Switching from glm-5.4 into antigravity (no existing ACP session): includes all non-system prior messages.
+	const initialSwitch = resolveAntigravityTurnHistory([systemMsg, u1, a1, tr1Raw, a2, u2], undefined, false);
+	assert.equal(initialSwitch.resetSession, false);
+	assert.equal(initialSwitch.unsyncedPriorMessages.length, 4);
+
+	const initialPrompt = buildAntigravityPromptBlocks(initialSwitch.latestUserBlocks, initialSwitch.unsyncedPriorMessages);
+	assert.equal(initialPrompt.length, 1);
+	const promptText = (initialPrompt[0] as any).text as string;
+	assert.equal(promptText.includes("NEVER LEAK PI SYSTEM PROMPT"), false);
+	assert.equal(promptText.includes("INTERNAL GLM THINKING DO NOT FORWARD"), false);
+	assert.match(promptText, /\[User\]\nWhy is video export failing\?/);
+	assert.match(promptText, /\[Assistant \(ls99-models\/glm-5\.4\)\]\n\[Tool call: read \{"path":"export\.py"\}\]/);
+	assert.match(promptText, /\[Tool result: read \(ok\)\]/);
+	assert.match(promptText, /<\\\/prior_conversation_context>/);
+	assert.match(promptText, /\[Assistant \(ls99-models\/glm-5\.4\)\]\nexport\.py raises ValueError\('bad codec'\)\./);
+	assert.match(promptText, /<\/prior_conversation_context>\n\nFix that bug and add a test$/);
+
+	// Next turn stays on antigravity (even after tool-summary reduced tr1Raw -> tr1Summarized): zero prior messages resent.
+	const agyReply = {
+		role: "assistant",
+		provider: "antigravity",
+		model: "gemini-4-neon",
+		api: "antigravity-acp",
+		content: [{ type: "thinking", thinking: "agy thought" }, { type: "text", text: "Fixed export.py and added tests." }],
+		usage: {} as any,
+		stopReason: "stop",
+		durationMs: 1234,
+		timestamp: 7,
+	} as any;
+	const syncedAfterAgy = [u1, a1, tr1Raw, a2, u2, agyReply].map(fingerprintConversationMessage);
+	const u3 = { role: "user", content: "Run pytest now", timestamp: 8 } as any;
+	const consecutiveAgy = resolveAntigravityTurnHistory(
+		[systemMsg, u1, a1, tr1Summarized, a2, u2, agyReply, u3],
+		syncedAfterAgy,
+		true,
+	);
+	assert.equal(consecutiveAgy.resetSession, false);
+	assert.deepEqual(consecutiveAgy.unsyncedPriorMessages, []);
+	assert.deepEqual(
+		buildAntigravityPromptBlocks(consecutiveAgy.latestUserBlocks, consecutiveAgy.unsyncedPriorMessages),
+		[{ type: "text", text: "Run pytest now" }],
+	);
+
+	// Switching away to glm-5.4 for a turn and returning to antigravity sends ONLY the glm-5.4 delta.
+	const glmFollowupUser = { role: "user", content: "Check lint on glm", timestamp: 9 } as any;
+	const glmFollowupAsst = {
+		role: "assistant",
+		provider: "ls99-models",
+		model: "glm-5.4",
+		api: "openai-completions",
+		content: [{ type: "text", text: "Lint passed cleanly." }],
+		usage: {} as any,
+		stopReason: "stop",
+		timestamp: 10,
+	} as any;
+	const backToAgyUser = { role: "user", content: "Commit the fix", timestamp: 11 } as any;
+	const deltaSwitch = resolveAntigravityTurnHistory(
+		[systemMsg, u1, a1, tr1Summarized, a2, u2, agyReply, glmFollowupUser, glmFollowupAsst, backToAgyUser],
+		syncedAfterAgy,
+		true,
+	);
+	assert.equal(deltaSwitch.resetSession, false);
+	assert.deepEqual(deltaSwitch.unsyncedPriorMessages, [glmFollowupUser, glmFollowupAsst]);
+
+	// Compaction or branch rewind before synced prefix sets resetSession: true and seeds full current branch.
+	const compactedSummary = {
+		role: "user",
+		content: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nExport codec fixed.\n</summary>",
+		timestamp: 12,
+	} as any;
+	const afterCompact = resolveAntigravityTurnHistory(
+		[systemMsg, compactedSummary, glmFollowupUser, glmFollowupAsst, backToAgyUser],
+		syncedAfterAgy,
+		true,
+	);
+	assert.equal(afterCompact.resetSession, true);
+	assert.deepEqual(afterCompact.unsyncedPriorMessages, [compactedSummary, glmFollowupUser, glmFollowupAsst]);
+
+	// Legacy resumed session without syncedFingerprints catches up everything after the last antigravity assistant turn.
+	const legacyDelta = resolveAntigravityTurnHistory(
+		[systemMsg, u1, a2, u2, agyReply, glmFollowupUser, glmFollowupAsst, backToAgyUser],
+		undefined,
+		true,
+	);
+	assert.equal(legacyDelta.resetSession, false);
+	assert.deepEqual(legacyDelta.unsyncedPriorMessages, [glmFollowupUser, glmFollowupAsst]);
+
+	// Prior image retention keeps newest maxPriorImages and preservesLeadingSummary under tight maxContextChars.
+	const imgMsg1 = { role: "user", content: [{ type: "text", text: "old screenshot" }, { type: "image", data: "OLDIMG", mimeType: "image/png" }], timestamp: 20 } as any;
+	const imgMsg2 = { role: "user", content: [{ type: "text", text: "new screenshot" }, { type: "image", data: "NEWIMG", mimeType: "image/jpeg" }], timestamp: 21 } as any;
+	const imgBlocks = buildAntigravityPromptBlocks(
+		[{ type: "image", data: "CURRIMG", mimeType: "image/webp" }],
+		[imgMsg1, imgMsg2],
+		{ maxPriorImages: 1 },
+	);
+	assert.deepEqual(
+		imgBlocks.filter((b) => b.type === "image").map((b: any) => b.data),
+		["NEWIMG", "CURRIMG"],
+	);
+	assert.ok(imgBlocks.some((b) => b.type === "text" && b.text.includes("[Attached image omitted (image/png)]")));
+	assert.ok(imgBlocks.some((b) => b.type === "text" && b.text.includes("[Current user message]")));
+
+	const middleNoise = { role: "user", content: "x".repeat(2_000), timestamp: 22 } as any;
+	const tailKeep = { role: "assistant", provider: "openai", model: "gpt-5.4", api: "x", content: [{ type: "text", text: "kept tail reply" }], usage: {} as any, stopReason: "stop", timestamp: 23 } as any;
+	const boundedBlocks = buildAntigravityPromptBlocks(
+		[{ type: "text", text: "latest question" }],
+		[compactedSummary, middleNoise, tailKeep],
+		{ maxContextChars: 900 },
+	);
+	const boundedText = (boundedBlocks[0] as any).text as string;
+	assert.match(boundedText, /<summary>\nExport codec fixed\.\n<\/summary>/);
+	assert.match(boundedText, /omitted for length/);
+	assert.match(boundedText, /kept tail reply/);
+	assert.equal(boundedText.includes("x".repeat(500)), false);
+});
+
+test("cross-provider model switch (glm-5.4 -> antigravity -> glm-5.4 -> antigravity), /resume, /tree rewind, /compact, and /fork preserve conversation history", posixOnly, async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-switch-test-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const logFile = path.join(dir, "switch-acp-log.jsonl");
+	const fakeAgy = createFakeAgyBinary(dir, logFile);
+
+	const savedBin = process.env.PI_ANTIGRAVITY_BIN;
+	const savedNoNest = process.env[ANTIGRAVITY_NO_NEST_ENV];
+	process.env.PI_ANTIGRAVITY_BIN = fakeAgy;
+	delete process.env[ANTIGRAVITY_NO_NEST_ENV];
+	resetAntigravityModelCache();
+	t.after(() => {
+		if (savedBin === undefined) delete process.env.PI_ANTIGRAVITY_BIN;
+		else process.env.PI_ANTIGRAVITY_BIN = savedBin;
+		if (savedNoNest === undefined) delete process.env[ANTIGRAVITY_NO_NEST_ENV];
+		else process.env[ANTIGRAVITY_NO_NEST_ENV] = savedNoNest;
+		resetAntigravityModelCache();
+	});
+
+	const providers = new Map<string, any>();
+	const handlers = new Map<string, any>();
+	const allEntries: Array<{ type: "custom"; customType: string; data: any }> = [];
+	let branchEntries: Array<{ type: "custom"; customType: string; data: any }> = [];
+	let activeTools = ["read", "write", "bash"];
+
+	const piMock = {
+		registerProvider(name: string, config: any) { providers.set(name, config); },
+		registerCommand() {},
+		registerEntryRenderer() {},
+		on(event: string, handler: any) { handlers.set(event, handler); return () => {}; },
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (tools: string[]) => { activeTools = [...tools]; },
+		appendEntry(customType: string, data: any) {
+			const entry = { type: "custom" as const, customType, data };
+			allEntries.push(entry);
+			branchEntries.push(entry);
+		},
+		getSessionName: () => undefined,
+		setSessionName() {},
+	};
+
+	await antigravityChatExtension(piMock as any);
+	const provider = providers.get("antigravity");
+	assert.ok(provider);
+
+	const glmModel = { id: "glm-5.4", name: "GLM 5.4", api: "openai-completions", provider: "ls99-models", baseUrl: "http://127.0.0.1:9111/v1" } as any;
+	const neonModel = { id: "gemini-4-neon", name: "Gemini 4 Neon", api: "antigravity-acp", provider: "antigravity", baseUrl: "acp://antigravity" } as any;
+
+	const makeCtx = (model: any) => ({
+		cwd: dir,
+		hasUI: false,
+		model,
+		thinkingLevel: "high",
+		isProjectTrusted: () => false,
+		sessionManager: {
+			getBranch: () => [...branchEntries],
+			getEntries: () => [...allEntries],
+			getSessionId: () => "pi-switch-session",
+			getSessionFile: () => undefined,
+		},
+		ui: { setWidget() {}, setStatus() {}, setWorkingMessage() {}, notify() {}, async select() { return undefined; } },
+	});
+
+	const runTurn = async (messages: any[]) => {
+		let capturedPrompt: any[] = [];
+		let capturedSessionId = "";
+		const s = provider.streamSimple(
+			neonModel,
+			{ messages } as any,
+			{
+				onPayload: (payload: any) => {
+					capturedSessionId = payload.sessionId;
+					capturedPrompt = payload.prompt;
+					return undefined;
+				},
+			},
+		);
+		for await (const _ of s) { /* consume */ }
+		const assistantMsg = await s.result();
+		await handlers.get("turn_end")({ type: "turn_end" }, makeCtx(neonModel));
+		return { assistantMsg, capturedSessionId, capturedPrompt };
+	};
+
+	// 1. Session starts on ls99-models/glm-5.4 (Pi tools stay active).
+	t.after(async () => {
+		await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, makeCtx(neonModel));
+	});
+	await handlers.get("session_start")({ type: "session_start", reason: "startup" }, makeCtx(glmModel));
+	assert.deepEqual(activeTools, ["read", "write", "bash"]);
+
+	const transcript: any[] = [
+		{ role: "system", content: "SECRET SYSTEM INSTRUCTIONS", timestamp: 1 },
+		{ role: "user", content: "Build the media-gen thumbnail worker", timestamp: 2 },
+		{
+			role: "assistant",
+			provider: "ls99-models",
+			model: "glm-5.4",
+			api: "openai-completions",
+			content: [{ type: "text", text: "I created thumbnail_worker.py with resize_frame()." }],
+			usage: {} as any,
+			stopReason: "stop",
+			timestamp: 3,
+		},
+	];
+
+	// 2. User switches mid-session from glm-5.4 to antigravity/gemini-4-neon.
+	await handlers.get("model_select")({ type: "model_select", model: neonModel, previousModel: glmModel, source: "set" }, makeCtx(neonModel));
+	assert.deepEqual(activeTools, []);
+
+	transcript.push({ role: "user", content: "Now add WebP support to resize_frame()", timestamp: 4 });
+	const turn1 = await runTurn(transcript);
+	transcript.push(turn1.assistantMsg);
+	assert.equal(turn1.capturedSessionId, "acp-session-1");
+	assert.equal(turn1.capturedPrompt.length, 1);
+	assert.equal(turn1.capturedPrompt[0].text.includes("SECRET SYSTEM INSTRUCTIONS"), false);
+	assert.match(turn1.capturedPrompt[0].text, /Build the media-gen thumbnail worker/);
+	assert.match(turn1.capturedPrompt[0].text, /I created thumbnail_worker\.py with resize_frame\(\)\./);
+	assert.match(turn1.capturedPrompt[0].text, /Now add WebP support to resize_frame\(\)$/);
+
+	const branchSnapshotAfterTurn1 = [...branchEntries];
+	const transcriptSnapshotAfterTurn1 = [...transcript];
+
+	// 3. Second consecutive turn on antigravity/gemini-4-neon sends ONLY the new user message.
+	transcript.push({ role: "user", content: "Also handle animated WebP", timestamp: 5 });
+	const turn2 = await runTurn(transcript);
+	transcript.push(turn2.assistantMsg);
+	assert.equal(turn2.capturedSessionId, "acp-session-1");
+	assert.deepEqual(turn2.capturedPrompt, [{ type: "text", text: "Also handle animated WebP" }]);
+
+	// 4. Switch back to glm-5.4 for one turn, then return to antigravity/gemini-4-neon: sends ONLY the glm-5.4 delta.
+	await handlers.get("model_select")({ type: "model_select", model: glmModel, previousModel: neonModel, source: "set" }, makeCtx(glmModel));
+	assert.deepEqual(activeTools, ["read", "write", "bash"]);
+	transcript.push({ role: "user", content: "glm: check ffmpeg flags", timestamp: 6 });
+	transcript.push({
+		role: "assistant",
+		provider: "ls99-models",
+		model: "glm-5.4",
+		api: "openai-completions",
+		content: [{ type: "text", text: "Use -loop 0 for animated WebP." }],
+		usage: {} as any,
+		stopReason: "stop",
+		timestamp: 7,
+	});
+
+	await handlers.get("model_select")({ type: "model_select", model: neonModel, previousModel: glmModel, source: "set" }, makeCtx(neonModel));
+	transcript.push({ role: "user", content: "Apply those ffmpeg flags", timestamp: 8 });
+	const turn3 = await runTurn(transcript);
+	transcript.push(turn3.assistantMsg);
+	assert.equal(turn3.capturedSessionId, "acp-session-1");
+	assert.equal(turn3.capturedPrompt[0].text.includes("Build the media-gen thumbnail worker"), false);
+	assert.equal(turn3.capturedPrompt[0].text.includes("Also handle animated WebP"), false);
+	assert.match(turn3.capturedPrompt[0].text, /glm: check ffmpeg flags/);
+	assert.match(turn3.capturedPrompt[0].text, /Use -loop 0 for animated WebP\./);
+	assert.match(turn3.capturedPrompt[0].text, /Apply those ffmpeg flags$/);
+
+	// 5. /resume preserves syncedFingerprints and resumes acp-session-1 without re-sending history.
+	await handlers.get("session_start")({ type: "session_start", reason: "resume" }, makeCtx(neonModel));
+	transcript.push({ role: "user", content: "Run tests after resume", timestamp: 9 });
+	const turn4 = await runTurn(transcript);
+	transcript.push(turn4.assistantMsg);
+	assert.equal(turn4.capturedSessionId, "acp-session-1");
+	assert.deepEqual(turn4.capturedPrompt, [{ type: "text", text: "Run tests after resume" }]);
+
+	// 6. /tree rewind back to Turn 1 (behind turns acp-session-1 already executed in agy) creates fresh acp-session-2 seeded with Turn 1 branch history.
+	branchEntries = [...branchSnapshotAfterTurn1];
+	await handlers.get("session_tree")({ type: "session_tree" }, makeCtx(neonModel));
+	const rewoundTranscript = [...transcriptSnapshotAfterTurn1, { role: "user", content: "Take AVIF branch instead", timestamp: 10 }];
+	const turn5 = await runTurn(rewoundTranscript);
+	rewoundTranscript.push(turn5.assistantMsg);
+	assert.equal(turn5.capturedSessionId, "acp-session-2");
+	assert.equal(turn5.capturedPrompt[0].text.includes("Also handle animated WebP"), false);
+	assert.match(turn5.capturedPrompt[0].text, /Build the media-gen thumbnail worker/);
+	assert.match(turn5.capturedPrompt[0].text, /Now add WebP support to resize_frame\(\)/);
+	assert.match(turn5.capturedPrompt[0].text, /Take AVIF branch instead$/);
+
+	// 7. /fork isolates the forked Pi session on a fresh acp-session-3 seeded with the forked history.
+	await handlers.get("session_start")({ type: "session_start", reason: "fork" }, makeCtx(neonModel));
+	rewoundTranscript.push({ role: "user", content: "Forked experiment", timestamp: 11 });
+	const turn6 = await runTurn(rewoundTranscript);
+	assert.equal(turn6.capturedSessionId, "acp-session-3");
+	assert.match(turn6.capturedPrompt[0].text, /Take AVIF branch instead/);
+	assert.match(turn6.capturedPrompt[0].text, /Forked experiment$/);
+
+	await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" }, makeCtx(neonModel));
 });
