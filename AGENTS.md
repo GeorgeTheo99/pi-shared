@@ -29,6 +29,7 @@
 
 ## Response Style
 
+- Answer as succinctly as possible — default to short, direct answers (1–5 bullets for simple questions/tasks); skip background, narrative play-by-play, caveats, and raw log dumps unless asked or essential evidence.
 - Lead with the direct answer or bold outcome summary (`**Done — verified successfully.**`).
 - Default to concise bullets (max 2 nesting levels) and Markdown tables for test results, commands, files, and comparisons; put paths, commands, and IDs in `backticks`.
 - Expand into 2–5 short content-specific sections only when complexity warrants it; omit filler caveats and open-ended closers unless a user decision is required.

@@ -1,4 +1,4 @@
-"""Install ChatGPT subscription context ceilings without replacing user choices.
+"""Install ChatGPT subscription context ceilings and default verbosity without replacing user choices.
 
 ChatGPT subscription models accept up to their max_context_window, which
 OpenAI Codex's model catalog (codex-rs/models-manager/models.json) and the
@@ -7,12 +7,21 @@ default context_window. These are not API-key context limits. They apply to
 the `openai` provider, which the openai shortcut signs in to with Sign in with
 ChatGPT, and to the legacy `openai-codex` provider.
 
-The models are exactly those in Pi's own subscription catalog (the
-`openai-codex` entry of the profile's models-store.json, which Pi refreshes),
-so models Pi adds are covered without a pi-shared release, retired ones are not
-re-added, and a profile Pi has not run in yet gets nothing. Each model's
-ceiling is the max_context_window the local Codex CLI cached from the ChatGPT
-model list (~/.codex/models_cache.json) when it lists the model, and otherwise
+Legacy `openai-codex` (`openai-codex-responses`) also sends `text.verbosity: "low"`
+by default, matching `default_verbosity` in Codex's catalog, whereas Pi's
+`openai` (`openai-responses`) driver omits `text.verbosity` and falls back to
+the API's `medium` default. Setting `samplingParams.text.verbosity` in
+`providers.openai.modelOverrides` restores that parity natively in Pi without
+a runtime extension/shim, while preserving any explicit user verbosity setting.
+
+The models are those in Pi's own subscription catalog (the `openai-codex` entry
+of the profile's models-store.json, which Pi refreshes), plus any custom
+subscription chat models declared in `providers.openai.models` (such as newly
+released `gpt-6.3-astra` before Pi's catalog ships it), so models Pi adds are
+covered without a pi-shared release, retired ones are not re-added, and a
+profile Pi has not run in yet gets nothing. Each model's ceiling is the
+max_context_window the local Codex CLI cached from the ChatGPT model list
+(~/.codex/models_cache.json) when it lists the model, and otherwise
 SUBSCRIPTION_MAX_CONTEXT, the ceiling that list reports for every long-context
 subscription model so far.
 
@@ -27,11 +36,13 @@ from pathlib import Path
 import stat
 import sys
 
-from pi_cli import atomic_write, dump, read_owned
+from pi_cli import atomic_write, dump, parse_openai_subscription_model, read_owned
 
 
 CODEX_STANDARD_CONTEXT = 272000
 SUBSCRIPTION_MAX_CONTEXT = 872000
+SUBSCRIPTION_DEFAULT_VERBOSITY = "low"
+VALID_VERBOSITIES = ("low", "medium", "high")
 SUBSCRIPTION_PROVIDERS = ("openai", "openai-codex")
 CHOICE_FILE = "pi-shared-openai-context.json"
 CONTEXT_LIMIT = 10_000_000  # Rejects corrupt catalog values.
@@ -39,6 +50,10 @@ CONTEXT_LIMIT = 10_000_000  # Rejects corrupt catalog values.
 
 def _window(value) -> int | None:
     return value if type(value) is int and 0 < value <= CONTEXT_LIMIT else None
+
+
+def _verbosity(value) -> str | None:
+    return value if isinstance(value, str) and value in VALID_VERBOSITIES else None
 
 
 def _catalog(path: Path, provider: str | None, key: str) -> dict[str, dict]:
@@ -54,11 +69,13 @@ def _catalog(path: Path, provider: str | None, key: str) -> dict[str, dict]:
         if isinstance(models, list) else {}
 
 
+def _codex_home(codex_home: Path | None) -> Path:
+    return codex_home if codex_home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
 def subscription_contexts(profile: Path, codex_home: Path | None = None) -> dict[str, tuple[int, int]]:
     """Map each subscription model in Pi's catalog to its (standard, max) context windows."""
-    if codex_home is None:
-        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    codex = {slug: ceiling for slug, model in _catalog(codex_home / "models_cache.json", None, "slug").items()
+    codex = {slug: ceiling for slug, model in _catalog(_codex_home(codex_home) / "models_cache.json", None, "slug").items()
              if (ceiling := _window(model.get("max_context_window")))}
     contexts = {}
     for model_id, model in _catalog(Path(profile) / "models-store.json", "openai-codex", "id").items():
@@ -71,6 +88,47 @@ def subscription_contexts(profile: Path, codex_home: Path | None = None) -> dict
         if ceiling and ceiling >= standard:
             contexts[model_id] = (standard, ceiling)
     return contexts
+
+
+def subscription_verbosities(profile: Path, openai_entry: dict | None = None,
+                             codex_home: Path | None = None) -> dict[str, str]:
+    """Map each ChatGPT subscription chat model on `openai` to its default text verbosity."""
+    codex = {slug: level for slug, model in _catalog(_codex_home(codex_home) / "models_cache.json", None, "slug").items()
+             if (level := _verbosity(model.get("default_verbosity")))}
+    verbosities: dict[str, str] = {}
+    for model_id, model in _catalog(Path(profile) / "models-store.json", "openai-codex", "id").items():
+        if model.get("type", "chat") != "chat":
+            continue
+        verbosities[model_id] = codex.get(model_id, SUBSCRIPTION_DEFAULT_VERBOSITY)
+    custom_models = openai_entry.get("models") if isinstance(openai_entry, dict) else None
+    if isinstance(custom_models, list):
+        for model in custom_models:
+            if not isinstance(model, dict):
+                continue
+            model_id = model.get("id")
+            if (isinstance(model_id, str)
+                    and model.get("type", "chat") == "chat"
+                    and model.get("api") in (None, "openai-responses")
+                    and parse_openai_subscription_model(model_id) is not None):
+                verbosities.setdefault(model_id, codex.get(model_id, SUBSCRIPTION_DEFAULT_VERBOSITY))
+    return verbosities
+
+
+def _with_default_verbosity(override: dict, level: str, model: str, path: Path) -> dict | None:
+    """Return an updated override with `samplingParams.text.verbosity`, or None if already set."""
+    sampling = override.get("samplingParams")
+    if sampling is None:
+        return {**override, "samplingParams": {"text": {"verbosity": level}}}
+    if not isinstance(sampling, dict):
+        raise ValueError(f"Expected openai {model} samplingParams object: {path}")
+    text = sampling.get("text")
+    if text is None:
+        return {**override, "samplingParams": {**sampling, "text": {"verbosity": level}}}
+    if not isinstance(text, dict):
+        raise ValueError(f"Expected openai {model} samplingParams.text object: {path}")
+    if "verbosity" in text:
+        return None
+    return {**override, "samplingParams": {**sampling, "text": {**text, "verbosity": level}}}
 
 
 def saved_choice(profile: Path) -> str:
@@ -86,7 +144,7 @@ def saved_choice(profile: Path) -> str:
 
 def configure(path: Path, *, check: bool = False, mode: str | None = None,
               codex_home: Path | None = None) -> int:
-    """Fill absent subscription contexts, or explicitly set and save every one to standard or max."""
+    """Fill absent subscription contexts/verbosity, or explicitly set and save every context to standard or max."""
     if mode not in (None, "standard", "max") or (check and mode is not None):
         raise ValueError("Codex context mode must be standard or max")
     if path.is_symlink():
@@ -106,6 +164,10 @@ def configure(path: Path, *, check: bool = False, mode: str | None = None,
         raise ValueError(f"Expected providers object: {path}")
     choice = saved_choice(path.parent) if mode is None else mode
     contexts = subscription_contexts(path.parent, codex_home)
+    openai_raw = providers.get("openai", {})
+    if not isinstance(openai_raw, dict):
+        raise ValueError(f"Expected openai provider object: {path}")
+    verbosities = subscription_verbosities(path.parent, openai_raw, codex_home)
     overrides_by_provider = {}
     for provider in SUBSCRIPTION_PROVIDERS:
         entry = providers.get(provider, {})
@@ -114,8 +176,9 @@ def configure(path: Path, *, check: bool = False, mode: str | None = None,
         overrides = entry.get("modelOverrides", {})
         if not isinstance(overrides, dict):
             raise ValueError(f"Expected {provider} modelOverrides object: {path}")
+        managed = set(contexts) | (set(verbosities) if provider == "openai" else set())
         for model, value in overrides.items():
-            if model in contexts and not isinstance(value, dict):
+            if model in managed and not isinstance(value, dict):
                 raise ValueError(f"Expected {provider} {model} override object: {path}")
         overrides_by_provider[provider] = (entry, overrides)
     legacy = overrides_by_provider["openai-codex"][1]
@@ -128,21 +191,30 @@ def configure(path: Path, *, check: bool = False, mode: str | None = None,
                 # Moving to Sign in with ChatGPT keeps the context the owner chose for openai-codex.
                 provider_targets.update({model: value["contextWindow"] for model, value in legacy.items()
                                          if model in contexts and value.get("contextWindow") in contexts[model]})
-            missing = [model for model in provider_targets if "contextWindow" not in overrides.get(model, {})]
+            context_missing = {model for model in provider_targets if "contextWindow" not in overrides.get(model, {})}
         else:
             provider_targets = targets
-            missing = [model for model, size in targets.items()
-                       if overrides.get(model, {}).get("contextWindow") != size]
-        if missing:
-            changes[provider] = (entry, overrides, missing, provider_targets)
+            context_missing = {model for model, size in targets.items()
+                               if overrides.get(model, {}).get("contextWindow") != size}
+        updated_overrides = {**overrides}
+        changed_models: set[str] = set()
+        for model in context_missing:
+            updated_overrides[model] = {**updated_overrides.get(model, {}), "contextWindow": provider_targets[model]}
+            changed_models.add(model)
+        if provider == "openai":
+            for model, level in verbosities.items():
+                current = updated_overrides.get(model, {})
+                with_verbosity = _with_default_verbosity(current, level, model, path)
+                if with_verbosity is not None:
+                    updated_overrides[model] = with_verbosity
+                    changed_models.add(model)
+        if changed_models:
+            changes[provider] = (entry, updated_overrides, changed_models)
     if changes and not check:
         config = dict(config)
         providers = dict(providers)
-        for provider, (entry, overrides, missing, provider_targets) in changes.items():
-            overrides = {**overrides}
-            for model in missing:
-                overrides[model] = {**overrides.get(model, {}), "contextWindow": provider_targets[model]}
-            providers[provider] = {**entry, "modelOverrides": overrides}
+        for provider, (entry, updated_overrides, _) in changes.items():
+            providers[provider] = {**entry, "modelOverrides": updated_overrides}
         config["providers"] = providers
         atomic_write(path, dump(config))
     if mode is not None:

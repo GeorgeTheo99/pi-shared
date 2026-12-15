@@ -30,6 +30,10 @@ cache (`$CODEX_HOME/models_cache.json`, default `~/.codex`) when it lists the mo
 else 872K, the value reported for every long-context subscription model so far.
 Models whose default is under 272K (such as Spark) get a ceiling only from that
 cache. `openai` inherits a default or max choice already saved for `openai-codex`.
+For `openai` (which uses `openai-responses` rather than `openai-codex-responses`),
+it also fills missing `samplingParams.text.verbosity: "low"` (matching Codex's
+`default_verbosity`) on subscription models, including custom `providers.openai.models`
+subscription entries like `gpt-6.3-astra`, without overwriting any explicit user verbosity setting.
 It preserves existing overrides; models outside the subscription catalog keep Pi's
 defaults. Overrides apply to the whole `openai` provider, so an
 OpenAI API key used on the same profile shares them. This changes compaction

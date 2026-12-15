@@ -464,8 +464,9 @@ def test_launch_fills_ceilings_for_models_pi_adds_later(machine):
     result = launch(machine, "openai")
     assert result.returncode == 0 and not result.stderr, result.stderr
     data = json.loads(model_file.read_text())["providers"]
-    for provider in ("openai", "openai-codex"):
-        assert data[provider]["modelOverrides"]["gpt-6.1-sol"] == {"contextWindow": 872000}
+    assert data["openai"]["modelOverrides"]["gpt-6.1-sol"] == {
+        "contextWindow": 872000, "samplingParams": {"text": {"verbosity": "low"}}}
+    assert data["openai-codex"]["modelOverrides"]["gpt-6.1-sol"] == {"contextWindow": 872000}
     assert data["openai"]["modelOverrides"]["gpt-6-sol"] == {"contextWindow": 300000}
     before = model_file.read_bytes()
     assert launch(machine, "openai").returncode == 0

@@ -7,7 +7,16 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from pi_codex_context import CHOICE_FILE, configure, saved_choice, subscription_contexts
+from pi_codex_context import (
+    CHOICE_FILE,
+    configure,
+    saved_choice,
+    subscription_contexts,
+    subscription_verbosities,
+)
+
+
+LOW_VERBOSITY = {"samplingParams": {"text": {"verbosity": "low"}}}
 
 
 SUBSCRIPTION_PROVIDERS = ("openai", "openai-codex")
@@ -55,6 +64,9 @@ def test_new_profile_gets_subscription_ceilings(tmp_path):
     assert set(data["providers"]) == set(SUBSCRIPTION_PROVIDERS)
     for provider in SUBSCRIPTION_PROVIDERS:
         assert windows(data["providers"][provider]["modelOverrides"]) == MAX
+    for model, _ in CATALOG:
+        assert data["providers"]["openai"]["modelOverrides"][model]["samplingParams"] == {"text": {"verbosity": "low"}}
+        assert "samplingParams" not in data["providers"]["openai-codex"]["modelOverrides"][model]
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     before = path.read_bytes()
     assert configure(path) == 0
@@ -81,11 +93,13 @@ def test_preserves_explicit_overrides_custom_models_and_other_providers(tmp_path
                                             "gpt-5.6-sol": {"contextWindow": 872000}}},
         "other": {"models": []}}}
     path.write_text(json.dumps(original))
-    assert configure(path) == 2 * (len(CATALOG) - 1)
+    # openai updates all 3 models (gpt-6-sol gets verbosity only; others get context + verbosity);
+    # openai-codex updates only the 2 models missing contextWindow.
+    assert configure(path) == len(CATALOG) + (len(CATALOG) - 1)
     result = json.loads(path.read_text())["providers"]
     assert result["other"] == original["providers"]["other"]
-    assert result["openai"]["modelOverrides"]["gpt-6-sol"] == {"contextWindow": 272000}
-    assert result["openai"]["modelOverrides"]["gpt-6-luna"] == {"contextWindow": 872000}
+    assert result["openai"]["modelOverrides"]["gpt-6-sol"] == {"contextWindow": 272000, **LOW_VERBOSITY}
+    assert result["openai"]["modelOverrides"]["gpt-6-luna"] == {"contextWindow": 872000, **LOW_VERBOSITY}
     assert result["openai-codex"]["models"] == [{"id": "custom"}]
     assert result["openai-codex"]["headers"] == {"x-test": "value"}
     assert result["openai-codex"]["modelOverrides"]["gpt-6-sol"] == {
@@ -112,6 +126,8 @@ def test_openai_inherits_the_legacy_codex_choice(tmp_path):
 @pytest.mark.parametrize("body", ["[]", '{"providers":[]}',
                                   '{"providers":{"openai-codex":{"modelOverrides":{"gpt-6-sol":1}}}}',
                                   '{"providers":{"openai":{"modelOverrides":{"gpt-6-sol":1}}}}',
+                                  '{"providers":{"openai":{"modelOverrides":{"gpt-6-sol":{"samplingParams":1}}}}}',
+                                  '{"providers":{"openai":{"modelOverrides":{"gpt-6-sol":{"samplingParams":{"text":1}}}}}}',
                                   '{"providers":{"openai":[]}}'])
 def test_invalid_existing_config_is_unchanged(tmp_path, body):
     pi_catalog(tmp_path)
@@ -161,14 +177,14 @@ def test_models_added_later_follow_the_saved_choice(tmp_path):
     configure(path, mode="standard")
     pi_catalog(tmp_path, *CATALOG, ("gpt-7-nova", 500000))
     assert configure(path) == 2
-    for provider in SUBSCRIPTION_PROVIDERS:
-        assert json.loads(path.read_text())["providers"][provider]["modelOverrides"]["gpt-7-nova"] == {
-            "contextWindow": 500000}
+    providers = json.loads(path.read_text())["providers"]
+    assert providers["openai"]["modelOverrides"]["gpt-7-nova"] == {"contextWindow": 500000, **LOW_VERBOSITY}
+    assert providers["openai-codex"]["modelOverrides"]["gpt-7-nova"] == {"contextWindow": 500000}
     configure(path, mode="max")
     pi_catalog(tmp_path, *CATALOG, ("gpt-7.1-nova", 272000))
     assert configure(path) == 2
     overrides = json.loads(path.read_text())["providers"]["openai"]["modelOverrides"]
-    assert overrides["gpt-7.1-nova"] == {"contextWindow": 872000}
+    assert overrides["gpt-7.1-nova"] == {"contextWindow": 872000, **LOW_VERBOSITY}
 
 
 @pytest.mark.parametrize("body", ["[]", '{"mode": "short"}', "not json"])
@@ -231,3 +247,41 @@ def test_unsafe_pi_catalog_is_ignored(tmp_path):
     pi_catalog(tmp_path)
     (tmp_path / "models-store.json").chmod(0o666)
     assert subscription_contexts(tmp_path) == {}
+
+
+def test_verbosity_preserves_user_choices_and_covers_custom_subscription_models(tmp_path, isolated_codex_home):
+    pi_catalog(tmp_path, ("gpt-6.2-astra", 272000), ("gpt-6-sol", 272000))
+    isolated_codex_home.mkdir(parents=True, exist_ok=True)
+    (isolated_codex_home / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "gpt-6.2-astra", "default_verbosity": "low"},
+        {"slug": "gpt-6-sol", "default_verbosity": "invalid"},
+    ]}))
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps({"providers": {"openai": {
+        "models": [
+            {"id": "gpt-6.3-astra", "api": "openai-responses", "type": "chat"},
+            {"id": "gpt-4o", "api": "openai-responses", "type": "chat"},
+            {"id": "gpt-6.4-astra", "api": "openai-completions", "type": "chat"},
+        ],
+        "modelOverrides": {
+            "gpt-6.2-astra": {"contextWindow": 872000, "samplingParams": {"text": {"verbosity": "high"}}},
+            "gpt-6-sol": {"contextWindow": 872000, "samplingParams": {"top_p": 0.9, "text": {"format": {"type": "text"}}}},
+        },
+    }}}))
+    assert subscription_verbosities(tmp_path, json.loads(path.read_text())["providers"]["openai"]) == {
+        "gpt-6.2-astra": "low", "gpt-6-sol": "low", "gpt-6.3-astra": "low"}
+    # openai updates gpt-6-sol (adds verbosity alongside top_p/format) and gpt-6.3-astra;
+    # openai-codex updates gpt-6.2-astra and gpt-6-sol context ceilings.
+    assert configure(path) == 4
+    overrides = json.loads(path.read_text())["providers"]["openai"]["modelOverrides"]
+    assert overrides["gpt-6.2-astra"] == {"contextWindow": 872000, "samplingParams": {"text": {"verbosity": "high"}}}
+    assert overrides["gpt-6-sol"] == {
+        "contextWindow": 872000,
+        "samplingParams": {"top_p": 0.9, "text": {"format": {"type": "text"}, "verbosity": "low"}},
+    }
+    assert overrides["gpt-6.3-astra"] == LOW_VERBOSITY
+    assert "gpt-4o" not in overrides
+    assert "gpt-6.4-astra" not in overrides
+    before = path.read_bytes()
+    assert configure(path) == 0
+    assert path.read_bytes() == before
