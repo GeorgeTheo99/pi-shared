@@ -1,6 +1,6 @@
 # Project Memory
 
-Machine-local, project-only memory for Pi: one curated Markdown file per repository.
+Machine-local memory for Pi: one curated Markdown file per repository in ordinary sessions. Opted-in pi-jobs runs have separate job memory.
 
 ## Storage
 
@@ -42,6 +42,34 @@ A legacy JSON store (`<project-name>-<project-id>.json`, from earlier versions) 
 ```text
 /memory [path|help]
 ```
+
+## Job workspaces
+
+With `PI_JOBS_WORKSPACE` **unset**, interactive and legacy behavior is unchanged, including `path` and linked project files. When set, the runner must supply an absolute, private `…/workspaces/<PI_JOBS_JOB_ID>` directory. A malformed workspace never falls back to project memory.
+
+- `PI_JOBS_MEMORY=on`: `memory_read` and `memory_write` use only `memory.md` in that workspace, with the same 12,000-character limit, edit rules, locks and private backup. Every explicit `path` is rejected, including `.`. The job-only Pi action `memory_write(action="propose_project_update", section="Setup", content="…")` sets `## Proposed: Setup` in **job memory** for owner review. It never applies a project change. A subsequent proposal for the same heading replaces it.
+- `PI_JOBS_MEMORY=off`: no job memory or memory tools. The interactive `/memory` command is never registered for a workspace.
+- `PI_JOBS_PROJECT_MEMORY=none` (default), `read` or `sections` independently controls **read-only prompt context**, bound to the runner’s canonical `PI_JOBS_PROJECT_ROOT`. The session cwd must resolve to the same repository (including its linked worktrees), never a path chosen by tool arguments. `sections` uses `PI_JOBS_PROJECT_SECTIONS`, a JSON array of exact, case-sensitive titles without `## `. No preamble; malformed lists and unclosed fences supply nothing. The project excerpt is capped at 12,000 characters. A run without either kind of memory uses `off` + `none`.
+
+The extension never opens the private notepad. Job and maintenance reads reject linked directories, symlinks, hard links, non-regular files and files over 1 MiB. These are memory-tool and prompt boundaries, **not** a sandbox for other tools, shell commands or processes running as the same OS user.
+
+## Owner review
+
+From the pi-shared checkout, supply one explicit file (for example, the path from `/memory path` or a job's `memory.md`). No discovery, model calls, automatic pruning or age-based deletion:
+
+```sh
+bin/pi-memory-review "$file" --json
+```
+
+Omit `--json` for a table. Both formats report only metadata: size, modification age, section numbers and lines, dates and ages when stamped, protection flags, revision and duplicate candidates (normalized headings, bodies and bullet lines). No titles, excerpts or paths are printed. A match or an old date is a prompt to investigate, not evidence that a note is obsolete.
+
+After checking a section manually, the owner can explicitly archive **one** section using its 1-based `id` and the exact reviewed `revision`:
+
+```sh
+bin/pi-memory-review "$file" --archive 2 --revision "$revision"
+```
+
+This separate action works only on `memory.md` or project memory filenames, outside job runs. It checks the revision under the memory lock, retains the entire original in a new private `<file>.archive-<revision>.bak`, then atomically replaces the file. To recover, review that backup and restore the relevant lines by hand, preserving later edits. An existing backup, a stale revision, an unclosed fence or a possible credential blocks archival. Sections mentioning owners, users, decisions, policies, preferences or explicit protection are excluded; this is a heuristic, not a substitute for owner review. Do not edit the file concurrently by hand.
 
 ## Policy
 

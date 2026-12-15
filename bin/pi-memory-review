@@ -1,0 +1,39 @@
+#!/usr/bin/env -S node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON
+import { basename, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { archiveSection, reviewMemory } from "../extensions/_shared/memory-review.ts";
+
+const usage = "Usage: pi-memory-review FILE.md [--json] [--archive SECTION_NUMBER --revision REVIEW_HASH]";
+try {
+	const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+		json: { type: "boolean" }, archive: { type: "string" }, revision: { type: "string" }, help: { type: "boolean" },
+	} });
+	if (values.help) {
+		console.log(usage);
+	} else {
+		if (process.env.PI_JOBS_WORKSPACE !== undefined || positionals.length !== 1 || !positionals[0].endsWith(".md")) throw new Error();
+		const path = resolve(positionals[0]);
+		if (/^(notepad|specification)\.md$/i.test(basename(path))) throw new Error();
+		if (values.archive !== undefined || values.revision !== undefined) {
+			if (process.env.PI_JOBS_RUN_ID || process.env.PI_JOBS_CHAT_ID) throw new Error();
+			if (!/^[1-9]\d*$/.test(values.archive ?? "") || !/^[a-f0-9]{64}$/.test(values.revision ?? "")) throw new Error();
+			const result = await archiveSection(path, Number(values.archive), values.revision);
+			console.log(values.json ? JSON.stringify(result) : `Archived section ${result.archived}. Original saved with suffix ${result.backupSuffix}`);
+		} else {
+			const report = reviewMemory(path);
+			if (values.json) console.log(JSON.stringify(report));
+			else {
+				console.log(`${report.chars}/${report.limit} characters, ${report.bytes} bytes, modified ${report.ageDays} days ago`);
+				console.log(`Revision: ${report.revision}`);
+				if (report.unclosedFence || report.possibleSecret) console.log("Archive blocked: check for an unclosed fence or possible secret.");
+				console.table(report.sections);
+				console.log(`Duplicate candidates: ${report.duplicates.length}`);
+				if (report.duplicates.length) console.table(report.duplicates);
+			}
+		}
+	}
+} catch {
+	// Errors can contain file paths or user input. Keep both streams metadata-only.
+	console.error(`${usage}\nReview refused. Check the file, section protection and revision; run outside job workspaces.`);
+	process.exitCode = 1;
+}

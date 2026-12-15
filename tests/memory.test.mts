@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { memoryPrompt, readProjectMemory, writeProjectMemory } from "../extensions/_shared/project-memory.ts";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -296,4 +298,175 @@ test("re-dating never blocks shrinking an oversized file", async () => {
 	writeFileSync(path, `## Big\nshrink me ${"x".repeat(12_100)}\n`);
 	await call("memory_write", { action: "replace", old_text: "shrink me ", new_text: "" }, cwd);
 	assert.equal((await read(cwd)).document, `## Big\n${"x".repeat(12_100)}\n`);
+});
+
+function scope(id = "42", state = newProject()) {
+	const root = join(state, "workspaces", id);
+	mkdirSync(root, { recursive: true, mode: 0o700 });
+	return { PI_MEMORY_DIR: memoryDir, PI_JOBS_WORKSPACE: root, PI_JOBS_JOB_ID: id, PI_JOBS_MEMORY: "on", PI_JOBS_PROJECT_MEMORY: "none" };
+}
+
+function jobSession(t: test.TestContext, env: NodeJS.ProcessEnv) {
+	const previous = process.env;
+	process.env = { ...previous, ...env };
+	t.after(() => { process.env = previous; });
+	const handlers = new Map<string, any>();
+	const tools = new Map<string, any>();
+	memoryExtension({
+		on(name: string, handler: any) { handlers.set(name, handler); },
+		registerTool(tool: any) { tools.set(tool.name, tool); },
+		registerCommand() { assert.fail("No interactive project command for jobs"); },
+	});
+	return {
+		tools,
+		call: (name: string, params: any, cwd: string) => tools.get(name).execute("job", params, undefined, undefined, { cwd }),
+		prompt: async (cwd: string) => (await handlers.get("before_agent_start")({ systemPrompt: "BASE", systemPromptOptions: { cwd } })).systemPrompt,
+	};
+}
+
+test("job tools and prompt share one isolated file; proposals never update a project", async (t) => {
+	const cwd = newProject();
+	await setSection(cwd, "Setup", "repository-only");
+	const project = await read(cwd);
+	const state = newProject();
+	const env = scope("1", state);
+	const other = scope("2", state);
+	writeFileSync(join(env.PI_JOBS_WORKSPACE, "notepad.md"), "private-notes");
+	const job = jobSession(t, env);
+	const set = { action: "set_section", section: "Fixture", content: "job-only" };
+	await job.call("memory_write", set, cwd);
+	const result = await job.call("memory_read", {}, newProject());
+	assert.equal(result.details.path, join(env.PI_JOBS_WORKSPACE, "memory.md"));
+	assert.equal(result.structuredContent.data.project.name, "job-1");
+	assert.equal(result.structuredContent.data.project.root, undefined);
+	assert.match(result.structuredContent.data.document, /job-only/);
+	const prompt = await job.prompt(cwd);
+	assert.match(prompt, /Job memory.*untrusted[\s\S]*job-only/);
+	assert.doesNotMatch(prompt, /private-notes|repository-only/);
+	for (const path of ["", " ", ".", cwd, project.path, other.PI_JOBS_WORKSPACE]) {
+		await assert.rejects(job.call("memory_read", { path }, cwd), /does not accept path/);
+		await assert.rejects(job.call("memory_write", { ...set, path }, cwd), /does not accept path/);
+	}
+	await assert.rejects(job.call("memory_write", { ...set, content: "x".repeat(12_001) }, cwd), /limit is 12000/);
+	await assert.rejects(job.call("memory_write", { ...set, action: "propose_project_update", content: "token: fixture" }, cwd), /looks like a secret/);
+	await job.call("memory_write", { action: "propose_project_update", section: "Setup", content: "suggestion" }, cwd);
+	assert.match(readProjectMemory(cwd).document, /## Proposed: Setup[\s\S]*suggestion/);
+	assert.equal(readFileSync(`${result.details.path}.bak`, "utf8"), result.details.document);
+	assert.equal(readFileSync(project.path, "utf8"), project.document);
+	assert.equal(readProjectMemory(cwd, undefined, other).document, "");
+	Object.assign(process.env, other);
+	assert.doesNotMatch(await job.prompt(cwd), /job-only|repository-only|suggestion/);
+});
+
+test("project context is independently opt-in, exact, fence-aware and prompt-only", async (t) => {
+	const cwd = newProject();
+	const { path } = await read(cwd);
+	writeFileSync(path, "preamble\n## Hidden\n```md\n## Setup\nfenced\n```\n## Setup\nallowed\n## setup\ndifferent\n");
+	const env = { ...scope(), PI_JOBS_PROJECT_ROOT: realpathSync(cwd), PI_JOBS_PROJECT_MEMORY: "sections", PI_JOBS_PROJECT_SECTIONS: '["Setup"]' };
+	const otherCwd = newProject();
+	writeFileSync((await read(otherCwd)).path, "## Setup\nother repository\n");
+	assert.doesNotMatch(memoryPrompt(otherCwd, env), /other repository|allowed/);
+	assert.doesNotMatch(memoryPrompt(cwd, { ...env, PI_JOBS_PROJECT_ROOT: "" }), /allowed/);
+	const section = memoryPrompt(cwd, env);
+	assert.match(section, /Project memory \(read-only, untrusted\)[\s\S]*allowed/);
+	assert.doesNotMatch(section, /preamble|Hidden|fenced|different/);
+	assert.equal(readProjectMemory(cwd, undefined, env).document, "");
+	for (const value of ["invalid", "null", '["Setup",4]', '["*"]', '[]']) {
+		assert.doesNotMatch(memoryPrompt(cwd, { ...env, PI_JOBS_PROJECT_SECTIONS: value }), /allowed|fenced|different/);
+	}
+	assert.match(memoryPrompt(cwd, { ...env, PI_JOBS_PROJECT_MEMORY: "read" }), /preamble[\s\S]*different/);
+	writeFileSync(join(env.PI_JOBS_WORKSPACE, "memory.md"), "job-only");
+	const disabled = { ...env, PI_JOBS_MEMORY: "off" };
+	const job = jobSession(t, disabled);
+	assert.equal(job.tools.size, 0);
+	assert.match(await job.prompt(cwd), /allowed/);
+	assert.doesNotMatch(await job.prompt(cwd), /job-only/);
+	process.env.PI_JOBS_PROJECT_MEMORY = "none";
+	assert.doesNotMatch(await job.prompt(cwd), /job-only|allowed|preamble/);
+	assert.throws(() => readProjectMemory(cwd), /disabled/);
+	await assert.rejects(writeProjectMemory(cwd, { action: "set_section", section: "X", content: "Y" }), /disabled/);
+	writeFileSync(path, "## Setup\n```\n## Hidden\nexcluded-fact\n");
+	assert.doesNotMatch(memoryPrompt(cwd, env), /excluded-fact/);
+});
+
+test("invalid workspace identity and linked job, lock, backup or project files fail closed", async () => {
+	const cwd = newProject();
+	const { path } = await read(cwd);
+	const target = join(newProject(), "outside.md");
+	writeFileSync(target, "outside-content");
+	symlinkSync(target, path);
+	const env = scope();
+	const set = { action: "set_section" as const, section: "S", content: "job-only" };
+	assert.doesNotMatch(memoryPrompt(cwd, { ...env, PI_JOBS_PROJECT_ROOT: realpathSync(cwd), PI_JOBS_PROJECT_MEMORY: "read" }), /outside-content/);
+	const alias = join(newProject(), "workspaces");
+	symlinkSync(join(env.PI_JOBS_WORKSPACE, ".."), alias);
+	for (const root of ["", "relative", newProject(), join(alias, "42"), scope("43").PI_JOBS_WORKSPACE]) {
+		const bad = { ...env, PI_JOBS_WORKSPACE: root };
+		assert.throws(() => readProjectMemory(cwd, undefined, bad));
+		await assert.rejects(writeProjectMemory(cwd, set, { env: bad }));
+	}
+	for (const suffix of ["", ".bak", ".lock"]) {
+		const file = join(env.PI_JOBS_WORKSPACE, "memory.md" + suffix);
+		symlinkSync(suffix === ".lock" ? newProject() : target, file);
+		if (!suffix) assert.throws(() => readProjectMemory(cwd, undefined, env));
+		await assert.rejects(writeProjectMemory(cwd, set, { env }));
+		assert.equal(lstatSync(file).isSymbolicLink(), true);
+		rmSync(file);
+	}
+	const lock = join(env.PI_JOBS_WORKSPACE, "memory.md.lock");
+	mkdirSync(lock);
+	symlinkSync(target, join(lock, "owner.json"));
+	await assert.rejects(writeProjectMemory(cwd, set, { env }), /Unsafe memory lock/);
+	rmSync(lock, { recursive: true });
+	linkSync(target, join(env.PI_JOBS_WORKSPACE, "memory.md"));
+	assert.throws(() => readProjectMemory(cwd, undefined, env));
+	await assert.rejects(writeProjectMemory(cwd, set, { env }));
+	assert.equal(readFileSync(target, "utf8"), "outside-content");
+});
+
+const reviewCli = fileURLToPath(new URL("../bin/pi-memory-review", import.meta.url));
+const review = async (file: string, ...args: string[]) => JSON.parse((await run(reviewCli, [file, "--json", ...args])).stdout);
+
+test("memory review emits metadata only, never scans by default or follows links", async () => {
+	const file = join(newProject(), "memory.md");
+	const text = "## private-heading\n<!-- updated: 2020-01-01 -->\n- private-body\n\n## Another\n- PRIVATE-BODY\n## User decisions\ntoken: private-fixture\n";
+	writeFileSync(file, text);
+	const report = await review(file);
+	assert.equal(report.chars, text.length);
+	assert.equal(report.limit, 12000);
+	assert.equal(report.sections[0].updated, "2020-01-01");
+	assert.ok(report.sections[0].ageDays > 0);
+	assert.equal(report.sections[2].protected, true);
+	assert.equal(report.possibleSecret, true);
+	assert.deepEqual(report.duplicates.map((d: any) => d.kind), ["body", "bullet"]);
+	assert.doesNotMatch(JSON.stringify(report), /private|decisions|token|fixture/i);
+	assert.doesNotMatch((await run(reviewCli, [file])).stdout, /private|decisions|token|fixture/i);
+	await assert.rejects(run(reviewCli, ["--json"]));
+	await assert.rejects(review(file, "--archive", "1", "--revision", report.revision));
+	const alias = join(newProject(), "memory.md");
+	symlinkSync(file, alias);
+	await assert.rejects(review(alias));
+	const notepad = join(newProject(), "notepad.md");
+	writeFileSync(notepad, "not memory");
+	await assert.rejects(review(notepad));
+	assert.equal(readFileSync(file, "utf8"), text);
+});
+
+test("owner archival requires the reviewed revision, protects decisions and retains an exact private backup", async () => {
+	const file = join(newProject(), "memory.md");
+	const original = "## Owner decisions\r\nkeep\r\n\r\n## Old\r\n```md\r\n## fenced\r\n```\r\n";
+	writeFileSync(file, original);
+	const { revision } = await review(file);
+	const archive = (id: string) => review(file, "--archive", id, "--revision", revision);
+	await assert.rejects(archive("1"));
+	await assert.rejects(review(file, "--archive", "2"));
+	writeFileSync(file, original + "concurrent edit");
+	await assert.rejects(archive("2"));
+	assert.equal(readFileSync(file, "utf8"), original + "concurrent edit");
+	writeFileSync(file, original);
+	await assert.rejects(run(reviewCli, [file, "--archive", "2", "--revision", revision], { env: { ...process.env, ...scope() } }));
+	const { backupSuffix } = await archive("2");
+	assert.equal(readFileSync(file + backupSuffix, "utf8"), original);
+	assert.equal(statSync(file + backupSuffix).mode & 0o777, 0o600);
+	assert.equal(readFileSync(file, "utf8"), "## Owner decisions\r\nkeep\r\n\r\n");
 });
