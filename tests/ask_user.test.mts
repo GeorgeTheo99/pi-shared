@@ -23,7 +23,7 @@ test("ask_user is declared to the model but not callable from codemode", () => {
   assert.equal(registerAskUser().exposure, "model-only");
 });
 
-test("ask_user forwards cancellation and timeout to its selector", async () => {
+test("ask_user forwards cancellation but ignores legacy selector timeouts", async () => {
   const tool = registerAskUser();
   const controller = new AbortController();
   let dialogOptions: any;
@@ -52,7 +52,7 @@ test("ask_user forwards cancellation and timeout to its selector", async () => {
   );
 
   assert.equal(dialogOptions.signal, controller.signal);
-  assert.equal(dialogOptions.timeout, 5_000);
+  assert.ok(!("timeout" in dialogOptions));
   assert.equal(result.content[0].text, "User selected: 2. JSON");
 });
 
@@ -63,6 +63,35 @@ function runAskUser(params: Record<string, unknown>, ui: Record<string, unknown>
     ui,
   });
 }
+
+test("ask_user never times out typed answers, including after a selection", async () => {
+  const params = { question: "Result?", timeout_ms: 1 };
+  const ui = {
+    async select(_title: string, choices: string[]) {
+      return choices.at(-1);
+    },
+    async input(_title: string, _placeholder: string, options: any) {
+      assert.ok(options.signal instanceof AbortSignal);
+      assert.ok(!("timeout" in options));
+      return "Ready";
+    },
+  };
+  for (const args of [params, { ...params, options: ["Not yet"], allow_custom: true }]) {
+    const result = await runAskUser(args, ui);
+    assert.equal(result.details.answer, "Ready");
+  }
+});
+
+test("ask_user still aborts the agent loop on dismissal", async () => {
+  const controller = new AbortController();
+  const result = await registerAskUser().execute(
+    "ask-user-test", { question: "Proceed?", options: ["Yes", "No"] }, controller.signal, () => undefined,
+    { hasUI: true, abort: () => controller.abort(), ui: { select: async () => undefined } },
+  );
+  assert.ok(controller.signal.aborted);
+  assert.equal(result.details.cancelled, true);
+  assert.equal(result.details.answer, null);
+});
 
 test("ask_user shows the details the user has to act on in the selector", async () => {
   let shown = "";

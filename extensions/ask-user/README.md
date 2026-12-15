@@ -19,7 +19,8 @@ Parameters:
 - `options` — optional list of selectable answers, capped at 12 unique non-empty choices.
 - `allow_custom` — allow a typed custom answer. Defaults to `false` when options are supplied and `true` when no options are supplied.
 - `custom_prompt` — prompt shown under the question and details when collecting a custom answer.
-- `timeout_ms` — optional timeout; timeout is treated as cancellation.
+
+Questions wait without a countdown, including while you type a custom answer. Dismissing the dialog stops the agent loop without choosing an answer.
 
 On Pi 0.99+ the tool uses `model-only` exposure: it is declared to the model but never callable from codemode scripts or other tools.
 
