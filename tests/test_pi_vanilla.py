@@ -44,6 +44,15 @@ def test_default_provider_is_the_plan_login(tmp_path, auth, provider):
     assert launched["key"] is None
 
 
+def test_missing_login_ignores_sequoia_plutil_diagnostic(tmp_path):
+    tool = tmp_path / "plutil"
+    tool.write_text("#!/bin/sh\necho 'File does not exist'\nexit 1\n")
+    tool.chmod(0o755)
+    launched = run_vanilla(tmp_path, None, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert launched["args"][:2] == ["--provider", "openai"]
+    assert launched["key"] is None
+
+
 def test_explicit_model_is_passed(tmp_path):
     launched = run_vanilla(tmp_path, {"openai": {"type": "oauth"}}, PI_VANILLA_MODEL="gpt-6.2-sol")
     assert launched["args"][:4] == ["--provider", "openai", "--model", "gpt-6.2-sol"]
