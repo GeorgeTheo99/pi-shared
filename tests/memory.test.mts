@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { memoryPrompt, readProjectMemory, writeProjectMemory } from "../extensions/_shared/project-memory.ts";
+import { memoryPrompt, memoryRestoreChoices, readProjectMemory, writeProjectMemory } from "../extensions/_shared/project-memory.ts";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,11 +16,12 @@ const { default: memoryExtension } = await import(extensionUrl);
 
 const tools = new Map<string, any>();
 const handlers = new Map<string, any>();
+const commands = new Map<string, any>();
 memoryExtension({
 	on(event: string, handler: any) {
 		handlers.set(event, handler);
 	},
-	registerCommand() {},
+	registerCommand(name: string, command: any) { commands.set(name, command.handler); },
 	registerTool(tool: any) {
 		tools.set(tool.name, tool);
 	},
@@ -127,6 +128,132 @@ test("writes keep a private rolling backup of the previous version", async () =>
 	await setSection(cwd, "B", "second");
 	assert.equal(readFileSync(`${path}.bak`, "utf8"), previous);
 	assert.equal(statSync(`${path}.bak`).mode & 0o777, 0o600);
+});
+
+test("space advice is conditional, cached and advisory; rejected growth never prunes", async () => {
+	const cwd = newProject();
+	await setSection(cwd, "A", "short");
+	const { path } = await read(cwd);
+	const healthy = await promptFor(cwd);
+	for (const size of [10_199, 10_200, 11_400, 11_401, 12_000]) {
+		writeFileSync(path, "x".repeat(size));
+		const prompt = memoryPrompt(cwd);
+		assert.equal(prompt.includes("Consolidate verified duplicates"), size >= 10_200 && size <= 11_400);
+		assert.equal(prompt.includes("9000 characters (75%)"), size > 11_400);
+		assert.match(prompt, /Preserve user decisions, preferences, pinned notes/);
+		assert.equal(existsSync(path + ".versions.json"), false);
+	}
+	await assert.rejects(setSection(cwd, "B", "more"), /memory_read.*9000 characters.*Retry only if safe/);
+	assert.equal((await read(cwd)).document.length, 12_000);
+	const result = await call("memory_write", { action: "replace", old_text: "x".repeat(12_000), new_text: "y".repeat(11_600) }, cwd);
+	assert.match(result.content[0].text, /Above 95%/);
+	assert.equal(await promptFor(cwd), healthy);
+});
+
+test("under pressure protect named and inline decisions even on exact edits", async () => {
+	const cwd = newProject();
+	await setSection(cwd, "User decisions", "Use the local runner.");
+	await setSection(cwd, "Setup", "Pinned: use local backups.");
+	await setSection(cwd, "Long", "x".repeat(10_500));
+	const { path, document } = await read(cwd);
+	await assert.rejects(setSection(cwd, "User decisions", ""), /protected sections/);
+	await assert.rejects(call("memory_write", { action: "replace", old_text: "Pinned: use local backups.", new_text: "" }, cwd), /protected sections/);
+	assert.equal((await read(cwd)).document, document);
+	assert.equal(existsSync(path + ".versions.json"), false);
+	await setSection(cwd, "Long", "x");
+	assert.match((await read(cwd)).document, /Use the local runner/);
+});
+
+test("restore is explicit, reversible, byte-exact and refreshes only after confirmation", async () => {
+	const cwd = newProject();
+	await setSection(cwd, "Setup", "short");
+	const { path } = await read(cwd);
+	const original = "## Setup\r\nOld wording " + "x".repeat(512) + "\r\n";
+	writeFileSync(path, original);
+	await setSection(cwd, "Setup", "concise");
+	await setSection(cwd, "Later", "preserve this edit");
+	const current = (await read(cwd)).document;
+	assert.equal(statSync(path + ".versions.json").mode & 0o777, 0o600);
+	assert.doesNotMatch(await promptFor(cwd), /Old wording/);
+	const command = commands.get("memory");
+	let confirm = false;
+	const ui = {
+		select: async (_: string, labels: string[]) => {
+			assert.doesNotMatch(labels.join(), /Old wording|preserve this edit/);
+			return labels[0];
+		},
+		confirm: async (_: string, warning: string) => { assert.match(warning, /all later edits/); return confirm; },
+		notify: (_: string, level: string) => assert.equal(level, "info"),
+	};
+	await assert.rejects(command("restore", { cwd, ui, mode: "rpc" }), /interactive terminal/);
+	await command("restore", { cwd, ui, mode: "tui" });
+	assert.equal((await read(cwd)).document, current);
+	confirm = true;
+	await command("restore", { cwd, ui, mode: "tui" });
+	assert.equal(readFileSync(path, "utf8"), original);
+	assert.equal(readFileSync(path + ".bak", "utf8"), current);
+	assert.match(await promptFor(cwd), /Old wording/);
+	await command("restore", { cwd, ui, mode: "tui" });
+	assert.equal((await read(cwd)).document, current);
+});
+
+test("repairs do not checkpoint suspected credentials and unsafe versions cannot be restored", async () => {
+	const cwd = newProject();
+	await setSection(cwd, "Setup", "safe");
+	const { path } = await read(cwd);
+	writeFileSync(path, "## Setup\ntoken: fixture\n" + "x".repeat(300));
+	await setSection(cwd, "Setup", "safe");
+	assert.equal(existsSync(path + ".versions.json"), false);
+	writeFileSync(path, "## Setup\n" + "x".repeat(12_500));
+	await setSection(cwd, "Setup", "safe");
+	await assert.rejects(memoryRestoreChoices(cwd)[0].restore(), /character limit/);
+	assert.match((await read(cwd)).document, /safe/);
+});
+
+test("history stays bounded and refuses stale, corrupt, cross-project or linked recovery", async () => {
+	const cwd = newProject();
+	await setSection(cwd, "Setup", "x".repeat(10_500));
+	for (let i = 0; i < 12; i++) await setSection(cwd, "Count", String(i));
+	const choices = memoryRestoreChoices(cwd);
+	assert.equal(choices.length, 10);
+	await setSection(cwd, "Later", "concurrent edit");
+	await assert.rejects(choices[0].restore(), /changed/);
+	const { path, document } = await read(cwd);
+	const history = path + ".versions.json";
+	const other = newProject();
+	await setSection(other, "A", "another project");
+	const otherHistory = (await read(other)).path + ".versions.json";
+	writeFileSync(otherHistory, readFileSync(history), { mode: 0o600 });
+	assert.throws(() => memoryRestoreChoices(other), /Invalid project memory versions/);
+	const selected = memoryRestoreChoices(cwd)[0];
+	writeFileSync(history, "broken");
+	await assert.rejects(selected.restore(), /Invalid project memory versions/);
+	rmSync(history);
+	symlinkSync(otherHistory, history);
+	await assert.rejects(setSection(cwd, "Setup", "shorter"));
+	assert.throws(() => memoryRestoreChoices(cwd));
+	assert.equal((await read(cwd)).document, document);
+	rmSync(history);
+	await setSection(cwd, "Setup", "shorter");
+	const target = join(newProject(), "target.md");
+	writeFileSync(target, "outside");
+	rmSync(path);
+	symlinkSync(target, path);
+	assert.throws(() => memoryRestoreChoices(cwd));
+	assert.equal(readFileSync(target, "utf8"), "outside");
+});
+
+test("no version history or project guidance in job memory; no child or runner restore", async () => {
+	const cwd = newProject();
+	const env = scope();
+	const set = { action: "set_section" as const, section: "Notes" };
+	const big = await writeProjectMemory(cwd, { ...set, content: "x".repeat(11_500) }, { env });
+	assert.doesNotMatch(memoryPrompt(cwd, env) + big.text, /9000 characters|Above 95%/);
+	await writeProjectMemory(cwd, { ...set, content: "short" }, { env });
+	assert.equal(existsSync(big.location.path + ".versions.json"), false);
+	for (const extra of [{ PI_SUBAGENT_DEPTH: "1" }, { PI_JOBS_WORKSPACE: "" }, { PI_JOBS_RUN_ID: "1" }, { PI_JOBS_CHAT_ID: "1" }]) {
+		assert.throws(() => memoryRestoreChoices(cwd, { PI_MEMORY_DIR: memoryDir, ...extra }), /top-level/);
+	}
 });
 
 test("an aborted write does not modify the memory", async () => {

@@ -3,9 +3,7 @@ import { writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { atomicWriteText, withInterprocessLock } from "./file-lock.ts";
 import { checkMemoryMutation, readPlainMemory } from "./memory-file.ts";
-import { looksSecretish, MAX_MEMORY_CHARS, MEMORY_STAMP, parseMemoryDocument, scanHeadings } from "./project-memory.ts";
-
-const protectedNotes = /\b(?:owners?|users?|decisions?|polic(?:y|ies)|pinned|protected|preferences?|do not (?:delete|remove|archive))\b/i;
+import { looksSecretish, MAX_MEMORY_CHARS, MEMORY_STAMP, parseMemoryDocument, PROTECTED_NOTES, scanHeadings } from "./project-memory.ts";
 
 function revision(path: string, text: string) {
 	return createHash("sha256").update(path).update("\0").update(text).digest("hex");
@@ -41,7 +39,7 @@ function inspect(path: string, text: string, stat: ReturnType<typeof readPlainMe
 		if (content.trim()) compare("body", content, line);
 		return {
 			id: i + 1, line, chars: lines.slice(starts[i], starts[i + 1]).join("\n").length,
-			updated, ageDays: updated ? ageDays(time) : null, protected: protectedNotes.test(`${title}\n${body}`),
+			updated, ageDays: updated ? ageDays(time) : null, protected: PROTECTED_NOTES.test(`${title}\n${body}`),
 		};
 	});
 	lines.forEach((line, i) => {

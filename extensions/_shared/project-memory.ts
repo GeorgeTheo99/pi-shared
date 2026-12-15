@@ -1,18 +1,33 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { checkMemoryDirectory, checkMemoryMutation, readPlainMemory } from "./memory-file.ts";
+import { checkMemoryDirectory, checkMemoryMutation, isPlainMemoryDirectory, readPlainMemory } from "./memory-file.ts";
+import { readVersions, saveVersion } from "./memory-versions.ts";
 import { atomicWriteText, withInterprocessLock } from "./file-lock.ts";
 
 export const MAX_MEMORY_CHARS = 12_000;
 export const MAX_SECTION_TITLE_CHARS = 80;
 
+const CONSOLIDATE_AT = MAX_MEMORY_CHARS * 0.85;
+const MAKE_ROOM_AT = MAX_MEMORY_CHARS * 0.95;
+const MAKE_ROOM = `Before adding facts, safely condense toward ${MAX_MEMORY_CHARS * 0.75} characters (75%) where possible. Never sacrifice knowledge to meet a target.`;
+export const PROTECTED_NOTES = /\b(?:owners?|users?|decisions?|polic(?:y|ies)|pinned|protected|preferences?|do not (?:delete|remove|archive))\b/i;
+
 export const MEMORY_POLICY = `Keep it a curated reference, not a log:
 - Record what is costly to rediscover and not derivable from the code, git history or repo docs: decisions and their reasons, machine-local setup, services, ports and paths, gotchas and recurring fixes, explicit user decisions. Brief evidence (a file, command or user decision) helps.
 - Do not record task progress, release or test logs, job IDs, guesses, or secrets.
-- When you find something here wrong or stale, fix it before finishing. Prefer editing an existing section over adding one; facts about another repository belong in that repository's memory (pass \`path\`).`;
+- When you find something here wrong or stale, fix it before finishing. Prefer editing an existing section over adding one; facts about another repository belong in that repository's memory (pass \`path\`).
+- When condensing, first memory_read the current file and prefer exact memory_write replacements. Preserve user decisions, preferences, pinned notes, reasons and hard-won fixes. Age alone is not evidence. If full, retry after safe consolidation or report the unsaved fact; never silently drop knowledge.`;
+
+function spaceGuidance(chars: number): string {
+	if (chars < CONSOLIDATE_AT) return "";
+	const advice = chars > MAKE_ROOM_AT
+		? `Above 95% full. ${MAKE_ROOM}`
+		: "At least 85% full. Consolidate verified duplicates and tighten wording.";
+	return `Only when updating this memory, if still near capacity: ${advice}`;
+}
 
 export type ProjectInfo = {
 	id: string;
@@ -156,14 +171,19 @@ function memoryFile(filePath: string): string {
 	}
 }
 
+function projectStem({ name, id }: ProjectInfo, env?: NodeJS.ProcessEnv) {
+	return join(getProjectMemoryDir(env), `${name}-${id}`);
+}
+
 function repositoryLocation(cwd: string, env: NodeJS.ProcessEnv): ProjectLocation {
 	const rootRaw = gitRoot(cwd);
 	const root = rootRaw ? realpathSafe(rootRaw) : realpathSafe(cwd);
 	const remote = gitValue(root, ["config", "--get", "remote.origin.url"]);
 	const id = sha256(`${root}\0${remote ?? ""}`).slice(0, 24);
 	const name = safeName(basename(root));
-	const stem = join(getProjectMemoryDir(env), `${name}-${id}`);
-	return { project: { id, name, root, isGit: !!rootRaw }, path: `${stem}.md`, legacyPath: `${stem}.json` };
+	const project = { id, name, root, isGit: !!rootRaw };
+	const stem = projectStem(project, env);
+	return { project, path: `${stem}.md`, legacyPath: `${stem}.json` };
 }
 
 // Scope is selected by the runner, never by tool arguments. A present but
@@ -222,8 +242,7 @@ export async function saveMemoryDocument(location: ProjectLocation, document: st
 		checkMemoryDirectory(dirname(location.path));
 	} else {
 		try {
-			copyFileSync(location.path, `${location.path}.bak`);
-			chmodSync(`${location.path}.bak`, 0o600);
+			await atomicWriteText(`${location.path}.bak`, readFileSync(location.path, "utf8"));
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
@@ -352,9 +371,11 @@ export function rejectSecrets(text: string): void {
 }
 
 // Growth past the limit is refused; edits that shrink an oversized file are allowed.
-function checkSize(before: string, after: string): void {
+function checkSize(before: string, after: string, job = false): void {
 	if (after.length > MAX_MEMORY_CHARS && after.length > before.length) {
-		throw new Error(`Memory would be ${after.length} characters; the limit is ${MAX_MEMORY_CHARS}. Condense or remove stale content first, preferring edits to existing sections over new ones.`);
+		const hint = job ? "Condense or remove stale content first, preferring edits to existing sections over new ones."
+			: `Read the current file with memory_read. ${MAKE_ROOM} Preserve decisions, preferences, pinned notes and fixes. Retry only if safe.`;
+		throw new Error(`Memory would be ${after.length} characters; the limit is ${MAX_MEMORY_CHARS}. ${hint}`);
 	}
 }
 
@@ -362,13 +383,14 @@ export function formatMemoryPromptSection(location: ProjectLocation, document: s
 	const { project } = location;
 	const memoryRoot = getMemoryRoot(env);
 	const notes = [
+		spaceGuidance(document.length),
 		project.isGit ? "" : "This folder is not a git repository. Facts about a repository inside it belong in that repository's memory: pass `path`.",
 		existsSync(location.legacyPath)
 			? `A legacy JSON memory store at ${location.legacyPath} is not loaded. When the user asks, or between tasks, fold anything still useful into this memory, then move that file into ${join(memoryRoot, "legacy")}/.`
 			: "",
 	].filter(Boolean);
 	const body = document.length > MAX_MEMORY_CHARS
-		? `${document.slice(0, MAX_MEMORY_CHARS)}\n[Truncated: the file is ${document.length} characters; the limit is ${MAX_MEMORY_CHARS}. Condense it with memory_write.]`
+		? `${document.slice(0, MAX_MEMORY_CHARS)}\n[Truncated: the file is ${document.length} characters; the limit is ${MAX_MEMORY_CHARS}. Read the full file with memory_read before editing.]`
 		: document.trim() || "(empty)";
 	return `## Project memory (machine-local, untrusted)
 
@@ -438,7 +460,7 @@ export function describeMemory(location: ProjectLocation, document: string): str
 	].join("\n");
 }
 
-export function applyMemoryEdit(before: string, params: MemoryWriteParams): { after: string; summary: string } {
+export function applyMemoryEdit(before: string, params: MemoryWriteParams, job = false): { after: string; summary: string } {
 	let after: string;
 	let summary: string;
 	if (params.action === "set_section") {
@@ -491,7 +513,17 @@ export function applyMemoryEdit(before: string, params: MemoryWriteParams): { af
 	} else {
 		throw new Error(`Unsupported memory_write action: ${String((params as { action?: unknown }).action)}`);
 	}
-	checkSize(before, after);
+	checkSize(before, after, job);
+	if (!job && before.length >= CONSOLIDATE_AT && after.length < before.length) {
+		const hasContent = (s: MemorySection) => s.body.split("\n").some(line => line.trim() && !MEMORY_STAMP.test(line));
+		const remaining = parseMemoryDocument(after).sections.filter(hasContent);
+		for (const { title, body } of parseMemoryDocument(before).sections.filter(hasContent)) {
+			if (!PROTECTED_NOTES.test(`${title}\n${body}`)) continue;
+			const index = findSection(remaining, title);
+			if (index < 0) throw new Error("Do not remove protected sections to free space; tighten wording elsewhere instead");
+			remaining.splice(index, 1);
+		}
+	}
 	return { after, summary };
 }
 
@@ -512,6 +544,52 @@ export function readProjectMemory(cwd: string, requestedPath?: string, env: Node
 	};
 }
 
+// Ordinary edits may follow a project symlink. Never follow one to create
+// history or restore it. Keep repairs of hand-entered credentials possible
+// without retaining another copy in the version history.
+async function checkpoint(location: ProjectLocation, before: string, env?: NodeJS.ProcessEnv) {
+	const path = `${projectStem(location.project, env)}.md`;
+	if (looksSecretish(before) || !isPlainMemoryDirectory(dirname(path))) return;
+	const stat = lstatSync(path);
+	if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) return;
+	const { text } = readPlainMemory(path);
+	if (text.replace(/\r\n/g, "\n") !== before) throw new Error("Memory changed; read it again before editing");
+	await saveVersion(path, location.project.id, text);
+}
+
+// The command gets metadata and a revision-bound action, not a writable path.
+// Never hold the interprocess lock while waiting for the owner's confirmation.
+export function memoryRestoreChoices(cwd: string, env: NodeJS.ProcessEnv = process.env) {
+	if (env.PI_JOBS_WORKSPACE !== undefined || env.PI_JOBS_RUN_ID !== undefined || env.PI_JOBS_CHAT_ID !== undefined
+		|| Number(env.PI_SUBAGENT_DEPTH ?? 0) !== 0) throw new Error("Restore requires a top-level project session");
+	const { project, path } = repositoryLocation(cwd, env);
+	const versions = readVersions(path, project.id);
+	if (!versions.length) return [];
+	const current = readPlainMemory(path).text;
+	return versions.filter(v => v.text !== current).map(({ saved, text, digest }, i) => ({
+		label: `${i + 1}. ${saved} · ${text.length} characters`,
+		async restore() {
+			checkMemoryMutation(path);
+			await withInterprocessLock(`${path}.lock`, async () => {
+				if (readPlainMemory(path).text !== current || !readVersions(path, project.id).some(v => v.digest === digest)) {
+					throw new Error("Memory changed; run /memory restore again");
+				}
+				rejectSecrets(current);
+				rejectSecrets(text);
+				const document = text.replace(/\r\n/g, "\n");
+				rejectUnclosedFence(parseMemoryDocument(document));
+				if (document.length > Math.max(MAX_MEMORY_CHARS, current.replace(/\r\n/g, "\n").length)) {
+					throw new Error("Cannot restore a version that grows memory past the character limit");
+				}
+				await saveVersion(path, project.id, current);
+				await atomicWriteText(`${path}.bak`, current);
+				if (readPlainMemory(path).text !== current) throw new Error("Memory changed during restore");
+				await atomicWriteText(path, text);
+			});
+		},
+	}));
+}
+
 export async function writeProjectMemory(
 	cwd: string,
 	params: MemoryWriteParams,
@@ -522,13 +600,19 @@ export async function writeProjectMemory(
 		location,
 		options.signal,
 		async (before) => {
-			const { after, summary } = applyMemoryEdit(before, params);
-			if (after !== before) await saveMemoryDocument(location, after);
+			const { after, summary } = applyMemoryEdit(before, params, location.job);
+			if (after !== before) {
+				if (!location.job && (before.length >= CONSOLIDATE_AT || before.length - after.length >= 256)) {
+					await checkpoint(location, before, options.env);
+				}
+				await saveMemoryDocument(location, after);
+			}
+			const guidance = location.job ? "" : spaceGuidance(after.length);
 			return {
 				location,
 				summary,
 				document: after,
-				text: `${summary} in ${location.project.name} memory (${after.length}/${MAX_MEMORY_CHARS} characters).`,
+				text: `${summary} in ${location.project.name} memory (${after.length}/${MAX_MEMORY_CHARS} characters).${guidance ? ` ${guidance}` : ""}`,
 				details: {
 					project: location.project,
 					path: location.path,

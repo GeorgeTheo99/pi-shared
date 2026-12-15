@@ -6,6 +6,7 @@ import {
 	describeMemory,
 	detectProject,
 	memoryPrompt,
+	memoryRestoreChoices,
 	getProjectMemoryDir,
 	readMemoryDocument,
 	readProjectMemory,
@@ -133,13 +134,29 @@ export default function memoryExtension(pi: ExtensionAPI) {
 	pi.registerTool(memoryWrite);
 
 	pi.registerCommand("memory", {
-		description: "Show the machine-local project memory. Args: path, help.",
+		description: "Show the machine-local project memory. Args: path, restore, help.",
 		handler: async (args, ctx) => {
 			const mode = args.trim().toLowerCase();
+			if (mode === "restore") {
+				if (ctx.mode !== "tui") throw new Error("/memory restore requires an interactive terminal");
+				try {
+					const choices = memoryRestoreChoices(ctx.cwd);
+					if (!choices.length) return ctx.ui.notify("No saved project memory versions to restore.", "info");
+					const selected = await ctx.ui.select("Restore project memory (newest first)", choices.map(c => c.label));
+					const choice = choices.find(c => c.label === selected);
+					if (!choice || !await ctx.ui.confirm("Replace project memory?", `${choice.label}\nThis rolls back all later edits. The current file will be saved as a recoverable version.`)) return;
+					await choice.restore();
+					snapshot = undefined;
+					ctx.ui.notify("Project memory restored. The previous version is available in /memory restore.", "info");
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
 			const location = detectProject(ctx.cwd);
 			let content: string;
 			if (mode === "path") content = location.path;
-			else if (mode === "help") content = `Usage: /memory [path]. Project memory is one Markdown file per repository under ${getProjectMemoryDir()}, edited with memory_write or by hand.`;
+			else if (mode === "help") content = `Usage: /memory [path|restore|help]. Project memory is one Markdown file per repository under ${getProjectMemoryDir()}, edited with memory_write or by hand.`;
 			else {
 				try {
 					content = describeMemory(location, readMemoryDocument(location));

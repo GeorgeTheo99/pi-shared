@@ -406,7 +406,8 @@ The built-in policy is equivalent to:
 - `extensions/memory` — machine-local, project-only memory:
   - stores one curated Markdown file per repository in `~/.pi/memory/projects/`, limited to 12,000 characters (growth past the limit is refused)
   - injects the file once per session (refreshed after compaction) as untrusted project context, together with the memory policy
-  - provides `memory_read` and `memory_write` (`set_section`, `replace`, optional `path` to target another repository) plus `/memory [path|help]`
+  - provides `memory_read` and `memory_write` (`set_section`, `replace`, optional `path` to target another repository) plus `/memory [path|restore|help]`
+  - guides the active model to consolidate on writes near capacity, with private recovery snapshots and an optional confirmed restore; no scheduler or separate model call
   - global memory is intentionally not implemented; store only durable facts that are costly to rediscover and not derivable from the repository, never secrets, task progress, logs, or guesses
 - `extensions/websearch` — local-search MCP-backed web tools:
   - `web_search` calls the MCP broker tool `web_search(query, num_results)`, plus an optional plain-language `objective` (`deep_research` sends its question); brokers that reject `objective` are retried without it

@@ -21,6 +21,16 @@ Data safety:
 - The file is limited to 12,000 characters. Writes that would grow it past the limit are refused, so it must be condensed rather than silently cut; edits that shrink an oversized, hand-edited file are allowed.
 - Text that looks like a credential (tokens, keys, JWTs, `Bearer` headers, URLs with passwords) is refused. This is a best-effort check, not a guarantee.
 
+## Keeping space free
+
+No schedule, separate model call, or pi-jobs installation is needed. Pi gets guidance in the ordinary session prompt and after writes. It acts **when updating memory**, not just because a file was opened:
+
+- At 85% (10,200 characters), consolidate verified duplicates and tighten wording.
+- Above 95% (11,400), try to make room before adding facts, aiming for 75% (9,000) only when safe.
+- If a write exceeds the limit, the tool refuses it. Pi should re-read, condense safely and retry, or say what couldn't be saved.
+
+These are instructions for the active model, not automatic pruning. Preserve decisions, preferences, pinned notes, reasons and troubleshooting fixes. Age alone is not evidence. As a backstop, shrinking a file at or above 85% cannot remove or empty a section flagged by the owner-review heuristic below. This doesn't verify the meaning of rewritten text.
+
 ## Tools
 
 - `memory_read` — return the current memory file. `path` reads the memory of the repository containing that file or directory.
@@ -33,15 +43,19 @@ Data safety:
 
 ## Prompt injection
 
-The memory file is read once per session and appended to the system prompt together with the memory policy, an untrusted-content notice and the current size. It is refreshed when a new session starts or after compaction; writes made during a session do not change that session's prompt, which keeps the prompt cache stable. Use `memory_read` for the current file.
+The memory file is read once per session and appended to the system prompt together with the memory policy, an untrusted-content notice and the current size. It is refreshed when a new session starts, after compaction or after an explicit restore; ordinary writes made during a session do not change that session's prompt, which keeps the prompt cache stable. Use `memory_read` for the current file.
 
 A legacy JSON store (`<project-name>-<project-id>.json`, from earlier versions) is not loaded; the prompt points to it so its useful facts can be folded into the Markdown file before it is moved into `~/.pi/memory/legacy/`.
 
 ## Command
 
 ```text
-/memory [path|help]
+/memory [path|restore|help]
 ```
+
+For recovery, `/memory restore` in the top-level interactive terminal lists saved versions of this project by time and size. Confirming replaces the **whole file**, including any later edits. Pi rechecks the selection and current document under lock, saves the displaced document as a recoverable version, and refreshes the next prompt. Cancel to leave memory untouched. No restore tool is exposed to the model.
+
+Before a write to a file already at 85% or more, or a reduction of at least 256 characters at any size, Pi saves the original in `<file>.versions.json` (mode `0600`, up to 10 distinct versions and 1 MiB). This history is separate from the rolling `.bak`, manual archives, and prompt. It applies to plain project files, not linked paths, files over 1 MiB, or suspected credentials. An unsafe or invalid history blocks checkpointing rather than silently overwriting it. Restore rejects possible credentials, unclosed fences and growth past the character limit. Don't edit concurrently by hand.
 
 ## Job workspaces
 

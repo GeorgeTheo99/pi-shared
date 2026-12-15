@@ -378,7 +378,9 @@ guarantee answers, or lock shared files.
 
 Each repository gets one curated, machine-local Markdown memory file (12,000
 characters at most), loaded once per session as untrusted context and edited
-with `memory_read`, `memory_write`, and `/memory`. There is no global or
+with `memory_read`, `memory_write`, and `/memory`. Near capacity, Pi is guided
+to condense notes during normal updates. `/memory restore` can recover a saved
+version. No scheduled jobs are needed. There is no global or
 cross-machine memory service. Do not store secrets. Opted-in pi-jobs runs use
 separate job memory and optional read-only project context. Review a single file
 with `bin/pi-memory-review FILE.md --json` (metadata only).

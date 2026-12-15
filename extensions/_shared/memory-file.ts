@@ -3,10 +3,14 @@ import { dirname, resolve } from "node:path";
 
 // Unlike interactive project memory, a job or maintenance operation must never
 // follow a link. Allow macOS's standard /tmp and /var aliases, not custom ones.
-export function checkMemoryDirectory(directory: string): void {
+export function isPlainMemoryDirectory(directory: string): boolean {
 	const absolute = resolve(directory);
 	const expected = process.platform === "darwin" ? absolute.replace(/^\/(tmp|var)(?=\/|$)/, "/private/$1") : absolute;
-	if (realpathSync.native(absolute) !== expected) throw new Error("Linked memory directories are not allowed");
+	return realpathSync.native(absolute) === expected;
+}
+
+export function checkMemoryDirectory(directory: string): void {
+	if (!isPlainMemoryDirectory(directory)) throw new Error("Linked memory directories are not allowed");
 }
 
 export function checkMemoryMutation(path: string): void {
