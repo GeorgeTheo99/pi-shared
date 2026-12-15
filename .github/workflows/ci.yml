@@ -1,9 +1,9 @@
 name: CI
 
 on:
+  # Trusted main pushes are checked locally before publication. External
+  # changes stay on GitHub-hosted runners, never on a maintainer's Mac.
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

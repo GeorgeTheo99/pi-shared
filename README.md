@@ -600,9 +600,18 @@ local links/heading anchors and feature/resource inventory coverage—it does **
 prove prose correct. Reviewers must check that each feature has a clear title,
 useful explanation, implementation evidence, and relevant behavioral tests.
 
-CI (`.github/workflows/ci.yml`) runs `npm run typecheck`, `npm test`, and
-`python -m pytest tests` on macOS. Locally, run `npm ci --prefix tools/typecheck`
-once to install the pinned type-check toolchain before `npm run typecheck`.
+**Developing on another machine?** Push a branch and open a pull request.
+GitHub runs `npm run typecheck`, `npm test`, and `python -m pytest tests` on a
+hosted Mac for pull requests and manual CI runs (`.github/workflows/ci.yml`).
+You don't need the maintainer's VM tooling. Locally, run
+`npm ci --prefix tools/typecheck` to install the pinned type-check toolchain
+before `npm run typecheck`.
+
+The maintainer's publication checkout gates direct pushes to `main` on a
+passing test result for the exact commit in a disposable macOS VM. This
+is a **local** check, not a repository-wide rule. A direct push from another
+checkout or a web edit skips that gate and doesn't trigger the full hosted
+suite. Use a pull request instead. GitHub security checks remain independent.
 Extensions import only `extensions/_shared/`, never another extension.
 Real-Keychain Apple tests run locally on macOS; hosted CI skips those five checks
 unless `PI_APPLE_KEYCHAIN_TESTS=1` explicitly enables them in a usable security
