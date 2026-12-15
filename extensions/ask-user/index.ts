@@ -46,24 +46,15 @@ function textResult(text: string, details: AskUserDetails) {
 	};
 }
 
-function dialogOptions(timeoutMs: number | undefined, signal: AbortSignal | undefined) {
-	return {
-		signal,
-		...(typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
-			? { timeout: timeoutMs }
-			: {}),
-	};
-}
-
 const askUserTool = defineTool({
 	name: "ask_user",
 	label: "Ask User",
 	description:
-		`Ask the user an interactive multiple-choice question (max ${MAX_DIALOG_LINES} lines / ${MAX_DIALOG_CHARS} chars across question, details, and custom_prompt). Stand-alone only: include any exact commands/steps in details. For longer explanations, write a normal reply ending with 'Reply "proceed"'. Dismissing or timing out aborts the agent loop — never assume an answer.`,
+		`Ask the user an interactive multiple-choice question (max ${MAX_DIALOG_LINES} lines / ${MAX_DIALOG_CHARS} chars across question, details, and custom_prompt). Stand-alone only: include any exact commands/steps in details. For longer explanations, write a normal reply ending with 'Reply "proceed"'. Questions wait indefinitely. Dismissing a question aborts the agent loop — never assume an answer.`,
 	promptSnippet: "Ask the user a short standalone question with selectable options",
 	promptGuidelines: [
 		`Use ask_user only when blocked on an explicit user decision or user-only action (keep within ${MAX_DIALOG_LINES} lines / ${MAX_DIALOG_CHARS} chars; put exact commands in details). For longer plans, reply in prose asking for 'proceed'.`,
-		"Call ask_user via native tool calls only (never emit `<ask_user>` XML). If dismissed/timed out, stop and wait for the next user message.",
+		"Call ask_user via native tool calls only (never emit `<ask_user>` XML). If dismissed, stop and wait for the next user message.",
 	],
 	parameters: Type.Object({
 		question: Type.String({
@@ -87,9 +78,6 @@ const askUserTool = defineTool({
 		custom_prompt: Type.Optional(
 			Type.String({ description: "Prompt to show when collecting a custom answer" }),
 		),
-		timeout_ms: Type.Optional(
-			Type.Number({ description: "Optional timeout in milliseconds. Timeout is treated as cancellation." }),
-		),
 	}),
 	executionMode: "sequential",
 	// Asks the user, so codemode scripts must not call it (Pi 0.99+).
@@ -111,9 +99,7 @@ const askUserTool = defineTool({
 			wasCustom: false,
 		};
 
-		// Build a tool result that returns control to the user when they decline,
-		// dismiss, or time out the prompt. ctx.abort() halts the agent loop so the
-		// model cannot continue assuming an answer.
+		// Stop the agent loop on dismissal so the model cannot assume an answer.
 		const cancelledResult = (details: AskUserDetails) => {
 			try {
 				ctx.abort();
@@ -122,7 +108,7 @@ const askUserTool = defineTool({
 				// runner-side error so we still return a well-formed tool result.
 			}
 			return textResult(
-				"User did not answer the question (declined, dismissed, or timed out). The agent loop has been aborted and control is returned to the user. Do NOT assume an answer, do NOT pick a default, and do NOT continue the prior task. Wait for the user's next message before taking any further action.",
+				"User did not answer the question. The agent loop has been aborted and control is returned to the user. Do NOT assume an answer, do NOT pick a default, and do NOT continue the prior task. Wait for the user's next message before taking any further action.",
 				details,
 			);
 		};
@@ -156,11 +142,7 @@ const askUserTool = defineTool({
 		}
 
 		if (options.length === 0) {
-			const answer = await ctx.ui.input(
-				inputPrompt,
-				"Type your answer",
-				dialogOptions(params.timeout_ms, signal),
-			);
+			const answer = await ctx.ui.input(inputPrompt, "Type your answer", { signal });
 			const trimmed = answer?.trim();
 			if (!trimmed) {
 				return cancelledResult({ ...baseDetails, cancelled: true, wasCustom: true });
@@ -175,18 +157,14 @@ const askUserTool = defineTool({
 		const existing = new Set(options);
 		const customLabel = customOptionLabel(existing);
 		const displayedOptions = allowCustom ? [...options, customLabel] : options;
-		const selected = await ctx.ui.select(prompt, displayedOptions, dialogOptions(params.timeout_ms, signal));
+		const selected = await ctx.ui.select(prompt, displayedOptions, { signal });
 
 		if (!selected) {
 			return cancelledResult({ ...baseDetails, cancelled: true });
 		}
 
 		if (selected === customLabel) {
-			const answer = await ctx.ui.input(
-				inputPrompt,
-				"Type your answer",
-				dialogOptions(params.timeout_ms, signal),
-			);
+			const answer = await ctx.ui.input(inputPrompt, "Type your answer", { signal });
 			const trimmed = answer?.trim();
 			if (!trimmed) {
 				return cancelledResult({ ...baseDetails, cancelled: true, wasCustom: true });
