@@ -425,7 +425,9 @@ test("invalid workspace identity and linked job, lock, backup or project files f
 });
 
 const reviewCli = fileURLToPath(new URL("../bin/pi-memory-review", import.meta.url));
-const review = async (file: string, ...args: string[]) => JSON.parse((await run(reviewCli, [file, "--json", ...args])).stdout);
+const ownerEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("PI_JOBS_")));
+const review = async (file: string, ...args: string[]) =>
+	JSON.parse((await run(reviewCli, [file, "--json", ...args], { env: ownerEnv })).stdout);
 
 test("memory review emits metadata only, never scans by default or follows links", async () => {
 	const file = join(newProject(), "memory.md");
@@ -440,8 +442,8 @@ test("memory review emits metadata only, never scans by default or follows links
 	assert.equal(report.possibleSecret, true);
 	assert.deepEqual(report.duplicates.map((d: any) => d.kind), ["body", "bullet"]);
 	assert.doesNotMatch(JSON.stringify(report), /private|decisions|token|fixture/i);
-	assert.doesNotMatch((await run(reviewCli, [file])).stdout, /private|decisions|token|fixture/i);
-	await assert.rejects(run(reviewCli, ["--json"]));
+	assert.doesNotMatch((await run(reviewCli, [file], { env: ownerEnv })).stdout, /private|decisions|token|fixture/i);
+	await assert.rejects(run(reviewCli, ["--json"], { env: ownerEnv }));
 	await assert.rejects(review(file, "--archive", "1", "--revision", report.revision));
 	const alias = join(newProject(), "memory.md");
 	symlinkSync(file, alias);
@@ -464,7 +466,9 @@ test("owner archival requires the reviewed revision, protects decisions and reta
 	await assert.rejects(archive("2"));
 	assert.equal(readFileSync(file, "utf8"), original + "concurrent edit");
 	writeFileSync(file, original);
-	await assert.rejects(run(reviewCli, [file, "--archive", "2", "--revision", revision], { env: { ...process.env, ...scope() } }));
+	for (const jobEnv of [scope(), { PI_JOBS_RUN_ID: "1" }, { PI_JOBS_CHAT_ID: "1" }]) {
+		await assert.rejects(run(reviewCli, [file, "--archive", "2", "--revision", revision], { env: { ...ownerEnv, ...jobEnv } }));
+	}
 	const { backupSuffix } = await archive("2");
 	assert.equal(readFileSync(file + backupSuffix, "utf8"), original);
 	assert.equal(statSync(file + backupSuffix).mode & 0o777, 0o600);
