@@ -1,0 +1,16 @@
+#!/bin/sh
+# Freeflow pairing CLI and lazy stdio MCP broker for Pi and Antigravity.
+set -eu
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+self=$0
+while [ -L "$self" ]; do
+  dir=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd -P)
+  target=$(readlink "$self")
+  case $target in
+    /*) self=$target ;;
+    *) self="$dir/$target" ;;
+  esac
+done
+root=$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)
+exec node "$root/lib/pi_freeflow.mjs" "$@"

@@ -42,6 +42,7 @@ bin/*
 !bin/pi-doctor
 !bin/pi-memory-review
 !bin/pi-agy-sync
+!bin/pi-freeflow
 
 # Per-project Pi config (e.g. .pi/enterprise-tools.json) is local-only;
 # pi-shared travels by git and should not carry per-machine activation state.

@@ -593,7 +593,7 @@ There are two intentional connection paths; `/mcp` is not a complete inventory o
 
 | Capability | Connection owner | Discovery |
 |---|---|---|
-| Configured servers such as Blender/FreeCAD/Peekaboo | Official Pi MCP (legacy adapter only during migration) | `/mcp`, codemode, `tool_search` |
+| Configured servers such as Blender/FreeCAD/Peekaboo/Freeflow | Official Pi MCP (legacy adapter only during migration) | `/mcp`, codemode, `tool_search` |
 | `browser_fetch`, `browser_inspect` | Native `pi-browser-capture` wrapper → independent browser-worker MCP | `dev_doctor` |
 | `web_search`, `web_fetch`, `deep_research` | Native wrappers → independent search MCP broker | `dev_doctor` |
 | `app_inspect`, `app_test` | In-process private-app browser runtime, not MCP | Pi tool inventory |

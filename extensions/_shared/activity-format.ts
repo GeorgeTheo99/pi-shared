@@ -133,6 +133,9 @@ function humanizeToolName(toolName: string): string {
 	const trimmed = toolName.trim();
 	if (trimmed.startsWith("mcp__")) {
 		const parts = trimmed.slice(5).split("__").filter(Boolean);
+		if (parts.length >= 2 && parts[1].startsWith(`${parts[0]}_`)) {
+			parts[1] = parts[1].slice(parts[0].length + 1);
+		}
 		if (parts.length > 0) {
 			return parts.join(" ");
 		}
@@ -903,7 +906,14 @@ export function classifyToolKind(toolName: string): ActivityToolKind {
 	) {
 		return "agent";
 	}
-	if (name.startsWith("browser_") || name.startsWith("app_") || name.startsWith("peekaboo")) {
+	if (
+		name.startsWith("browser_") ||
+		name.startsWith("app_") ||
+		name.startsWith("peekaboo") ||
+		name.startsWith("mcp__peekaboo__") ||
+		name.startsWith("freeflow") ||
+		name.startsWith("mcp__freeflow__")
+	) {
 		return "browser";
 	}
 	return "tool";
@@ -1025,6 +1035,7 @@ const TRUNCATED_JSON_STRING_KEYS = [
 	"target",
 	"element",
 	"selector",
+	"application",
 	"app",
 ];
 
@@ -1288,6 +1299,7 @@ export function formatToolTitle(
 					"target",
 					"element",
 					"selector",
+					"application",
 					"app",
 					"id",
 				);

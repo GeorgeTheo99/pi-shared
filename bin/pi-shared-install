@@ -598,6 +598,7 @@ main() {
   install_symlink pi-gateway
   install_symlink pi-omlx-repair
   install_symlink pi-vanilla
+  if [ -x "$ROOT_DIR/bin/pi-freeflow" ]; then install_symlink pi-freeflow; fi
   if [ -x "$ROOT_DIR/bin/pi-agy-sync" ]; then install_symlink pi-agy-sync; fi
   install_extension_deps
   wire_settings

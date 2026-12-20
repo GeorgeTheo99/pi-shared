@@ -1,6 +1,6 @@
 # Peekaboo for native macOS interaction
 
-Peekaboo is the opinionated choice for native macOS desktop interaction; always use it for this purpose rather than another desktop-control backend. This is reference documentation, not a Pi skill. It requires macOS 15+, a compatible Peekaboo CLI and Peekaboo.app (`/setup peekaboo` downloads and installs both), Pi's official MCP configuration (Pi 0.99+), and user-granted macOS permissions.
+Peekaboo is the opinionated choice for always-on native macOS desktop interaction; always use it for this purpose rather than another desktop-control backend unless an explicit [Freeflow](freeflow.md) pairing session is active or requested (never run two desktop controllers concurrently). This is reference documentation, not a Pi skill. It requires macOS 15+, a compatible Peekaboo CLI and Peekaboo.app (`/setup peekaboo` downloads and installs both), Pi's official MCP configuration (Pi 0.99+), and user-granted macOS permissions.
 
 Use the official MCP `peekaboo` server with its full advertised tool catalog. See [setup](peekaboo-setup.md) for the pinned release and permission owner. Pi normally owns the reasoning loop; prefer individual tools over launching another agent. Peekaboo's optional agent/analysis tools may require their own provider configuration and authorization for data transfer or cost. Do not configure provider credentials automatically. This documentation is guidance, not a sandbox, permission grant, or desktop lock.
 

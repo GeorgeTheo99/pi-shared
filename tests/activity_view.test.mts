@@ -1500,6 +1500,10 @@ test("pure helpers: human vs raw activity label formatting, path shortening, com
 	assert.equal(formatToolTitle("memory_read", {}, "/repo", "human"), "Read project memory");
 	assert.equal(formatToolTitle("memory_write", { section: "Architecture" }, "/repo", "human"), "Update project memory (Architecture)");
 	assert.equal(formatToolTitle("mcp__peekaboo__click", { label: "Submit" }, "/repo", "human"), "peekaboo click: Submit");
+	assert.equal(formatToolTitle("mcp__freeflow__inspect", { application: "Safari" }, "/repo", "human"), "freeflow inspect: Safari");
+	assert.equal(formatToolTitle("mcp__freeflow__freeflow_click", { label: "Continue" }, "/repo", "human"), "freeflow click: Continue");
+	assert.equal(classifyToolKind("mcp__freeflow__run"), "browser");
+	assert.equal(classifyToolKind("mcp__peekaboo__click"), "browser");
 	assert.equal(formatToolTitle("custom_mcp_tool", { title: "Check staging health" }, "/repo", "human"), "Check staging health");
 });
 

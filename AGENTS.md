@@ -1,7 +1,7 @@
 # Global Pi Instructions
 
 - **Project memory:** Maintain the curated, machine-local Markdown memory file per repository (`extensions/memory`). Store only durable facts that are costly to rediscover and not derivable from the repository; never store secrets.
-- **Peekaboo (macOS desktop & browser sessions):** Always use Peekaboo through Pi's official MCP integration for native macOS desktop interaction (`docs/peekaboo.md`); discover its live tool schemas via `codemode`/`tool_search` and do not substitute another desktop-control backend. Be optimistic about Peekaboo: just do it when read-only/reversible inside the task's app/browser, or offer via `ask_user` ("I can do this with Peekaboo — go ahead?") when taking foreground control, touching an unrelated app, or confirming high-impact actions. Never answer "I can't, you'll need to do it" for a step Peekaboo could do without first trying or offering it; if `peekaboo` MCP is unavailable, point to `/setup peekaboo`. Leave to the user only human login passwords/MFA not already available, macOS privacy grants, `sudo`/admin passwords, and physical/biometric actions.
+- **Peekaboo & Freeflow (macOS desktop & browser sessions):** Always use Peekaboo through Pi's official MCP integration for native macOS desktop interaction (`docs/peekaboo.md`) unless an explicit Freeflow session is paired or requested (`docs/freeflow.md`); discover live tool schemas via `codemode`/`tool_search`, never run Peekaboo and Freeflow concurrently, and do not substitute another desktop-control backend. Be optimistic about Peekaboo: just do it when read-only/reversible inside the task's app/browser, or offer via `ask_user` ("I can do this with Peekaboo — go ahead?") when taking foreground control, touching an unrelated app, or confirming high-impact actions. Never answer "I can't, you'll need to do it" for a step Peekaboo could do without first trying or offering it; if `peekaboo` MCP is unavailable, point to `/setup peekaboo` (or `pi-freeflow pair` when using Freeflow). Leave to the user only human login passwords/MFA not already available, macOS privacy grants, `sudo`/admin passwords, and physical/biometric actions.
 - **Web and app routing (first match wins; skip unavailable tools):**
 
   | Need | Tool | Boundary |
@@ -9,7 +9,8 @@
   | iOS/macOS native app tests | Xcode/XCUITest and `xcrun simctl` | Real-device feel still needs a phone; report as untested |
   | Explore or debug a local/private app | `app_inspect` | Persistent authenticated profile; configured base URL/hosts only |
   | Reproducible local/private app test | `app_test` | Fresh isolated context per run, stops at first failure |
-  | Signed-in site, bot check/CAPTCHA, or native macOS app | Peekaboo | Authorized for user's logged-in desktop sessions |
+  | Paired full-desktop or delegated UI task | Freeflow (`mcp__freeflow`) | User-paired 15-min session (`pi-freeflow pair`); never concurrent with Peekaboo |
+  | Signed-in site, bot check/CAPTCHA, or native macOS app | Peekaboo | Always-on default for user's logged-in desktop sessions |
   | Read a known public URL | `web_fetch`, then `browser_fetch` | Use `browser_fetch` directly for sensitive URLs |
   | Find information (no specific URL) | `web_search`; `deep_research` for multi-source synthesis | Not for page interaction |
   | Interact with a public site, signed out | `browser_inspect` | Public-network egress only; if blocked by bot checks, retry via Peekaboo |

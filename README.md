@@ -268,6 +268,13 @@ and read-only verification. Tool availability is not blanket action authorizatio
 the integration is not a sandbox or cross-session desktop lock. Screenshots and UI text
 returned to cloud models may also remain in Pi transcripts.
 
+For explicit 15-minute paired full-desktop sessions and delegated multi-step UI
+tasks powered by Freeflow.app (`desktop-engine`), `bin/pi-freeflow` provides a
+pairing CLI (`pi-freeflow pair|status|unpair`) and lazy stdio MCP broker
+(`pi-freeflow mcp`, `exposure: "codemode"`) that coexists with Peekaboo under a
+strict single-active-controller rule (never run both concurrently). See
+[Freeflow pairing and delegation](docs/freeflow.md).
+
 ## Agent workflows
 
 ### Structured questions

@@ -41,6 +41,7 @@ export const SECRET_PATTERNS: ReadonlyArray<readonly [kind: string, pattern: Reg
 	["slack token", /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
 	["aws access key", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
 	["google api key", /\bAIza[0-9A-Za-z_-]{35}\b/g],
+	["freeflow pairing token", /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi],
 	["jwt", /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g],
 ];
 

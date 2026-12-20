@@ -67,6 +67,8 @@ test("default stores are every ~/.config/<tool>/secrets plus PI_SECRET_DIRS", ()
 });
 
 test("well-known token formats are redacted without a store", () => {
+	const freeflowPairToken = "550E8400-E29B-41D4-A716-446655440000" + "7C9E6679-7425-40DE-944B-E07FC1F90AE7";
+	const singleUuid = "550e8400-e29b-41d4-a716-446655440000";
 	const input = [
 		`neon ${NEON}`,
 		`clerk ${STRIPE}`,
@@ -74,11 +76,13 @@ test("well-known token formats are redacted without a store", () => {
 		"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
 		"db postgres://app:Sup3rS3cretPassw0rd@ep-x.neon.tech/db",
 		`aws ${fake("AKIA", 16, "ABCDEFGH23")}`,
+		`freeflow ${freeflowPairToken} snapshot ${singleUuid}`,
 	].join("\n");
 	const { text, count } = redactText(input, noStore);
-	assert.equal(count, 6);
-	for (const leaked of [NEON, STRIPE, JWT, "Sup3rS3cretPassw0rd", "abc"]) assert.ok(!text.includes(leaked), leaked.slice(0, 8));
+	assert.equal(count, 7);
+	for (const leaked of [NEON, STRIPE, JWT, "Sup3rS3cretPassw0rd", "abc", freeflowPairToken]) assert.ok(!text.includes(leaked), leaked.slice(0, 8));
 	assert.match(text, /neon \[REDACTED neon api key\]/);
+	assert.match(text, /freeflow \[REDACTED freeflow pairing token\] snapshot 550e8400-e29b-41d4-a716-446655440000/);
 	assert.match(text, /postgres:\/\/app:\[REDACTED password\]@ep-x\.neon\.tech/);
 });
 
