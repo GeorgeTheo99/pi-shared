@@ -136,3 +136,63 @@ export async function runBackend(command: string, action: SetupAction, extra: st
 	if ((result.exitCode === 0) !== report.ok) throw new Error("Setup exit status contradicted its report; result is unverified.");
 	return report;
 }
+
+export type FreeflowSetupAction = "plan" | "status" | "apply" | "check" | "adopt" | "release";
+export interface FreeflowSetupReport {
+	schemaVersion: 1;
+	component: "freeflow";
+	action: FreeflowSetupAction;
+	ok: boolean;
+	summary: string;
+	actions: string[];
+	warnings: string[];
+	errors: string[];
+	nextSteps: string[];
+	planId?: string;
+	evidence: {
+		appPath: string;
+		installed: boolean;
+		version: string | null;
+		build: number | null;
+		bundleId: string | null;
+		cliPath: string;
+		cliPresent: boolean;
+		ownership: "missing" | "managed" | "independent" | "legacy" | "unknown";
+		controller: "freeflow" | "peekaboo" | "none" | "conflict";
+		mcpConfigured: boolean;
+		running: "not-tested" | "yes" | "no";
+		access: string;
+		permissions: Record<"accessibility" | "screenRecording" | "inputMonitoring", "unknown" | "granted" | "denied">;
+		desktop: "not-tested";
+	};
+}
+
+export function parseFreeflowReport(text: string, action: FreeflowSetupAction): FreeflowSetupReport {
+	if (Buffer.byteLength(text) > MAX_OUTPUT) throw new Error("Setup result exceeded its size limit.");
+	let value: any;
+	try { value = JSON.parse(text); } catch { throw new Error("Freeflow setup backend did not return versioned JSON. Update the owning pi-shared CLI; no automatic update was attempted."); }
+	const strings = (v: unknown) => Array.isArray(v) && v.length <= 50 && v.every(s => typeof s === "string" && s.length <= 4096);
+	const e = value?.evidence;
+	if (value?.schemaVersion !== 1 || value.component !== "freeflow" || value.action !== action ||
+		typeof value.ok !== "boolean" || typeof value.summary !== "string" || value.summary.length > 4096 ||
+		!["actions", "warnings", "errors", "nextSteps"].every(k => strings(value[k])) ||
+		(value.planId !== undefined && !/^[a-f0-9]{64}$/.test(value.planId)) ||
+		!e || typeof e.appPath !== "string" || typeof e.installed !== "boolean" ||
+		typeof e.cliPath !== "string" || typeof e.cliPresent !== "boolean" ||
+		!["missing", "managed", "independent", "legacy", "unknown"].includes(e.ownership) ||
+		!["freeflow", "peekaboo", "none", "conflict"].includes(e.controller) ||
+		typeof e.mcpConfigured !== "boolean" || !["not-tested", "yes", "no"].includes(e.running) ||
+		typeof e.access !== "string" || e.desktop !== "not-tested" ||
+		!["accessibility", "screenRecording", "inputMonitoring"].every(k => ["unknown", "granted", "denied"].includes(e.permissions?.[k]))) {
+		throw new Error("Unsupported or malformed Freeflow setup response. Update the owning pi-shared CLI; desktop readiness is unknown.");
+	}
+	return value;
+}
+
+export async function runFreeflowBackend(command: string, action: FreeflowSetupAction, extra: string[], signal: AbortSignal): Promise<FreeflowSetupReport> {
+	const applying = action === "apply" || action === "adopt" || action === "release";
+	const result = await runSetupProcess(command, ["freeflow", action, "--json", ...extra], signal, applying);
+	const report = parseFreeflowReport(result.stdout, action);
+	if ((result.exitCode === 0) !== report.ok) throw new Error("Freeflow setup exit status contradicted its report; result is unverified.");
+	return report;
+}

@@ -30,11 +30,11 @@ test('all capability IDs have slash completions and menu entries; no startup pro
   const commands = new Map<string, any>();
   setupExtension({ on() {}, registerCommand: (id: string, command: any) => commands.set(id, command) } as any);
   const command = commands.get('setup');
-  assert.deepEqual(command.getArgumentCompletions('').map((item: any) => item.value), ['peekaboo', ...CAPABILITIES.map(item => item.id)]);
+  assert.deepEqual(command.getArgumentCompletions('').map((item: any) => item.value), ['freeflow', 'peekaboo', ...CAPABILITIES.map(item => item.id)]);
   assert.equal(command.getArgumentCompletions('not-a-capability'), null);
   const mock = ui([undefined]);
   await command.handler('', { ...mock.ctx, mode: 'tui', isIdle: () => true });
-  assert.equal(mock.menus[0].length, 10);
+  assert.equal(mock.menus[0].length, 11);
   for (const item of CAPABILITIES) assert.ok(mock.menus[0].includes(item.label));
   assert.equal(mock.notices.length, 0);
 });

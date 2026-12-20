@@ -268,12 +268,17 @@ and read-only verification. Tool availability is not blanket action authorizatio
 the integration is not a sandbox or cross-session desktop lock. Screenshots and UI text
 returned to cloud models may also remain in Pi transcripts.
 
-For explicit 15-minute paired full-desktop sessions and delegated multi-step UI
-tasks powered by Freeflow.app (`desktop-engine`), `bin/pi-freeflow` provides a
-pairing CLI (`pi-freeflow pair|status|unpair`) and lazy stdio MCP broker
-(`pi-freeflow mcp`, `exposure: "codemode"`) that coexists with Peekaboo under a
-strict single-active-controller rule (never run both concurrently). See
-[Freeflow pairing and delegation](docs/freeflow.md).
+For native macOS desktop control and optional delegated multi-step UI tasks,
+**Freeflow** (`Freeflow.app`, `com.gtlabs.freeflow`, `GeorgeTheo99/freeflow`)
+ships as a menu-bar resident with an always-on same-UID localhost socket (no
+pairing key required), account-free direct MCP tools, and an embedded lazy stdio
+MCP server (`/Applications/Freeflow.app/Contents/MacOS/freeflow mcp`,
+`exposure: "codemode"`). Fresh macOS `pi-shared setup` enables Freeflow by
+default (`--no-freeflow` to skip) and manages its updates through
+`pi-shared update` via `~/Library/Application Support/Freeflow/management.json`
+(existing Peekaboo setups are preserved; switch anytime with
+`pi-shared desktop use freeflow|peekaboo|none` or `/setup freeflow`). Never run
+Freeflow and Peekaboo concurrently. See [Freeflow integration](docs/freeflow.md).
 
 ## Agent workflows
 

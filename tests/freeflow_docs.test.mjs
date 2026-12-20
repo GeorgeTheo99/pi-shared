@@ -7,7 +7,7 @@ const peekabooGuide = readFileSync(new URL("../docs/peekaboo.md", import.meta.ur
 const instructions = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
 const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
 
-test("Freeflow ships as an official MCP reference and broker, not a global extension or skill", () => {
+test("Freeflow ships as an official MCP reference and embedded app CLI, not a global extension or skill", () => {
 	assert.equal(existsSync(new URL("../extensions/freeflow", import.meta.url)), false);
 	assert.equal(existsSync(new URL("../skills/freeflow", import.meta.url)), false);
 	assert.equal(existsSync(new URL("../bin/pi-freeflow", import.meta.url)), true);
@@ -19,30 +19,32 @@ test("Freeflow ships as an official MCP reference and broker, not a global exten
 	assert.match(readme, /docs\/freeflow\.md/);
 });
 
-test("Freeflow MCP example uses codemode exposure and covers 600s delegated tasks", () => {
+test("Freeflow MCP example uses bundled Freeflow.app CLI with codemode exposure and 630s timeout", () => {
 	const blocks = [...freeflowGuide.matchAll(/```json\n([\s\S]*?)\n```/g)];
 	assert.equal(blocks.length, 1);
 	const server = JSON.parse(blocks[0][1]).mcpServers.freeflow;
-	assert.equal(server.command, "/Users/you/.local/bin/pi-freeflow");
+	assert.equal(server.command, "/Applications/Freeflow.app/Contents/MacOS/freeflow");
 	assert.deepEqual(server.args, ["mcp"]);
 	assert.equal(server.timeout, 630);
+	assert.equal(server.enabled, true);
 	assert.equal(server.exposure, "codemode");
 	assert.equal(server.env, undefined);
 });
 
-test("Freeflow and Peekaboo enforce single-active-controller non-concurrency and privacy boundaries", () => {
+test("Freeflow and Peekaboo enforce single-active-controller non-concurrency, ownership, and privacy boundaries", () => {
 	assert.match(instructions, /never run Peekaboo and Freeflow concurrently/);
 	assert.match(peekabooGuide, /never run two desktop controllers concurrently/);
 	for (const boundary of [
 		"never run Peekaboo or another desktop controller concurrently",
-		"pi-freeflow pair",
-		"only the file path",
-		"symlinks are rejected",
+		"com.gtlabs.freeflow",
+		"GeorgeTheo99/freeflow",
+		"management.json",
+		"MCP/IPC can never unpause Freeflow",
 		"needs_approval",
 		"unverified",
 		"passed",
 		"never poll `status` in repeated model turns",
-		"Allow client screenshots",
+		"no Freeflow cloud account required",
 	]) {
 		assert.ok(freeflowGuide.includes(boundary), `Missing Freeflow boundary: ${boundary}`);
 	}

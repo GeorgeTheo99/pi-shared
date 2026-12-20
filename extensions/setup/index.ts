@@ -3,10 +3,14 @@ import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { resolveSetupExecutable, runBackend, type SetupAction, type SetupReport } from "./backend.ts";
+import {
+	resolveSetupExecutable, runBackend, runFreeflowBackend,
+	type FreeflowSetupAction, type FreeflowSetupReport, type SetupAction, type SetupReport,
+} from "./backend.ts";
 import { CAPABILITIES, clean, isCapability, runCapabilityBackend, runCapabilityWizard } from "./capabilities.ts";
 
 type Run = (action: SetupAction, extra: string[]) => Promise<SetupReport>;
+type FreeflowRun = (action: FreeflowSetupAction, extra: string[]) => Promise<FreeflowSetupReport>;
 
 const RECOMMENDED = "Set up Peekaboo (recommended)";
 const ADVANCED = "Advanced…";
@@ -148,6 +152,73 @@ export async function runWizard(ctx: WizardContext, run: Run, signal: AbortSigna
 	}
 }
 
+export function formatFreeflowReport(report: FreeflowSetupReport): string {
+	const e = report.evidence;
+	const perms = Object.values(e.permissions).every(v => v === "unknown") ? [] : [
+		`Permissions: screen ${e.permissions.screenRecording}, accessibility ${e.permissions.accessibility}, input ${e.permissions.inputMonitoring}`,
+	];
+	return [
+		clean(report.summary),
+		`App: ${clean(e.appPath)}${e.installed ? ` (${clean(e.version ?? "unknown")}, ${e.ownership})` : " (not installed)"}`,
+		`Controller: ${e.controller}; MCP configured: ${e.mcpConfigured ? "yes" : "no"}${e.running === "not-tested" ? "" : `; resident: ${e.running} (${clean(e.access)})`}`,
+		...perms,
+		...report.actions.map(s => `• ${clean(s)}`),
+		...report.warnings.map(s => `Warning: ${clean(s)}`),
+		...report.errors.map(s => `Error: ${clean(s)}`),
+		...report.nextSteps.map(s => `Next: ${clean(s)}`),
+	].join("\n");
+}
+
+export async function runFreeflowWizard(ctx: WizardContext, run: FreeflowRun, signal: AbortSignal = new AbortController().signal): Promise<void> {
+	const plan = await run("plan", []);
+	ctx.ui.notify(formatFreeflowReport(plan), plan.ok ? "info" : "warning");
+	const choices: string[] = [];
+	if (!plan.evidence.installed || plan.evidence.ownership === "legacy" || !plan.evidence.mcpConfigured) {
+		choices.push("Install / configure Freeflow (recommended)");
+	}
+	if (plan.evidence.installed && plan.evidence.ownership === "independent") {
+		choices.push("Adopt standalone Freeflow into pi-shared updates");
+	}
+	if (plan.evidence.installed && plan.evidence.cliPresent) {
+		choices.push("Check Freeflow resident & permissions (read-only)");
+	}
+	if (plan.evidence.ownership === "managed") {
+		choices.push("Release updater ownership back to standalone Freeflow");
+	}
+	choices.push("Done / cancel");
+	const choice = await ctx.ui.select("Freeflow setup", choices, { signal });
+	if (signal.aborted || !choice || choice === "Done / cancel") return;
+	if (choice.startsWith("Check Freeflow")) {
+		const checked = await run("check", []);
+		ctx.ui.notify(formatFreeflowReport(checked), checked.ok ? "info" : "warning");
+		return;
+	}
+	if (choice.startsWith("Adopt standalone")) {
+		const approved = await ctx.ui.confirm("Adopt Freeflow updates into pi-shared?",
+			"Records ~/Library/Application Support/Freeflow/management.json (owner: pi-shared), disables Freeflow's standalone updater, and wires Freeflow MCP.", { signal });
+		if (signal.aborted || !approved) return;
+		const adopted = await run("adopt", ["--yes"]);
+		ctx.ui.notify(formatFreeflowReport(adopted), adopted.ok ? "info" : "warning");
+		return;
+	}
+	if (choice.startsWith("Release updater")) {
+		const approved = await ctx.ui.confirm("Release Freeflow updater ownership?",
+			"Removes ~/Library/Application Support/Freeflow/management.json so Freeflow's standalone updater takes over. Freeflow.app is kept.", { signal });
+		if (signal.aborted || !approved) return;
+		const released = await run("release", ["--yes"]);
+		ctx.ui.notify(formatFreeflowReport(released), released.ok ? "info" : "warning");
+		return;
+	}
+	if (!plan.ok || !plan.planId) {
+		ctx.ui.notify(formatFreeflowReport(plan), "warning");
+		return;
+	}
+	const approved = await ctx.ui.confirm("Apply this Freeflow setup plan?", formatFreeflowReport(plan), { signal });
+	if (signal.aborted || !approved) return;
+	const applied = await run("apply", ["--yes", "--expected-plan", plan.planId]);
+	ctx.ui.notify(formatFreeflowReport(applied), applied.ok ? "info" : "warning");
+}
+
 export default function setupExtension(pi: ExtensionAPI) {
 	let active: AbortController | undefined;
 	let inFlight: Promise<unknown> | undefined;
@@ -158,9 +229,13 @@ export default function setupExtension(pi: ExtensionAPI) {
 		await inFlight?.catch(() => {});
 	});
 	pi.registerCommand("setup", {
-		description: "Guided capability setup: search, browser, MCP, development, documents, Apple, knowledge, models, diagnostics, Peekaboo",
+		description: "Guided capability setup: Freeflow, Peekaboo, search, browser, MCP, development, documents, Apple, knowledge, models, diagnostics",
 		getArgumentCompletions: (prefix) => {
-			const matches = [{ id: "peekaboo", label: "Mac computer use" }, ...CAPABILITIES]
+			const matches = [
+				{ id: "freeflow", label: "Mac computer use (recommended)" },
+				{ id: "peekaboo", label: "Mac computer use" },
+				...CAPABILITIES,
+			]
 				.filter(item => item.id.startsWith(prefix)).map(item => ({ value: item.id, label: `${item.id} — ${item.label}` }));
 			return matches.length ? matches : null;
 		},
@@ -168,12 +243,16 @@ export default function setupExtension(pi: ExtensionAPI) {
 			if (ctx.mode !== "tui") { ctx.ui.notify("/setup requires interactive Pi. Use pi-shared setup --plan for a terminal preview, or pi-shared capability --help for capability previews.", "error"); return; }
 			if (active || !ctx.isIdle()) { ctx.ui.notify("Wait for current work/setup to finish before opening setup.", "warning"); return; }
 			let target = args.trim();
-			if (target && target !== "peekaboo" && !isCapability(target)) { ctx.ui.notify(`Usage: /setup [peekaboo|${CAPABILITIES.map(item => item.id).join("|")}]`, "warning"); return; }
+			if (target && target !== "freeflow" && target !== "peekaboo" && !isCapability(target)) { ctx.ui.notify(`Usage: /setup [freeflow|peekaboo|${CAPABILITIES.map(item => item.id).join("|")}]`, "warning"); return; }
 			const controller = new AbortController();
 			active = controller;
 			try {
 				if (!target) {
-					const entries = [{ id: "peekaboo", label: "Peekaboo — Mac computer use" }, ...CAPABILITIES];
+					const entries = [
+						{ id: "freeflow", label: "Freeflow — Mac computer use (recommended)" },
+						{ id: "peekaboo", label: "Peekaboo — Mac computer use" },
+						...CAPABILITIES,
+					];
 					const selected = await ctx.ui.select("Optional capability setup", [...entries.map(item => item.label), "Cancel"], { signal: controller.signal });
 					target = entries.find(item => item.label === selected)?.id ?? "";
 					if (!target || controller.signal.aborted) return;
@@ -196,7 +275,9 @@ export default function setupExtension(pi: ExtensionAPI) {
 					if (outcome?.report === undefined || controller.signal.aborted) throw new Error(outcome?.error ?? "Setup canceled.");
 					return outcome.report;
 				}
-				if (target === "peekaboo") {
+				if (target === "freeflow") {
+					await runFreeflowWizard(ctx, (action, extra) => progress(action, signal => runFreeflowBackend(command, action, ["--agent-dir", getAgentDir(), ...extra], signal)), controller.signal);
+				} else if (target === "peekaboo") {
 					await runWizard(ctx, (action, extra) => progress(action, signal => runBackend(command, action, ["--agent-dir", getAgentDir(), ...extra], signal)), controller.signal);
 				} else if (isCapability(target)) {
 					const id = target;
