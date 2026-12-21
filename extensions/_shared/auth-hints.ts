@@ -92,7 +92,9 @@ function detectGatewayUpstreamLabel(errorMessage: string, model: string | undefi
 }
 
 function loginCommand(provider: string, surface: "in-pi" | "headless"): string {
-	return surface === "headless" ? `pi   # then run: /login ${provider}` : `/login ${provider}`;
+	if (surface === "in-pi") return `/login ${provider}`;
+	const start = provider === "openai" ? "pi --provider openai" : "pi";
+	return `${start}   # then run: /login ${provider}`;
 }
 
 export function formatAuthRecoveryHint(ctx: AuthHintContext): string | undefined {

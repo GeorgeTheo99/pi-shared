@@ -96,13 +96,13 @@ test("model-gateway client key rejection returns pi-shared setup hint", () => {
 	assert.match(hint, /pi-shared setup --with model-gateway/);
 });
 
-test("headless surface prefixes slash commands with pi", () => {
+test("headless OpenAI recovery bypasses a blocked saved default", () => {
 	const out = appendAuthRecoveryHint(EXACT_OPENAI_EXPIRED, {
 		provider: "openai",
 		model: "gpt-6.3-astra",
 		surface: "headless",
 	});
-	assert.match(out, /pi\s+# then run: \/login openai/);
+	assert.match(out, /pi --provider openai\s+# then run: \/login openai/);
 	// Idempotent: never double-appends.
 	assert.equal(
 		appendAuthRecoveryHint(out, { provider: "openai", model: "gpt-6.3-astra", surface: "headless" }),

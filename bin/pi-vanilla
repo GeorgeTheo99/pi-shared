@@ -36,7 +36,7 @@ fi
 PROVIDER="${PI_VANILLA_PROVIDER:-}"
 CLEAR_OPENAI_ENV=""
 if [[ "$PROVIDER" == openai-codex ]]; then
-  echo 'pi-vanilla: openai-codex is retired. Use /login openai.' >&2
+  echo 'pi-vanilla: openai-codex is retired. Run `unset PI_VANILLA_PROVIDER`, then `pi-vanilla` and use /login openai inside Pi.' >&2
   exit 1
 fi
 if [[ -z "$PROVIDER" ]]; then
@@ -44,10 +44,13 @@ if [[ -z "$PROVIDER" ]]; then
   CLEAR_OPENAI_ENV=1
   AUTH="$VANILLA_AGENT_DIR/auth.json"
   MODELS="$VANILLA_AGENT_DIR/models.json"
-  if { [[ -e "$AUTH" ]] && plutil -type openai "$AUTH" &>/dev/null &&
-       [[ "$(plutil -extract openai.type raw -o - "$AUTH" 2>/dev/null || true)" != oauth ]]; } ||
-     { [[ -e "$MODELS" ]] && plutil -type providers.openai.apiKey "$MODELS" &>/dev/null; }; then
-    echo 'pi-vanilla: use /login openai for ChatGPT, not an API key.' >&2
+  if [[ -e "$MODELS" ]] && plutil -type providers.openai.apiKey "$MODELS" &>/dev/null; then
+    echo 'pi-vanilla: the ChatGPT preset cannot use providers.openai.apiKey in models.json. Remove that setting from the vanilla profile to use ChatGPT.' >&2
+    exit 1
+  fi
+  if [[ -e "$AUTH" ]] && plutil -type openai "$AUTH" &>/dev/null &&
+     [[ "$(plutil -extract openai.type raw -o - "$AUTH" 2>/dev/null || true)" != oauth ]]; then
+    printf 'pi-vanilla: stored OpenAI API key. To switch to ChatGPT, run PI_CODING_AGENT_DIR=%q pi --provider openai, then /login openai inside Pi.\n' "$VANILLA_AGENT_DIR" >&2
     exit 1
   fi
 fi

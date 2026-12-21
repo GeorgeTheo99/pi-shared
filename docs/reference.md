@@ -203,7 +203,9 @@ Contract:
   the `openai` provider signed in with Sign in with ChatGPT. It follows the native
   profile's saved OpenAI model default (a legacy `openai-codex` default carries
   over; otherwise stock Pi's built-in default) and clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`. A
-  profile with only the retired `openai-codex` login needs `/login openai`.
+  profile with only the retired `openai-codex` login can bypass the saved default
+  with `pi --provider openai`, then use `/login openai` inside Pi.
+  Stock `pi auth` and `pi mcp` commands bypass model routing and sign-in checks.
   Both `pi openai` and the default `pi-vanilla` refuse stored OpenAI API keys.
   Named ChatGPT subscription models in the profile's `models-store.json` (`openai-codex`
   catalog) also generate standardized family and versioned shortcuts using the same
@@ -228,9 +230,11 @@ Contract:
   over `ANTHROPIC_API_KEY`. Anthropic OAuth third-party usage is billed as extra
   usage per token, not against Claude Pro/Max plan limits. Unknown positional prompts and
   stock commands (`list`, `help`, `version`) pass through untouched, and
-  `pi -- <literal>` bypasses alias resolution entirely. `models` is now reserved
-  for alias listing; an old shortcut named `models` is omitted on refresh, but
-  its model remains available through stock `--model` or the interactive picker.
+  `pi -- <literal>` bypasses alias resolution entirely. The launcher reserves
+  `models` for alias listing and `mcp` for stock Pi. Old shortcuts with these
+  names are omitted on refresh, but their models remain available through
+  `--model` or the interactive picker. With ChatGPT presets enabled, a missing
+  family such as `astra` reports an error instead of submitting a prompt.
 - Config path is `~/.pi/launcher.json`, overridable with `PI_LAUNCHER_CONFIG`.
   Explicit `PI_CODING_AGENT_DIR` and upstream `--resume/--continue/--session/--fork`
   args are respected without an implicit default-profile switch. A saved

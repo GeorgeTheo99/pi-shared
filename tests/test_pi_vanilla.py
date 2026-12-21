@@ -13,7 +13,7 @@ VANILLA = Path(__file__).resolve().parents[1] / "bin/pi-vanilla"
 pytestmark = pytest.mark.skipif(not shutil.which("plutil"), reason="plutil is required")
 
 
-def run_vanilla(tmp_path, auth, *, rejected=False, **env):
+def run_vanilla(tmp_path, auth, *, rejected=None, models=None, **env):
     stub = tmp_path / "pi"
     stub.write_text(f"#!{sys.executable}\n" + "import json, os, sys\n"
                     "print(json.dumps({'args': sys.argv[1:], 'key': os.environ.get('OPENAI_API_KEY')}))\n")
@@ -22,13 +22,15 @@ def run_vanilla(tmp_path, auth, *, rejected=False, **env):
     agent.mkdir()
     if auth is not None:
         (agent / "auth.json").write_text(json.dumps(auth))
+    if models is not None:
+        (agent / "models.json").write_text(json.dumps(models))
     result = subprocess.run(
         ["/bin/bash", str(VANILLA)], capture_output=True, text=True, timeout=30,
         env={**os.environ, "PI_VANILLA_PI_BIN": str(stub), "PI_VANILLA_AGENT_DIR": str(agent),
              "PI_VANILLA_SESSION_DIR": str(tmp_path / "sessions"),
              "PI_VANILLA_SOURCE_AGENT_DIR": str(tmp_path / "no-source"), "OPENAI_API_KEY": "test-only", **env})
     if rejected:
-        assert result.returncode != 0 and "/login openai" in result.stderr
+        assert result.returncode != 0 and rejected in result.stderr
         assert not result.stdout
         return
     assert result.returncode == 0, result.stderr
@@ -48,7 +50,18 @@ def test_default_provider_is_the_plan_login(tmp_path, auth, provider):
 
 
 def test_never_falls_back_to_codex_or_stored_api_key(tmp_path):
-    run_vanilla(tmp_path, {"openai": {"type": "api_key"}, "openai-codex": {"type": "oauth"}}, rejected=True)
+    run_vanilla(tmp_path, {"openai": {"type": "api_key"}, "openai-codex": {"type": "oauth"}},
+                rejected=f"PI_CODING_AGENT_DIR={tmp_path}/agent pi --provider openai, then /login openai")
+
+
+def test_retired_override_explains_how_to_clear_it(tmp_path):
+    run_vanilla(tmp_path, None, PI_VANILLA_PROVIDER="openai-codex", rejected="unset PI_VANILLA_PROVIDER")
+
+
+def test_models_key_is_not_fixed_by_logging_in(tmp_path):
+    run_vanilla(tmp_path, {"openai": {"type": "oauth"}},
+                models={"providers": {"openai": {"apiKey": "test-only"}}},
+                rejected="providers.openai.apiKey")
 
 
 def test_missing_login_ignores_sequoia_plutil_diagnostic(tmp_path):

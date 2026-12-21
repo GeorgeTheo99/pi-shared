@@ -73,14 +73,15 @@ one does not pick it up). [Details and fallback](docs/reference.md#linux-and-omn
 ### Native providers and subscriptions
 
 `pi-shared setup --with direct` uses Pi's own provider authentication and model
-selection, without requiring a gateway or oMLX. Use `/login` and `/model` inside Pi.
-The optional `pi openai` preset selects the `openai` provider signed in with
-Sign in with ChatGPT (`/login openai`), OpenAI's supported way to use a ChatGPT
-Plus/Pro plan in Pi, not OpenAI API-key billing; it follows that profile's
-`/model`-saved OpenAI default or stock Pi's default when none is saved.
-The `openai-codex` connection is retired. Sign in with `/login openai` and save
-your preferred model under `openai`. The shortcut never falls back to a stored
-OpenAI API key. The optional `pi anthropic` and
+selection, without requiring a gateway or oMLX.
+
+**If `pi` or `pi astra` stops at sign-in**, run `pi --provider openai` in your
+terminal to bypass the saved default. Inside Pi, type `/login openai`, choose
+**Sign in with ChatGPT**, then retry your original command.
+
+The `openai-codex` connection is retired. The optional `pi openai` preset uses
+your ChatGPT plan, never a stored API key. It follows the OpenAI default saved
+in `/model` or stock Pi's default when none is saved. The optional `pi anthropic` and
 `pi-anthropic` presets use Pi's native Anthropic provider: sign in with
 `/login anthropic` to use OAuth, or use an Anthropic API key. Unlike ChatGPT,
 Pi's Claude Pro/Max OAuth usage is billed as **extra usage per token**, not

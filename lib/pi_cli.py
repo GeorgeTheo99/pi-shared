@@ -17,7 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {"install", "remove", "uninstall", "update", "list", "config", "auth", "setup", "help", "version"}
 CLAUDE_FAMILIES = ("fable", "opus", "sonnet", "haiku")
 CLAUDE_SUBCOMMANDS = {"install", "remove", "uninstall", "list", "config", "auth", "mcp"}
-RESERVED_SHORTCUTS = COMMANDS | {"models", "openai", "anthropic", "claude", "agy"}
+# Older catalogs could use these names; retire the routes on refresh, not at load time.
+RETIRED_ALIASES = {"models", "mcp"}
+RESERVED_SHORTCUTS = COMMANDS | RETIRED_ALIASES | {"openai", "anthropic", "claude", "agy"}
+# The packaged Pi 1.5.0 has no shell login. Explicit provider selection skips the saved default.
+CHATGPT_LOGIN = "Run `pi --provider openai` in your terminal, then `/login openai` inside Pi and choose Sign in with ChatGPT."
 CLAUDE_MODEL_RE = re.compile(r"^claude-([a-z][a-z0-9]*)-(\d{1,3})(?:[-.](\d{1,2}))?$", re.IGNORECASE)
 CLAUDE_KNOWN_SHORTCUT_RE = re.compile(r"^(?:claude|(?:fable|opus|sonnet|haiku)\d*)$")
 OPENAI_SUBSCRIPTION_MODEL_RE = re.compile(r"^gpt-(\d{1,3})(?:\.(\d{1,2}))?-([a-z][a-z0-9]*)$", re.IGNORECASE)
@@ -171,9 +175,7 @@ def routes_for(aliases, provider, profile, direct, claude_bridge_only=False):
     routes = {}
     for key, meta in _eligible_entries(aliases, claude_bridge_only=claude_bridge_only):
         for alias in [str(meta["alias"]), *(_pi_hints(meta).get("aliases") or [])]:
-            # Newly reserved launcher command: retire legacy shortcuts without
-            # rejecting otherwise valid existing configurations/model catalogs.
-            if alias == "models":
+            if alias in RETIRED_ALIASES:
                 continue
             if alias in COMMANDS:
                 raise ValueError(f"Alias collides with stock Pi command: {alias}")
@@ -1127,16 +1129,16 @@ def check_subscription(profile, *, require_login=False):
     if kinds.get("openai") == "oauth":
         return
     if "openai" in kinds:
-        raise ValueError("The openai shortcut uses a ChatGPT plan, but this profile stores an OpenAI API key; "
-                         "sign in with /login openai (Sign in with ChatGPT), or select --provider openai explicitly")
+        raise ValueError("The openai shortcut uses a ChatGPT plan, but this profile stores an OpenAI API key. "
+                         + CHATGPT_LOGIN)
     if require_login or "openai-codex" in kinds:
-        raise ValueError("Sign in with /login openai (Sign in with ChatGPT) to use the ChatGPT plan")
+        raise ValueError(CHATGPT_LOGIN)
     raw = read_owned(Path(profile).expanduser() / "models.json", missing=True)
     data = json.loads(raw) if raw else {}
     providers = data.get("providers", {}) if isinstance(data, dict) else None
     entry = providers.get("openai", {}) if isinstance(providers, dict) else None
     if not isinstance(entry, dict) or "apiKey" in entry:
-        raise ValueError("The openai shortcut requires /login openai, not a models.json API key")
+        raise ValueError("The openai shortcut requires ChatGPT, not a models.json API key. " + CHATGPT_LOGIN)
 
 
 def sanitize_provider_env(env, profile, config, *, route=None, alias=None, explicit_provider=None,
@@ -1710,6 +1712,7 @@ def main(argv=None):
                   "pi openai | pi <family>[<version>] (e.g. astra, astra62, sol, luna, terra): ChatGPT subscription presets (when direct routes enabled)\n"
                   "pi <family> [--subscription|--databricks|--api|--local]: select one access tier; pi models --explain <family>\n"
                   "Google: pi agy carbon uses Antigravity; pi carbon selects a configured API route.\n"
+                  f"ChatGPT sign-in: {CHATGPT_LOGIN}\n"
                   "pi openai --set-context=standard|max: save default or max context for ChatGPT plan models and exit\n"
                   "pi anthropic: Claude preset (OAuth sign-in or API key; when direct routes enabled)\n"
                   "pi agy [model]: Google Antigravity CLI chat preset (e.g. pi agy carbon, pi agy neon; when direct routes enabled and agy installed)\n"
@@ -1828,7 +1831,7 @@ def main(argv=None):
                 search = argv[2] if len(argv) == 3 else "antigravity"
                 os.execve(executable, [executable, "--list-models", search], env)
         direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic", "agy"))
-        utility = not direct_shortcut and (bool(argv and argv[0] in COMMANDS)
+        utility = not direct_shortcut and (bool(argv and (argv[0] in COMMANDS or argv[0] == "mcp"))
                                            or bool(opts & {"--help", "-h", "--version", "-v", "--export", "--list-models"}))
         explicit_model = bool(opts & {"--provider", "--model"})
         if not utility:
@@ -1836,7 +1839,7 @@ def main(argv=None):
             scope.append(option_value(argv, "--model") or "")
             if ((option_value(argv, "--provider") or "").lower() == "openai-codex"
                     or any(mid.strip().lower().startswith("openai-codex/") for mid in scope)):
-                raise ValueError("openai-codex is retired; use /login openai and select openai/<model>")
+                raise ValueError("openai-codex is retired; use openai/<model>. " + CHATGPT_LOGIN)
         config = None
         route = None
         alias = None
@@ -1885,11 +1888,19 @@ def main(argv=None):
                 elif token in table.by_alias or tier:
                     raise ValueError(f"No eligible {tier or 'automatic'} route for {token}; see pi models --explain {token}")
         if token and route is None:
+            # Positional slash commands are prompts in stock Pi, not interactive commands.
+            if argv == ["/login openai"] or (token in ("login", "/login") and argv[1:] in ([], ["openai"])):
+                raise ValueError("/login is an in-session command. " + CHATGPT_LOGIN)
             known_claude = bool(CLAUDE_KNOWN_SHORTCUT_RE.fullmatch(token))
             if table and token[-1:].isdigit() and table.family_alias(token) and not known_claude:
                 raise ValueError(f"No matching model for {token}; check pi models or use pi -- {token} for a literal prompt")
+            known_openai = re.fullmatch(r"(?:astra|luna|sol|terra)\d*", token)
+            if known_openai and config and "openai" in config["routes"] and subscription_first(policy):
+                # A fresh profile may not have a model catalog yet. Never submit the shortcut as a prompt.
+                raise ValueError(f"No model listed for {token}; check `pi models` or use `pi -- {token}` "
+                                 f"for a literal prompt. To sign in: {CHATGPT_LOGIN}")
             if token != "claude" and (GOOGLE_ALIAS_RE.fullmatch(token) or
-                    (not subscription_first(policy) and (known_claude or re.fullmatch(r"(?:astra|luna|sol|terra)\d*", token)))):
+                    (not subscription_first(policy) and (known_claude or known_openai))):
                 raise ValueError(f"No preferred route for {token}; check pi models or use pi {token} --subscription")
             if known_claude:
                 if not loads_claude_bridge(active_profile):
@@ -2005,7 +2016,7 @@ def main(argv=None):
                 model = pi_default_model(executable, route["provider"])
                 if model is None:
                     raise ValueError("No OpenAI model is saved and stock Pi's default could not be read; "
-                                     "run pi openai --model <id> --default (pi --list-models openai lists them)")
+                                     "run `pi openai --model <id>` and save the default in `/model` (Ctrl+S)")
                 route = {**route, "model": model}
             if save:
                 settings_path = Path(profile).expanduser() / "settings.json"

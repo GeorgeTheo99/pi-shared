@@ -218,6 +218,18 @@ def test_double_dash_literal_bypasses_alias_resolution(machine):
     assert inv["argv"] == ["--", "test"]  # 'test' stays a literal prompt, not the route
 
 
+@pytest.mark.parametrize("args", [
+    ("login",), ("/login",), ("login", "openai"), ("/login", "openai"), ("/login openai",),
+    ("astra",), ("sol", "-p", "not a prompt"),
+])
+def test_fresh_profile_does_not_submit_recovery_or_missing_shortcuts_as_prompts(machine, args):
+    assert launch(machine, "--launcher-init-direct", upstream=False).returncode == 0
+    result = launch(machine, *args)
+    assert result.returncode != 0 and not result.stdout
+    assert "pi --provider openai" in result.stderr and "/login openai" in result.stderr
+    assert invocation(launch(machine, "--", *args))["argv"] == ["--", *args]
+
+
 def test_stock_command_is_never_intercepted(machine):
     assert render(machine).returncode == 0
     for command in ("list", "help", "version"):
@@ -302,7 +314,7 @@ def test_openai_default_is_saved_only_with_a_plan_login(machine, auth, saved):
         assert result.returncode == 0, result.stderr
         assert json.loads(settings.read_text())["defaultProvider"] == saved
     else:
-        assert result.returncode != 0 and "/login openai" in result.stderr
+        assert result.returncode != 0 and "pi --provider openai" in result.stderr
         assert not settings.exists()
 
 
@@ -344,7 +356,9 @@ def test_openai_preset_explains_an_unreadable_pi_default(machine):
     (Path(machine["upstream"]).parents[1] / "core/model-resolver.js").write_text("export const x = 1;\n")
     result = launch(machine, "openai")
     assert result.returncode == 1 and not result.stdout
-    assert "pi openai --model <id> --default" in result.stderr
+    assert "pi openai --model <id>" in result.stderr and "--default" not in result.stderr
+    assert invocation(launch(machine, "openai", "--model", "gpt-known"))["argv"] == [
+        "--provider", "openai", "--model", "gpt-known"]
 
 
 def test_retired_provider_cannot_be_selected(machine):
@@ -352,7 +366,7 @@ def test_retired_provider_cannot_be_selected(machine):
     for args in [("--provider", "openai-codex"), ("--model", "openai-codex/gpt-6-sol"),
                  ("--models", "openai/gpt-6-sol,openai-codex/*")]:
         result = launch(machine, *args)
-        assert result.returncode != 0 and "/login openai" in result.stderr
+        assert result.returncode != 0 and "pi --provider openai" in result.stderr
 
 
 def test_bare_pi_migrates_legacy_default_only_with_chatgpt(machine):
@@ -364,7 +378,14 @@ def test_bare_pi_migrates_legacy_default_only_with_chatgpt(machine):
     for auth in [{"openai-codex": {"type": "oauth"}}, {"openai": {"type": "api_key"}}]:
         (profile / "auth.json").write_text(json.dumps(auth))
         result = launch(machine)
-        assert result.returncode != 0 and "/login openai" in result.stderr
+        assert result.returncode != 0 and "pi --provider openai" in result.stderr
+        assert "/login openai" in result.stderr and "pi auth login" not in result.stderr
+        # Follow the hint on a runtime that has no shell login subcommand.
+        assert invocation(launch(machine, "--provider", "openai"))["argv"] == [
+            "--model", PI_DEFAULTS["openai"], "--provider", "openai"]
+        for args in [("auth", "check", "--provider", "openai"), ("auth", "login", "openai"),
+                     ("mcp", "list"), ("mcp", "login", "server")]:
+            assert invocation(launch(machine, *args))["argv"] == list(args)
     (profile / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
     assert invocation(launch(machine))["argv"] == ["--provider", "openai", "--model", "gpt-6-sol"]
 
@@ -375,7 +396,7 @@ def test_openai_preset_refuses_models_json_key(machine):
     profile.mkdir()
     (profile / "models.json").write_text(json.dumps({"providers": {"openai": {"apiKey": "test-only"}}}))
     result = launch(machine, "openai")
-    assert result.returncode != 0 and "/login openai" in result.stderr
+    assert result.returncode != 0 and "pi --provider openai" in result.stderr
 
 
 def test_openai_preset_refuses_a_stored_api_key(machine):
@@ -384,7 +405,7 @@ def test_openai_preset_refuses_a_stored_api_key(machine):
     profile.mkdir()
     (profile / "auth.json").write_text(json.dumps({"openai": {"type": "api_key", "key": "stored"}}))
     result = launch(machine, "openai")
-    assert result.returncode != 0 and "/login openai" in result.stderr
+    assert result.returncode != 0 and "pi --provider openai" in result.stderr
     assert not result.stdout
 
 
@@ -808,19 +829,20 @@ def test_models_sanitizes_terminal_controls_in_names(machine):
     assert data["models"][0]["name"] == aliases["cloud:x"]["name"]
 
 
-def test_models_retires_old_colliding_alias_without_rejecting_config(machine):
-    aliases = dict(ALIASES, **{"cloud:collision": {"alias": "models", "provider_model_id": "collision"}})
+@pytest.mark.parametrize("command", ["models", "mcp"])
+def test_retire_colliding_alias_without_rejecting_config(machine, command):
+    aliases = dict(ALIASES, **{"cloud:collision": {"alias": command, "provider_model_id": "collision"}})
     machine["aliases"].write_text(json.dumps(aliases))
     assert render(machine).returncode == 0
     config = json.loads(machine["config"].read_text())
-    assert "models" not in config["routes"]
+    assert command not in config["routes"]
     # Older generators allowed this alias; refreshing must remain possible.
-    config["routes"]["models"] = dict(config["routes"]["test"])
+    config["routes"][command] = dict(config["routes"]["test"])
     machine["config"].write_text(json.dumps(config))
     result = launch(machine, "models", upstream=False)
     assert result.returncode == 0, result.stderr
-    assert "models\t" not in result.stdout
-    assert "models" not in json.loads(machine["config"].read_text())["routes"]
+    assert f"{command}\t" not in result.stdout
+    assert command not in json.loads(machine["config"].read_text())["routes"]
 
 
 @pytest.mark.parametrize("args", [("--", "models"), ("--system-prompt", "models")])
@@ -1724,7 +1746,7 @@ def test_standardized_family_aliases_for_openai_subscription_plan(machine):
     # Never use a legacy-only login or substitute API billing.
     (agent / "auth.json").write_text(json.dumps({"openai-codex": {"type": "oauth"}}))
     result = launch(machine, "astra", env_extra={"OPENAI_API_KEY": "test-only"})
-    assert result.returncode != 0 and "/login openai" in result.stderr
+    assert result.returncode != 0 and "pi --provider openai" in result.stderr
 
     # Custom models added locally under providers.openai.models in models.json are picked up automatically.
     (agent / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))

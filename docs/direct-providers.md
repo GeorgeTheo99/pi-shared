@@ -55,16 +55,21 @@ Symlinked model files are refused; gateway providers in the same `models.json` a
 must restart to read the change; a larger configured window does not itself
 consume tokens or guarantee provider entitlement.
 
-The `openai-codex` connection is retired. Sign in with `/login openai`, select
-your model under `openai` and save it as the default. Once verified, remove
-the old local login with `pi auth logout openai-codex`. Existing legacy model
-settings are not automatically deleted.
+The `openai-codex` connection is retired. If the saved default blocks startup:
+
+1. In your terminal run `pi --provider openai` to bypass that default.
+2. Inside Pi, type `/login openai` and choose **Sign in with ChatGPT** before sending a prompt.
+3. Use `/model` to save an `openai` default with Ctrl+S. Once verified, you
+   can use `/logout` and select the **legacy** connection to remove it.
+
+Shell login and logout (`pi auth login` and `pi auth logout`) require Pi 1.5.1
+or later. The interactive steps above also work on older installs with Pi 1.5.0.
 
 The `pi openai` shortcut selects the **ChatGPT subscription** preset,
 not OpenAI API-key billing. It uses that profile's `/model`-saved OpenAI default;
 without one, it uses stock Pi's built-in default for the provider (read from the
 installed Pi package; if that cannot be read it stops and asks for
-`pi openai --model <id> --default`). The same default fills in any launch that passes
+`pi openai --model <id>`, then Ctrl+S in `/model`). The same default fills in any launch that passes
 `--provider` without `--model`, which stock Pi would reject. Named subscription models
 in the profile's `models-store.json` (`openai-codex`) also get standardized family and
 versioned shortcuts (`pi astra` for the newest `gpt-*-astra`, `pi astra62`, `pi sol`,
