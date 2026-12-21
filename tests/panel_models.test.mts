@@ -24,6 +24,7 @@ async function profileDir(): Promise<string> {
 test("alternate-profile discovery uses the async ModelRuntime API", async () => {
   const agentDir = await profileDir();
   setPanelRuntimeModels([
+    { provider: "openai-codex", id: "gpt-6-sol", input: ["text"] },
     {
       provider: "local-provider",
       id: "glm-test",
@@ -194,20 +195,22 @@ test("GPT panel choices prefer Sign in with ChatGPT and treat an OpenAI API key 
   const pick = (models: ReturnType<typeof gptModel>[]) =>
     selectModels([glm, ...models], {}, { current: glm.key }).selected.map((model) => model.key);
 
-  assert.deepEqual(pick([gptModel("openai-codex", "gpt-6-sol", subscription), gptModel("openai", "gpt-6-sol", subscription)]),
+  assert.deepEqual(pick([gptModel("openai", "gpt-6-astra", apiKey), gptModel("openai", "gpt-6-sol", subscription)]),
     ["openai/gpt-6-sol"]);
-  assert.deepEqual(pick([gptModel("openai", "gpt-6-astra", apiKey), gptModel("openai-codex", "gpt-6-sol", subscription)]),
-    ["openai-codex/gpt-6-sol"]);
+  assert.deepEqual(pick([gptModel("openai", "gpt-6-astra", apiKey)]), ["openai/gpt-6-astra"]);
 });
 
-test("compare mode counts openai/X and openai-codex/X as one subscription model", async () => {
-  const subscription = await signedInProfile({ openai: { type: "oauth" }, "openai-codex": { type: "oauth" } });
-  const models = [gptModel("openai", "gpt-6-sol", subscription), gptModel("openai-codex", "gpt-6-sol", subscription),
-    gptModel("openai", "gpt-6-luna", subscription)];
-  const keys = selectModels(models, {}, { mode: "compare", count: 3 }).selected.map((model) => model.key);
-  assert.equal(keys.length, 2);
-  assert.ok(keys.includes("openai/gpt-6-luna"));
-  assert.equal(keys.filter((key) => key.endsWith("/gpt-6-sol")).length, 1);
+test("retired panel entries are absent even with explicit or preferred selection", async () => {
+  const dir = await signedInProfile({ "openai-codex": { type: "oauth" } });
+  const retired = gptModel("openai-codex", "gpt-6-sol", dir);
+  const models = [retired, selectionModels[0]];
+  assert.doesNotMatch(formatModelList(models), /openai-codex/);
+  assert.deepEqual(selectModels([retired], {}, {}).selected, []);
+  const explicit = selectModels(models, {}, { explicit: [retired.key] });
+  assert.deepEqual(explicit.selected, []);
+  assert.deepEqual(explicit.unresolved, [retired.key]);
+  const compare = selectModels(models, { compareModels: [retired.key] }, { mode: "compare", count: 3 });
+  assert.deepEqual(compare.selected, [selectionModels[0]]);
 });
 
 function claudeModel(provider: string, id: string, contextWindow = 200_000) {

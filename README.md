@@ -77,18 +77,19 @@ selection, without requiring a gateway or oMLX. Use `/login` and `/model` inside
 The optional `pi openai` preset selects the `openai` provider signed in with
 Sign in with ChatGPT (`/login openai`), OpenAI's supported way to use a ChatGPT
 Plus/Pro plan in Pi, not OpenAI API-key billing; it follows that profile's
-`/model`-saved OpenAI default (a legacy `openai-codex` default carries over; or
-stock Pi's own default for the provider when none is saved). A profile with only the legacy `openai-codex`
-login keeps it, and `pi openai` refuses a stored OpenAI API key rather than bill it. The optional `pi anthropic` and
+`/model`-saved OpenAI default or stock Pi's default when none is saved.
+The `openai-codex` connection is retired. Sign in with `/login openai` and save
+your preferred model under `openai`. The shortcut never falls back to a stored
+OpenAI API key. The optional `pi anthropic` and
 `pi-anthropic` presets use Pi's native Anthropic provider: sign in with
-`/login anthropic` to use OAuth, or use an Anthropic API key. Unlike Codex,
+`/login anthropic` to use OAuth, or use an Anthropic API key. Unlike ChatGPT,
 Pi's Claude Pro/Max OAuth usage is billed as **extra usage per token**, not
 against plan limits. Subagents therefore run Claude models through
 [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) (Claude
 Code on the plan) whenever a profile loads it, running the requested model
 only when none does, and `/panel` prefers it. On setup/update and on each `pi` launch,
-pi-shared adds missing ChatGPT subscription context overrides to `openai` and legacy
-`openai-codex` for exactly the subscription models in Pi's own catalog, including
+pi-shared adds missing ChatGPT subscription context overrides only to `openai`
+for the subscription models in Pi's own catalog, including
 models Pi adds later: each gets its max context (the `max_context_window` the Sign in
 with ChatGPT model list reports, read from the Codex CLI's cache when present, else
 872K). `openai` inherits an existing `openai-codex` choice, and existing overrides are

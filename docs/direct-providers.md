@@ -17,10 +17,10 @@ components, **not model-gateway or oMLX**. Pi owns provider authentication and m
 selection. Use `/login` and `/model` inside Pi, or its native `--provider` and
 `--model` options. Provider/API credentials are not collected by this setup.
 pi-shared fills missing native context overrides for `openai` (Sign in with
-ChatGPT, used by `pi openai`) and legacy `openai-codex` with each subscription
+ChatGPT, used by `pi openai`) with each subscription
 model's max context, on setup/update and on each `pi` launch. The models are exactly
 the ones in Pi's own subscription catalog (`openai-codex` in the profile's
-`models-store.json`, which Pi refreshes), so newly released models are covered
+`models-store.json`, a metadata source, not a login), so newly released models are covered
 without a pi-shared update and retired ones are not re-added. A profile Pi has not
 run in yet has no catalog, so its overrides arrive on the launch after Pi's first run.
 A launch creates `models.json` only for the `pi openai` shortcut's native profile;
@@ -30,8 +30,7 @@ cache (`$CODEX_HOME/models_cache.json`, default `~/.codex`) when it lists the mo
 else 872K, the value reported for every long-context subscription model so far.
 Models whose default is under 272K (such as Spark) get a ceiling only from that
 cache. `openai` inherits a default or max choice already saved for `openai-codex`.
-For `openai` (which uses `openai-responses` rather than `openai-codex-responses`),
-it also fills missing `samplingParams.text.verbosity: "low"` (matching Codex's
+For `openai`, it also fills missing `samplingParams.text.verbosity: "low"` (matching Codex's
 `default_verbosity`) on subscription models, including custom `providers.openai.models`
 subscription entries like `gpt-6.3-astra`, without overwriting any explicit user verbosity setting.
 It preserves existing overrides; models outside the subscription catalog keep Pi's
@@ -46,8 +45,8 @@ pi openai --set-context=max       # each model's max (872K)
 ```
 
 This offline command saves and exits without starting Pi. It replaces the
-`contextWindow` values for every subscription model under `openai` and
-`openai-codex` in the selected profile's `models.json`, including any earlier
+`contextWindow` values for every subscription model under `openai` in the
+selected profile's `models.json`, including any earlier
 per-model context choices, while preserving other override fields and models. A later
 setup/update or launch fills only missing overrides, so it does not undo a saved
 choice. The choice is saved in the profile's `pi-shared-openai-context.json`, so
@@ -56,8 +55,13 @@ Symlinked model files are refused; gateway providers in the same `models.json` a
 must restart to read the change; a larger configured window does not itself
 consume tokens or guarantee provider entitlement.
 
-The existing `pi openai` shortcut selects the **ChatGPT/Codex subscription** preset,
-not OpenAI API-key billing. It uses that profile's `/model`-saved Codex default;
+The `openai-codex` connection is retired. Sign in with `/login openai`, select
+your model under `openai` and save it as the default. Once verified, remove
+the old local login with `pi auth logout openai-codex`. Existing legacy model
+settings are not automatically deleted.
+
+The `pi openai` shortcut selects the **ChatGPT subscription** preset,
+not OpenAI API-key billing. It uses that profile's `/model`-saved OpenAI default;
 without one, it uses stock Pi's built-in default for the provider (read from the
 installed Pi package; if that cannot be read it stops and asks for
 `pi openai --model <id> --default`). The same default fills in any launch that passes
@@ -110,7 +114,7 @@ or editing the installed Homebrew runtime does not update Pi.
   credentials and network access when applicable.
 - Direct access and gateway access coexist in the unified `~/.pi/agent` profile
   (`models.json` uses per-provider ownership: gateway updates replace only the
-  gateway provider, while Codex context overrides update only `openai`/`openai-codex`).
+  gateway provider, while ChatGPT context overrides update only `openai`).
   An explicit gateway-enabled setup can upgrade a generated direct-only launcher,
   retaining native provider settings, credentials, the default profile, and the
   subscription-shortcut preference; adding gateway routes does not change the saved default.

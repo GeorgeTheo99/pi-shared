@@ -35,7 +35,7 @@ def no_gateway_discovery(monkeypatch):
 
 
 # Stock Pi's built-in defaults in the stub package (defaultModelPerProvider).
-PI_DEFAULTS = {"openai": "gpt-pi-default", "openai-codex": "gpt-pi-default", "anthropic": "claude-pi-default"}
+PI_DEFAULTS = {"openai": "gpt-pi-default", "anthropic": "claude-pi-default"}
 
 
 @pytest.fixture
@@ -271,25 +271,23 @@ def test_openai_preset_unsets_api_key_env(machine):
     assert inv["env"]["OPENAI_API_KEY"] is None and inv["env"]["OPENAI_BASE_URL"] is None
 
 
-@pytest.mark.parametrize("auth,provider", [
-    ({}, "openai"),
-    ({"openai": {"type": "oauth"}, "openai-codex": {"type": "oauth"}}, "openai"),
-    ({"openai-codex": {"type": "oauth"}}, "openai-codex"),
-    ({"openai": {"type": "api_key", "key": "stored"}, "openai-codex": {"type": "oauth"}}, "openai-codex"),
+@pytest.mark.parametrize("auth", [
+    {},
+    {"openai": {"type": "oauth"}, "openai-codex": {"type": "oauth"}},
 ])
-def test_openai_preset_uses_the_subscription_login(machine, auth, provider):
+def test_openai_preset_uses_the_subscription_login(machine, auth):
     assert render(machine, "--direct-launchers").returncode == 0
     profile = machine["home"] / ".pi/agent"
     profile.mkdir()
     (profile / "auth.json").write_text(json.dumps(auth))
     inv = invocation(launch(machine, "openai", env_extra={"OPENAI_API_KEY": "secret"}))
-    assert inv["argv"] == ["--provider", provider, "--model", "gpt-pi-default"]
+    assert inv["argv"] == ["--provider", "openai", "--model", "gpt-pi-default"]
     assert inv["env"]["OPENAI_API_KEY"] is None
 
 
 @pytest.mark.parametrize("auth,saved", [
     ({"openai": {"type": "oauth"}}, "openai"),
-    ({"openai-codex": {"type": "oauth"}}, "openai-codex"),
+    ({"openai-codex": {"type": "oauth"}}, None),
     ({}, None),
     ({"openai": {"type": "api_key", "key": "stored"}}, None),
 ])
@@ -312,9 +310,9 @@ def test_openai_model_override_stays_on_the_plan(machine):
     assert render(machine, "--direct-launchers").returncode == 0
     profile = machine["home"] / ".pi/agent"
     profile.mkdir()
-    (profile / "auth.json").write_text(json.dumps({"openai-codex": {"type": "oauth"}}))
+    (profile / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
     inv = invocation(launch(machine, "openai", "--model", "gpt-6-sol", env_extra={"OPENAI_API_KEY": "secret"}))
-    assert inv["argv"] == ["--provider", "openai-codex", "--model", "gpt-6-sol"]
+    assert inv["argv"] == ["--provider", "openai", "--model", "gpt-6-sol"]
     assert inv["env"]["OPENAI_API_KEY"] is None
     # An explicit provider still wins, as a stock selection.
     inv = invocation(launch(machine, "openai", "--provider", "other", "--model", "custom"))
@@ -327,9 +325,9 @@ def test_missing_model_uses_stock_pi_default(machine):
     assert invocation(launch(machine, "--provider", "anthropic", "hi"))["argv"] == [
         "--model", "claude-pi-default", "--provider", "anthropic", "hi"]
     # Stock Pi's last --provider wins; --provider=x is not its option, so nothing is added.
-    assert invocation(launch(machine, "--provider", "anthropic", "--provider", "openai-codex"))["argv"] == [
-        "--model", "gpt-pi-default", "--provider", "anthropic", "--provider", "openai-codex"]
-    assert invocation(launch(machine, "--provider=openai-codex"))["argv"] == ["--provider=openai-codex"]
+    assert invocation(launch(machine, "--provider", "anthropic", "--provider", "openai"))["argv"] == [
+        "--model", "gpt-pi-default", "--provider", "anthropic", "--provider", "openai"]
+    assert invocation(launch(machine, "--provider=openai"))["argv"] == ["--provider=openai"]
     assert invocation(launch(machine, "--provider"))["argv"] == ["--provider"]
     assert invocation(launch(machine, "--", "--provider", "openai"))["argv"] == ["--", "--provider", "openai"]
     assert invocation(launch(machine, "--provider", "unknown"))["argv"] == ["--provider", "unknown"]
@@ -349,6 +347,37 @@ def test_openai_preset_explains_an_unreadable_pi_default(machine):
     assert "pi openai --model <id> --default" in result.stderr
 
 
+def test_retired_provider_cannot_be_selected(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    for args in [("--provider", "openai-codex"), ("--model", "openai-codex/gpt-6-sol"),
+                 ("--models", "openai/gpt-6-sol,openai-codex/*")]:
+        result = launch(machine, *args)
+        assert result.returncode != 0 and "/login openai" in result.stderr
+
+
+def test_bare_pi_migrates_legacy_default_only_with_chatgpt(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    profile = machine["home"] / ".pi/agent"
+    profile.mkdir()
+    (profile / "settings.json").write_text(json.dumps({
+        "defaultProvider": "openai-codex", "defaultModel": "gpt-6-sol"}))
+    for auth in [{"openai-codex": {"type": "oauth"}}, {"openai": {"type": "api_key"}}]:
+        (profile / "auth.json").write_text(json.dumps(auth))
+        result = launch(machine)
+        assert result.returncode != 0 and "/login openai" in result.stderr
+    (profile / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))
+    assert invocation(launch(machine))["argv"] == ["--provider", "openai", "--model", "gpt-6-sol"]
+
+
+def test_openai_preset_refuses_models_json_key(machine):
+    assert render(machine, "--direct-launchers").returncode == 0
+    profile = machine["home"] / ".pi/agent"
+    profile.mkdir()
+    (profile / "models.json").write_text(json.dumps({"providers": {"openai": {"apiKey": "test-only"}}}))
+    result = launch(machine, "openai")
+    assert result.returncode != 0 and "/login openai" in result.stderr
+
+
 def test_openai_preset_refuses_a_stored_api_key(machine):
     assert render(machine, "--direct-launchers").returncode == 0
     profile = machine["home"] / ".pi/agent"
@@ -361,7 +390,7 @@ def test_openai_preset_refuses_a_stored_api_key(machine):
 
 @pytest.mark.parametrize("provider,model,expected,is_default", [
     ("openai", "gpt-6-sol", "gpt-6-sol", True),
-    # A legacy openai-codex default carries its model over; bare `pi` still uses openai-codex.
+    # The preset carries over the saved model without reusing the old provider.
     ("openai-codex", "gpt-6-luna", "gpt-6-luna", False),
     # Nothing saved for OpenAI: stock Pi's own default, listed as such.
     ("anthropic", "claude-sonnet", "gpt-pi-default", False),
@@ -415,16 +444,15 @@ def test_openai_context_choice_persists_all_subscription_models_without_launchin
     assert {key: value["contextWindow"] for key, value in data["openai"]["modelOverrides"].items()} == standard
     overrides = data["openai-codex"]["modelOverrides"]
     assert overrides["other"] == {"contextWindow": 40000}
-    assert overrides["gpt-6-sol"] == {"contextWindow": 272000, "name": "My Sol"}
-    assert {key: value["contextWindow"] for key, value in overrides.items() if key != "other"} == standard
+    assert overrides["gpt-6-sol"] == {"contextWindow": 872000, "name": "My Sol"}
+    assert "gpt-6.1-sol" not in overrides
     assert json.loads((profile / "pi-shared-openai-context.json").read_text()) == {"mode": "standard"}
     assert json.loads((profile / "settings.json").read_text())["defaultModel"] == "gpt-6-sol"
     assert "(0 changed)" in launch(machine, "openai", "--set-context=standard", upstream=False).stderr
     assert launch(machine, "openai", "--set-context=max", upstream=False).returncode == 0
     data = json.loads(model_file.read_text())["providers"]
-    for provider in ("openai", "openai-codex"):
-        overrides = data[provider]["modelOverrides"]
-        assert {value["contextWindow"] for key, value in overrides.items() if key != "other"} == {872000}
+    assert data["openai-codex"]["modelOverrides"] == overrides
+    assert {v["contextWindow"] for v in data["openai"]["modelOverrides"].values()} == {872000}
     assert invocation(launch(machine, "openai"))["argv"] == [
         "--provider", "openai", "--model", "gpt-6-sol"]
 
@@ -437,7 +465,7 @@ def test_openai_context_choice_uses_explicit_native_profile(machine):
     result = launch(machine, "openai", "--set-context=standard", upstream=False,
                     env_extra={"PI_CODING_AGENT_DIR": str(profile)})
     assert result.returncode == 0, result.stderr
-    overrides = json.loads((profile / "models.json").read_text())["providers"]["openai-codex"]["modelOverrides"]
+    overrides = json.loads((profile / "models.json").read_text())["providers"]["openai"]["modelOverrides"]
     assert {key: item["contextWindow"] for key, item in overrides.items()} == {
         "gpt-6-sol": 272000, "gpt-6.1-sol": 500000}
     assert not (machine["home"] / ".pi/agent/models.json").exists()
@@ -466,7 +494,7 @@ def test_launch_fills_ceilings_for_models_pi_adds_later(machine):
     data = json.loads(model_file.read_text())["providers"]
     assert data["openai"]["modelOverrides"]["gpt-6.1-sol"] == {
         "contextWindow": 872000, "samplingParams": {"text": {"verbosity": "low"}}}
-    assert data["openai-codex"]["modelOverrides"]["gpt-6.1-sol"] == {"contextWindow": 872000}
+    assert "openai-codex" not in data
     assert data["openai"]["modelOverrides"]["gpt-6-sol"] == {"contextWindow": 300000}
     before = model_file.read_bytes()
     assert launch(machine, "openai").returncode == 0
@@ -1693,9 +1721,10 @@ def test_standardized_family_aliases_for_openai_subscription_plan(machine):
     assert "astra\topenai/gpt-6.2-astra" in launch(machine, "--launcher-list", upstream=False).stdout
     assert "astra62\topenai/gpt-6.2-astra" in launch(machine, "--launcher-list", upstream=False).stdout
 
-    # Legacy openai-codex-only OAuth routes through openai-codex.
+    # Never use a legacy-only login or substitute API billing.
     (agent / "auth.json").write_text(json.dumps({"openai-codex": {"type": "oauth"}}))
-    assert invocation(launch(machine, "astra"))["argv"] == ["--provider", "openai-codex", "--model", "gpt-6.2-astra"]
+    result = launch(machine, "astra", env_extra={"OPENAI_API_KEY": "test-only"})
+    assert result.returncode != 0 and "/login openai" in result.stderr
 
     # Custom models added locally under providers.openai.models in models.json are picked up automatically.
     (agent / "auth.json").write_text(json.dumps({"openai": {"type": "oauth"}}))

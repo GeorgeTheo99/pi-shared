@@ -7,7 +7,6 @@ When a settled model request fails with an expired token, 401 authentication fai
 | Provider / route | Hint shown |
 |---|---|
 | Pi direct OpenAI (`openai`) | `/login openai` (Sign in with ChatGPT or API key) |
-| Pi legacy Codex (`openai-codex`) | `/login openai-codex` |
 | Claude Code bridge (`claude-bridge`) | `claude auth login` |
 | Google Antigravity (`antigravity`) | `agy login` |
 | Pi direct Anthropic (`anthropic`) | `/login anthropic` (notes `claude auth login` for `claude-bridge`) |

@@ -13,7 +13,7 @@ VANILLA = Path(__file__).resolve().parents[1] / "bin/pi-vanilla"
 pytestmark = pytest.mark.skipif(not shutil.which("plutil"), reason="plutil is required")
 
 
-def run_vanilla(tmp_path, auth, **env):
+def run_vanilla(tmp_path, auth, *, rejected=False, **env):
     stub = tmp_path / "pi"
     stub.write_text(f"#!{sys.executable}\n" + "import json, os, sys\n"
                     "print(json.dumps({'args': sys.argv[1:], 'key': os.environ.get('OPENAI_API_KEY')}))\n")
@@ -27,6 +27,10 @@ def run_vanilla(tmp_path, auth, **env):
         env={**os.environ, "PI_VANILLA_PI_BIN": str(stub), "PI_VANILLA_AGENT_DIR": str(agent),
              "PI_VANILLA_SESSION_DIR": str(tmp_path / "sessions"),
              "PI_VANILLA_SOURCE_AGENT_DIR": str(tmp_path / "no-source"), "OPENAI_API_KEY": "test-only", **env})
+    if rejected:
+        assert result.returncode != 0 and "/login openai" in result.stderr
+        assert not result.stdout
+        return
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -34,14 +38,17 @@ def run_vanilla(tmp_path, auth, **env):
 @pytest.mark.parametrize("auth,provider", [
     (None, "openai"),
     ({"openai": {"type": "oauth"}, "openai-codex": {"type": "oauth"}}, "openai"),
-    ({"openai-codex": {"type": "oauth"}}, "openai-codex"),
-    ({"openai": {"type": "api_key", "key": "stored"}}, "openai-codex"),
+    ({"openai-codex": {"type": "oauth"}}, "openai"),
 ])
 def test_default_provider_is_the_plan_login(tmp_path, auth, provider):
     launched = run_vanilla(tmp_path, auth)
     # No pinned model: the pi-shared launcher adds stock Pi's default for the provider.
     assert launched["args"][:4] == ["--provider", provider, "--thinking", "high"]
     assert launched["key"] is None
+
+
+def test_never_falls_back_to_codex_or_stored_api_key(tmp_path):
+    run_vanilla(tmp_path, {"openai": {"type": "api_key"}, "openai-codex": {"type": "oauth"}}, rejected=True)
 
 
 def test_missing_login_ignores_sequoia_plutil_diagnostic(tmp_path):

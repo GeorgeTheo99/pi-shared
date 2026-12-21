@@ -66,6 +66,6 @@ test('Anthropic payload drops unsupported tool constraints without modifying loc
   assert.equal('strict' in payload.tools[2] && payload.tools[2].strict, true);
   assert.equal(inputSchema.properties.port.minimum, 1);
   assert.equal(inputSchema.properties.duration.maximum, 86400);
-  assert.equal(handler({ payload }, { model: { provider: 'openai-codex' } }), undefined);
+  assert.equal(handler({ payload }, { model: { provider: 'openai' } }), undefined);
   assert.equal(handler({ payload: { model: 'claude-sonnet-4-6' } }, { model: { provider: 'anthropic' } }), undefined);
 });

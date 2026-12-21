@@ -297,6 +297,7 @@ test("ask_pi_model validation, Antigravity-first Gemini routing, viaApi opt-in, 
 	fs.mkdirSync(bridgeDir);
 	fs.mkdirSync(plainDir);
 	fs.writeFileSync(path.join(bridgeDir, "settings.json"), JSON.stringify({ packages: [{ source: "npm:pi-claude-bridge@0.11.0" }] }));
+	fs.writeFileSync(path.join(bridgeDir, "auth.json"), JSON.stringify({ openai: { type: "oauth" } }));
 	fs.writeFileSync(launcherConfig, JSON.stringify({
 		version: 1,
 		routes: {
@@ -376,6 +377,54 @@ test("ask_pi_model validation, Antigravity-first Gemini routing, viaApi opt-in, 
 	assert.deepEqual(noLauncher.argv, ["-p", "--no-session", "--no-tools", "--no-context-files", "--model", "qwen", "--thinking", "low", "p"]);
 });
 
+test("ask_pi_model uses the ChatGPT catalog for aliases, not for authorization", (t) => {
+	const dir = tempDir(t, "pi-shared-mcp-chatgpt-");
+	const env = {
+		PI_CODING_AGENT_DIR: dir, PI_LAUNCHER_CONFIG: path.join(dir, "launcher.json"),
+		OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: "https://invalid.example",
+	};
+	fs.writeFileSync(env.PI_LAUNCHER_CONFIG, JSON.stringify({ routes: {
+		openai: { provider: "openai" }, stale: { provider: "openai-codex" },
+		configured: { provider: "openai", model: "gpt-6-sol" },
+		gateway: { provider: "ls99-models", gateway: true, model: "gpt-6-sol" },
+	} }));
+	fs.writeFileSync(path.join(dir, "models-store.json"), JSON.stringify({
+		"openai-codex": { models: [{ id: "gpt-6-sol", type: "chat" }] },
+	}));
+	fs.writeFileSync(path.join(dir, "models.json"), JSON.stringify({ providers: {
+		"openai-codex": { models: [{ id: "gpt-6-obsolete" }] },
+		openai: { models: [{ id: "gpt-6-custom" }] },
+	} }));
+	const invoke = (model: string) => session.resolvePiInvocation({ model, prompt: "p" }, env);
+	const auth = (credentials: object) => fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify(credentials));
+	assert.throws(() => invoke("sol"), /Sign in with ChatGPT/);
+	auth({ "openai-codex": { type: "oauth" } });
+	for (const model of ["openai", "sol", "sol6", "configured", "openai/gpt-6-sol"]) {
+		assert.throws(() => invoke(model), /Sign in with ChatGPT/);
+	}
+	for (const model of ["openai", "sol6", "gpt-6-sol:high"]) {
+		const noLauncher = { ...env, PI_LAUNCHER_CONFIG: path.join(dir, "none.json") };
+		assert.throws(() => session.resolvePiInvocation({ model, prompt: "p" }, noLauncher), /Sign in with ChatGPT/);
+	}
+	for (const model of ["gateway", "ls99-models/openai/gpt-6-sol"]) {
+		assert.equal(invoke(model).resolvedModel, model);
+		assert.equal(invoke(model).env.OPENAI_API_KEY, "fixture");
+	}
+	auth({ openai: { type: "api_key" } });
+	assert.equal(invoke("openai/gpt-6-sol").env.OPENAI_API_KEY, "fixture");
+	assert.equal(invoke("configured").env.OPENAI_API_KEY, "fixture");
+	assert.throws(() => invoke("sol"), /Sign in with ChatGPT/);
+	auth({ openai: { type: "oauth" } });
+	for (const model of ["openai", "sol", "sol6", "custom", "openai/gpt-6-sol"]) {
+		const result = invoke(model);
+		assert.equal(result.resolvedModel, model);
+		assert.equal(result.env.OPENAI_API_KEY, undefined);
+		assert.equal(result.env.OPENAI_BASE_URL, undefined);
+	}
+	assert.throws(() => invoke("obsolete"), /Unknown Pi alias/);
+	for (const model of ["stale", "openai-codex/gpt-6-sol"]) assert.throws(() => invoke(model), /\/login openai\b/);
+});
+
 test("ask_pi_model and the real launcher fail closed without the bridge or agy discovery", posixOnly, async (t) => {
 	const home = tempDir(t, "pi-shared-routing-");
 	const launcher = path.join(root, "bin", "pi-launch");
@@ -402,6 +451,7 @@ test("ask_pi_model runs headless Pi and read-only headless agy with PI_ANTIGRAVI
 	fs.mkdirSync(projectDir);
 	fs.mkdirSync(piAgent);
 	fs.writeFileSync(path.join(piAgent, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
+	fs.writeFileSync(path.join(piAgent, "auth.json"), JSON.stringify({ openai: { type: "oauth" } }));
 	fs.writeFileSync(path.join(piAgent, "models-store.json"), JSON.stringify({
 		"openai-codex": {
 			models: [

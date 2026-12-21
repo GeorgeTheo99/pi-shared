@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { chatGPTLogin, RETIRED_OPENAI_PROVIDER } from "../_shared/openai-subscription.ts";
 import {
   ANTIGRAVITY_PROVIDER,
   antigravityBaseSlug,
@@ -114,6 +115,10 @@ function toPanelModel(model: any, source: PanelModel["source"] = "current", agen
   };
 }
 
+function supportedProvider(model: { provider: string }): boolean {
+  return model.provider.toLowerCase() !== RETIRED_OPENAI_PROVIDER;
+}
+
 export async function loadProfileModels(agentDir: string): Promise<PanelModel[]> {
   const expanded = expandTilde(agentDir);
   const modelsPath = path.join(expanded, "models.json");
@@ -124,13 +129,13 @@ export async function loadProfileModels(agentDir: string): Promise<PanelModel[]>
     if (sdk.ModelRuntime?.create) {
       const runtime = await sdk.ModelRuntime.create({ authPath, modelsPath, allowModelNetwork: false });
       const available = await runtime.getAvailable();
-      return available.map((model: any) => toPanelModel(model, "profile", expanded));
+      return available.filter(supportedProvider).map((model: any) => toPanelModel(model, "profile", expanded));
     }
     // Pi <= 0.80.7 compatibility. Pi 0.80.8 replaced these factories with
     // the async ModelRuntime API above.
     if (sdk.AuthStorage?.create && sdk.ModelRegistry?.create) {
       const registry = sdk.ModelRegistry.create(sdk.AuthStorage.create(authPath), modelsPath);
-      return registry.getAvailable().map((model: any) => toPanelModel(model, "profile", expanded));
+      return registry.getAvailable().filter(supportedProvider).map((model: any) => toPanelModel(model, "profile", expanded));
     }
     return [];
   } catch {
@@ -159,7 +164,7 @@ export function antigravityPanelModels(listed: AntigravityListedModel[]): PanelM
 
 async function availablePanelModels(ctx: { modelRegistry: any; cwd: string }): Promise<PanelModel[]> {
   const config = loadPanelConfig(ctx.cwd);
-  const models: PanelModel[] = ctx.modelRegistry.getAvailable().map((model: any) => toPanelModel(model));
+  const models: PanelModel[] = ctx.modelRegistry.getAvailable().filter(supportedProvider).map((model: any) => toPanelModel(model));
   const profileDirs = config.modelProfileDirs ?? defaultProfileDirs();
   const [profileModels, antigravityModels] = await Promise.all([
     Promise.all(profileDirs.map((dir) => loadProfileModels(dir))),
@@ -205,22 +210,6 @@ function uniqueModels(models: PanelModel[]): PanelModel[] {
   });
 }
 
-// Sign in with ChatGPT stores an OAuth credential for the openai provider; an
-// API key stored or in the environment bills the API instead.
-function hasOpenAISubscriptionAuth(agentDir: string | undefined): boolean {
-  const dir = expandTilde(agentDir || process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"));
-  try {
-    const auth = JSON.parse(fs.readFileSync(path.join(dir, "auth.json"), "utf8")) as Record<string, { type?: unknown } | undefined>;
-    return auth.openai?.type === "oauth";
-  } catch {
-    return false;
-  }
-}
-
-function isSubscriptionGpt(model: PanelModel): boolean {
-  return model.provider === "openai-codex" || (model.provider === "openai" && hasOpenAISubscriptionAuth(model.agentDir));
-}
-
 // claude-bridge runs Claude Code on the Claude subscription; the anthropic
 // provider bills an API key, or extra usage when signed in.
 function isSubscriptionClaude(model: PanelModel): boolean {
@@ -230,9 +219,10 @@ function isSubscriptionClaude(model: PanelModel): boolean {
 function modelScore(model: PanelModel, currentFamily?: string, preferredRank = 999): number {
   const preference = preferredRank < 999 ? 100_000 - preferredRank * 1_000 : 0;
   const differentFamily = currentFamily && model.family !== currentFamily ? 10_000 : 0;
-  const subscription = isSubscriptionGpt(model);
-  // Prefer Sign in with ChatGPT over the legacy openai-codex route to the same plan.
-  const subscriptionGpt = subscription ? (model.provider === "openai" ? 21_000 : 20_000) : 0;
+  const subscription = model.provider === "openai" && chatGPTLogin(expandTilde(
+    model.agentDir || process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"),
+  )) === "oauth";
+  const subscriptionGpt = subscription ? 21_000 : 0;
   const apiRoutedGptPenalty = model.family === "gpt" && !subscription ? -20_000 : 0;
   const subscriptionClaude = isSubscriptionClaude(model) ? 20_000 : 0;
   // Gemini on the Antigravity plan beats API-billed Gemini routes.
@@ -266,6 +256,7 @@ export function selectModels(
   config: PanelConfig,
   options: { current?: string; explicit?: string[]; mode?: string; count?: number; requiresImages?: boolean },
 ) {
+  models = models.filter(supportedProvider);
   const current = options.current ? resolveModel(models, options.current) : undefined;
   const mode = options.mode === "compare" ? "compare" : "single";
   const eligible = options.requiresImages ? models.filter((model) => model.images) : models;
@@ -314,15 +305,13 @@ export function selectModels(
       families.add(model.family);
     }
   }
-  // openai/X and openai-codex/X both run as the same subscription model, and
-  // anthropic/X and claude-bridge/X as the same Claude model, so count them once.
+  // anthropic/X and claude-bridge/X run as the same Claude model, so count them once.
   // Antigravity slugs name an effort tier (gemini-4-neon-high), which is the same model.
   const baseId = (model: PanelModel) => (model.provider === ANTIGRAVITY_PROVIDER ? antigravityBaseSlug(model.id) : model.id);
   const sameModel = (a: PanelModel, b: PanelModel) =>
     a.key === b.key ||
     (baseId(a) === baseId(b) &&
-      ((isSubscriptionGpt(a) && isSubscriptionGpt(b)) ||
-        (a.family === "claude" && b.family === "claude") ||
+      ((a.family === "claude" && b.family === "claude") ||
         (a.provider === ANTIGRAVITY_PROVIDER && b.provider === ANTIGRAVITY_PROVIDER)));
   for (const model of ordered) {
     if (selected.length >= count) break;
@@ -340,7 +329,7 @@ function formatModel(model: PanelModel): string {
 }
 
 export function formatModelList(models: PanelModel[], search?: string): string {
-  const filtered = search ? models.filter((model) => matchesPattern(model, search)) : models;
+  const filtered = models.filter((model) => supportedProvider(model) && (!search || matchesPattern(model, search)));
   if (filtered.length === 0) return search ? `No panel models matched: ${search}` : "No available panel models.";
   const grouped = new Map<string, PanelModel[]>();
   for (const model of filtered) grouped.set(model.family, [...(grouped.get(model.family) ?? []), model]);

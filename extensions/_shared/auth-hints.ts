@@ -6,6 +6,8 @@
  * specific, copy-pasteable command instead of a raw 401 payload.
  */
 
+import { RETIRED_OPENAI_PROVIDER } from "./openai-subscription.ts";
+
 export interface AuthHintContext {
 	errorMessage: string;
 	provider?: string;
@@ -70,7 +72,7 @@ function isGatewayRoute(provider: string | undefined, baseUrl: string | undefine
 	const p = (provider ?? "").trim().toLowerCase();
 	if (p === "ls99-models" || p === "model-gateway" || p.endsWith("-gateway")) return true;
 	if (baseUrl && GATEWAY_URL_RE.test(baseUrl)) return true;
-	if (p === "openai" || p === "openai-codex" || p === "anthropic" || p === "claude-bridge" || p === "antigravity") {
+	if (p === "openai" || p === "anthropic" || p === "claude-bridge" || p === "antigravity") {
 		return false;
 	}
 	return GATEWAY_ERROR_RE.test(errorMessage);
@@ -101,6 +103,8 @@ export function formatAuthRecoveryHint(ctx: AuthHintContext): string | undefined
 
 	const surface = ctx.surface ?? "in-pi";
 	const provider = (ctx.provider ?? "").trim().toLowerCase();
+	// Never synthesize a generic /login command for a retired provider.
+	if (provider === RETIRED_OPENAI_PROVIDER) return undefined;
 
 	if (isGatewayRoute(ctx.provider, ctx.baseUrl, message)) {
 		if (GATEWAY_CLIENT_KEY_RE.test(message)) {
@@ -146,14 +150,6 @@ export function formatAuthRecoveryHint(ctx: AuthHintContext): string | undefined
 			"How to re-authenticate (Pi direct OpenAI):",
 			`  ${loginCommand("openai", surface)}`,
 			"(Sign in with ChatGPT, save an API key, or update OPENAI_API_KEY.)",
-		].join("\n");
-	}
-
-	if (provider === "openai-codex") {
-		return [
-			"How to re-authenticate (Pi direct OpenAI Codex):",
-			`  ${loginCommand("openai-codex", surface)}`,
-			"(Or switch to `/login openai` for Sign in with ChatGPT.)",
 		].join("\n");
 	}
 

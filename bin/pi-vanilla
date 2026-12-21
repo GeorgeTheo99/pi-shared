@@ -32,24 +32,24 @@ if [[ ! -e "$VANILLA_AGENT_DIR/auth.json" && ! -L "$VANILLA_AGENT_DIR/auth.json"
   ln -s "$SOURCE_AGENT_DIR/auth.json" "$VANILLA_AGENT_DIR/auth.json"
 fi
 
-# Default to the ChatGPT plan: Sign in with ChatGPT on openai, else the legacy
-# openai-codex login, never an OpenAI API key (stored or in the environment).
+# Default to Sign in with ChatGPT. Leave fresh profiles usable for /login.
 PROVIDER="${PI_VANILLA_PROVIDER:-}"
 CLEAR_OPENAI_ENV=""
+if [[ "$PROVIDER" == openai-codex ]]; then
+  echo 'pi-vanilla: openai-codex is retired. Use /login openai.' >&2
+  exit 1
+fi
 if [[ -z "$PROVIDER" ]]; then
-  # On Sequoia plutil can write a missing-file diagnostic to stdout.
-  OPENAI_TYPE=""
-  CODEX_TYPE=""
-  if [[ -e "$VANILLA_AGENT_DIR/auth.json" ]]; then
-    OPENAI_TYPE="$(plutil -extract openai.type raw -o - "$VANILLA_AGENT_DIR/auth.json" 2>/dev/null || true)"
-    CODEX_TYPE="$(plutil -extract openai-codex.type raw -o - "$VANILLA_AGENT_DIR/auth.json" 2>/dev/null || true)"
-  fi
-  if [[ "$OPENAI_TYPE" == oauth || ( -z "$OPENAI_TYPE" && "$CODEX_TYPE" != oauth ) ]]; then
-    PROVIDER=openai
-  else
-    PROVIDER=openai-codex
-  fi
+  PROVIDER=openai
   CLEAR_OPENAI_ENV=1
+  AUTH="$VANILLA_AGENT_DIR/auth.json"
+  MODELS="$VANILLA_AGENT_DIR/models.json"
+  if { [[ -e "$AUTH" ]] && plutil -type openai "$AUTH" &>/dev/null &&
+       [[ "$(plutil -extract openai.type raw -o - "$AUTH" 2>/dev/null || true)" != oauth ]]; } ||
+     { [[ -e "$MODELS" ]] && plutil -type providers.openai.apiKey "$MODELS" &>/dev/null; }; then
+    echo 'pi-vanilla: use /login openai for ChatGPT, not an API key.' >&2
+    exit 1
+  fi
 fi
 # Without PI_VANILLA_MODEL, the pi-shared launcher adds stock Pi's own default for
 # the provider. Stock Pi alone rejects --provider without --model, so set

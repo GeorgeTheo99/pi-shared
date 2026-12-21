@@ -22,14 +22,13 @@ test("direct Pi openai token_expired returns /login openai hint", () => {
 	assert.match(hint, /separate from Model Gateway/i);
 });
 
-test("direct Pi openai-codex returns /login openai-codex hint", () => {
+test("retired providers do not get a generic login hint", () => {
 	const hint = formatAuthRecoveryHint({
 		errorMessage: EXACT_OPENAI_EXPIRED,
 		provider: "openai-codex",
 		model: "gpt-6.3-astra",
 	});
-	assert.ok(hint);
-	assert.match(hint, /\/login openai-codex/);
+	assert.equal(hint, undefined);
 });
 
 test("claude-bridge returns claude auth login and warns against Pi /login", () => {

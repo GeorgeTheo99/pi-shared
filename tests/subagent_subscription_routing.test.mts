@@ -24,15 +24,26 @@ const apiKey = profile("api-key", { openai: { type: "api_key", key: "test-only" 
 
 test("GPT subagents use Sign in with ChatGPT on the openai provider", () => {
 	assert.deepEqual(resolveSubagentModel("gpt-6-sol", signedIn), { agentDir: signedIn, model: "openai/gpt-6-sol" });
-	assert.deepEqual(resolveSubagentModel("openai-codex/gpt-6-sol:high", signedIn), {
+	assert.deepEqual(resolveSubagentModel("gpt-6-sol:high", signedIn), {
 		agentDir: signedIn,
 		model: "openai/gpt-6-sol:high",
 	});
 	assert.deepEqual(resolveSubagentModel("openai/gpt-6-astra", signedIn), { agentDir: signedIn, model: "openai/gpt-6-astra" });
 });
 
-test("a profile with only the legacy login keeps openai-codex", () => {
-	assert.deepEqual(resolveSubagentModel("openai/gpt-6-sol", legacy), { agentDir: legacy, model: "openai-codex/gpt-6-sol" });
+test("retired routes are rejected, never remapped to a different provider", () => {
+	for (const dir of [signedIn, legacy, apiKey]) {
+		assert.throws(() => resolveSubagentModel("openai-codex/gpt-6-sol:high", dir), /\/login openai\b/);
+	}
+});
+
+test("retired-only auth cannot fall back to ambient or stored OpenAI API keys", () => {
+	const both = profile("stale-and-key", { openai: { type: "api_key" }, "openai-codex": { type: "oauth" } });
+	for (const dir of [legacy, both]) {
+		for (const model of ["gpt-6-sol:high", "chatgpt-test", "o3", "openai/gpt-6-sol"]) {
+			assert.throws(() => resolveSubagentModel(model, dir), /Sign in with ChatGPT/);
+		}
+	}
 });
 
 test("without any ChatGPT login, GPT subagents run as requested", () => {
@@ -45,21 +56,23 @@ test("other models and profiles are untouched", () => {
 		agentDir: apiKey,
 		model: "model-gateway/glm-5.3-fw",
 	});
+	const model = "model-gateway/gpt-6-sol:high";
+	assert.deepEqual(resolveSubagentModel(model, apiKey), { agentDir: apiKey, model });
+	// Retiring Codex must not redirect existing subscription calls to a paid gateway.
+	assert.deepEqual(resolveSubagentModel(model, signedIn), { agentDir: signedIn, model: "openai/gpt-6-sol:high" });
+	assert.throws(() => resolveSubagentModel(model, legacy), /Sign in with ChatGPT/);
 	assert.deepEqual(resolveSubagentModel(undefined, undefined), { agentDir: undefined, model: undefined });
 });
 
-test("both subscription providers share one ChatGPT-plan resource limit", () => {
-	assert.equal(schedulerResourceKey("openai/gpt-6-sol", {}), "openai");
-	assert.equal(schedulerResourceKey("openai/gpt-6-sol", { "openai-codex": 4 }), "openai-codex");
-	assert.equal(schedulerResourceKey("openai-codex/gpt-6-sol", { openai: 2 }), "openai");
-	assert.equal(schedulerResourceKey("anthropic/claude-sonnet-4-6", { openai: 2 }), "anthropic");
-	assert.equal(schedulerResourceKey(undefined, {}), "default");
+test("resource caps use the resolved provider directly", () => {
+	assert.equal(schedulerResourceKey("openai/gpt-6-sol"), "openai");
+	assert.equal(schedulerResourceKey("anthropic/claude-sonnet-4-6"), "anthropic");
+	assert.equal(schedulerResourceKey(undefined), "default");
 });
 
 test("subscription children never receive an OpenAI API key", () => {
 	const base = { OPENAI_API_KEY: "test-only", OPENAI_BASE_URL: "https://invalid.example", KEEP: "1" };
 	assert.deepEqual(subagentEnv({ ...base, PI_CODING_AGENT_DIR: signedIn }, "openai/gpt-6-sol"), { KEEP: "1", PI_CODING_AGENT_DIR: signedIn });
-	assert.deepEqual(subagentEnv({ ...base }, "openai-codex/gpt-6-sol:high"), { KEEP: "1" });
 	assert.deepEqual(subagentEnv({ ...base }, "model-gateway/glm-5.3-fw"), base);
 	// Without a ChatGPT login, openai is the requested API route and keeps its key.
 	const api = { ...base, PI_CODING_AGENT_DIR: apiKey };
@@ -101,6 +114,7 @@ test("claude-bridge children never receive an Anthropic API key", () => {
 // Last: it signs in ~/.pi/agent, which the earlier tests rely on having no login.
 test("a profile without a login or bridge falls back to ~/.pi/agent", () => {
 	const fallback = profile(path.join(".pi", "agent"), { openai: { type: "oauth" } });
+	assert.deepEqual(resolveSubagentModel("gpt-6-sol", legacy), { agentDir: fallback, model: "openai/gpt-6-sol" });
 	assert.deepEqual(resolveSubagentModel("gpt-6-sol", apiKey), { agentDir: fallback, model: "openai/gpt-6-sol" });
 	fs.writeFileSync(path.join(fallback, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
 	assert.deepEqual(resolveSubagentModel("claude-opus-5-5", apiKey), { agentDir: fallback, model: "claude-bridge/claude-opus-5-5" });

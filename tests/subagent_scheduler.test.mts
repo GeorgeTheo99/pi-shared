@@ -177,14 +177,14 @@ test("resource pools do not head-of-line block unrelated providers", async (t) =
 	const stateDir = tempStateDir();
 	t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 	const config = configFor(stateDir, 3, 16, {
-		PI_SUBAGENT_RESOURCE_LIMITS: JSON.stringify({ "openai-codex": 1 }),
+		PI_SUBAGENT_RESOURCE_LIMITS: JSON.stringify({ openai: 1 }),
 	});
 	let releaseOpenAI!: () => void;
 	let openAIStarted!: () => void;
 	const openAIGate = new Promise<void>((resolve) => (releaseOpenAI = resolve));
 	const openAIReady = new Promise<void>((resolve) => (openAIStarted = resolve));
 	const firstOpenAI = createSubagentExecutionGroup(config, "openai-1").run(
-		{ resourceKey: "openai-codex" },
+		{ resourceKey: "openai" },
 		async () => {
 			openAIStarted();
 			await openAIGate;
@@ -194,7 +194,7 @@ test("resource pools do not head-of-line block unrelated providers", async (t) =
 
 	let secondOpenAIStarted = false;
 	const secondOpenAI = createSubagentExecutionGroup(config, "openai-2").run(
-		{ resourceKey: "openai-codex" },
+		{ resourceKey: "openai" },
 		async () => {
 			secondOpenAIStarted = true;
 		},

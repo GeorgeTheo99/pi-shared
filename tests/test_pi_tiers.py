@@ -10,7 +10,7 @@ from test_pi_cli import invocation, launch, machine, render
 def mixed(machine):
     profile = machine['home'] / '.pi/agent'
     profile.mkdir()
-    (profile / 'auth.json').write_text(json.dumps({'openai-codex': {'type': 'oauth'}}))
+    (profile / 'auth.json').write_text(json.dumps({'openai': {'type': 'oauth'}}))
     (profile / 'models-store.json').write_text(json.dumps({
         'openai-codex': {'models': [{'id': 'gpt-6.3-astra'}]},
     }))
@@ -50,7 +50,7 @@ def check(machine, *tokens, expected):
 
 
 def test_tier_before_version_and_explicit_routes(machine, mixed):
-    options = check(machine, 'astra', expected=('openai-codex', 'gpt-6.3-astra'))
+    options = check(machine, 'astra', expected=('openai', 'gpt-6.3-astra'))
     assert {r['tier'] for r in options} == {'api', 'subscription', 'local', 'databricks'}
     assert 'explicit only' in {r['reason'] for r in options}
     check(machine, 'astra', '--api', expected=('model-gateway', 'gpt-6.5-astra'))
@@ -60,7 +60,7 @@ def test_tier_before_version_and_explicit_routes(machine, mixed):
     assert launch(machine, 'astra99').returncode != 0
     set_policy(mixed)
     check(machine, 'astra', expected=('model-gateway', 'system.ai.gpt-6-4-astra'))
-    check(machine, 'astra', '--subscription', expected=('openai-codex', 'gpt-6.3-astra'))
+    check(machine, 'astra', '--subscription', expected=('openai', 'gpt-6.3-astra'))
     check(machine, 'astra62', expected=('databricks-direct-openai', 'system.ai.gpt-6-2-astra'))
     assert launch(machine, 'astra63').returncode != 0
     assert launch(machine, 'astra', '--api', '--databricks').returncode != 0
@@ -160,7 +160,7 @@ def test_personal_floating_default_and_pin(machine, mixed):
     assert launch(machine, 'astra', '--default').returncode == 0
     store = mixed / 'models-store.json'
     store.write_text(json.dumps({'openai-codex': {'models': [{'id': 'gpt-6.3-astra'}, {'id': 'gpt-6.4-astra'}]}}))
-    assert invocation(launch(machine))['argv'] == ['--provider', 'openai-codex', '--model', 'gpt-6.4-astra']
+    assert invocation(launch(machine))['argv'] == ['--provider', 'openai', '--model', 'gpt-6.4-astra']
     assert launch(machine, 'astra63', '--default').returncode == 0
     assert 'piSharedDefaultFamily' not in json.loads((mixed / 'settings.json').read_text())
     assert json.loads(launch(machine, 'models', '--json').stdout)['savedDefault']['model'] == 'gpt-6.3-astra'
@@ -168,7 +168,7 @@ def test_personal_floating_default_and_pin(machine, mixed):
 
 def test_explicit_order_never_chooses_newer_second_tier(machine, mixed):
     set_policy(mixed, auto=['subscription', 'api'], explicit=['databricks', 'local'])
-    check(machine, 'astra', expected=('openai-codex', 'gpt-6.3-astra'))
+    check(machine, 'astra', expected=('openai', 'gpt-6.3-astra'))
     check(machine, 'carbon', expected=('model-gateway', 'gemini-4.1-carbon'))
     set_policy(mixed, auto=['api', 'subscription'], explicit=['databricks', 'local'])
     check(machine, 'astra', expected=('model-gateway', 'gpt-6.5-astra'))

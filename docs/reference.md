@@ -127,7 +127,7 @@ Requirements and behavior:
 - `pi` must be installed separately and available on `PATH`, or set `PI_VANILLA_PI_BIN=/path/to/pi`.
 - It uses `~/.pi/vanilla-agent` and `~/.pi/vanilla-sessions` by default.
 - If `~/.pi/vanilla-agent/auth.json` does not exist, it symlinks `~/.pi/agent/auth.json` so existing Pi login/auth can be reused without copying secrets.
-- `PI_VANILLA_MODEL` is unset by default, so the pi-shared launcher adds stock Pi's default model for the provider; set it when `PI_VANILLA_PI_BIN` points at stock Pi itself, which requires `--model` with `--provider`. `PI_VANILLA_THINKING` defaults to `high`. Without `PI_VANILLA_PROVIDER` it uses the ChatGPT plan: `openai` signed in with Sign in with ChatGPT, else the legacy `openai-codex` login, never an OpenAI API key (it clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`); override those environment variables per machine if needed.
+- `PI_VANILLA_MODEL` is unset by default, so the pi-shared launcher adds stock Pi's default model for the provider; set it when `PI_VANILLA_PI_BIN` points at stock Pi itself, which requires `--model` with `--provider`. `PI_VANILLA_THINKING` defaults to `high`. Without `PI_VANILLA_PROVIDER` it uses the ChatGPT plan: `openai` signed in with Sign in with ChatGPT, never an OpenAI API key (it clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`); override those environment variables per machine if needed.
 - Existing shell aliases/functions for `pi` do not affect `pi-vanilla`; if a machine already has a `pi-vanilla` alias/function, remove it or point it at this script.
 
 ## oMLX/cloud profile repair
@@ -164,7 +164,7 @@ The unified profile does not require a separate `~/.pi-omlx/agent` installation.
 
 It reads the alias file and emits:
 
-- `models.json` — a Pi provider/models config with capability-aware reasoning controls, protocol/tool/replay compatibility, api_type selection, vision heuristics, and anthropic baseUrl overrides. pi-catalog owns only the providers that point at its gateway endpoint and merges them into `~/.pi/agent/models.json` (preserving native `openai`/`openai-codex` overrides, other providers, other top-level keys, and the owner's `modelOverrides` inside the generated provider). Customize gateway models in the gateway, or with `modelOverrides`; other edits inside the generated provider are replaced on the next render. An unparseable file is refused, not replaced.
+- `models.json` — a Pi provider/models config with capability-aware reasoning controls, protocol/tool/replay compatibility, api_type selection, vision heuristics, and anthropic baseUrl overrides. pi-catalog owns only the providers that point at its gateway endpoint and merges them into `~/.pi/agent/models.json` (preserving native `openai` overrides, other providers, other top-level keys, and the owner's `modelOverrides` inside the generated provider). Customize gateway models in the gateway, or with `modelOverrides`; other edits inside the generated provider are replaced on the next render. An unparseable file is refused, not replaced.
 - `launcher.json` (`--cli-out`) — unified data-only JSON route/status config consumed by `bin/pi-launch` (legacy `pi-launchers.zsh` generation has been retired).
 
 The model id in the launcher always matches the id in `models.json` (local = alias key / omlx_id, cloud = provider_model_id), so the two can never drift.
@@ -191,8 +191,8 @@ Contract:
   the `openai` provider signed in with Sign in with ChatGPT. It follows the native
   profile's saved OpenAI model default (a legacy `openai-codex` default carries
   over; otherwise stock Pi's built-in default) and clears `OPENAI_API_KEY`/`OPENAI_BASE_URL`. A
-  profile with only the legacy `openai-codex` login keeps it, and a stored OpenAI
-  API key is refused rather than billed (`pi-vanilla` falls back to `openai-codex` instead of refusing).
+  profile with only the retired `openai-codex` login needs `/login openai`.
+  Both `pi openai` and the default `pi-vanilla` refuse stored OpenAI API keys.
   Named ChatGPT subscription models in the profile's `models-store.json` (`openai-codex`
   catalog) also generate standardized family and versioned shortcuts using the same
   rule as `claude-bridge`: `<family>` resolves to the highest-versioned model in that
@@ -200,7 +200,7 @@ Contract:
   targets a specific version (e.g. `pi astra62`, `pi astra6`, `pi sol61`); all follow
   the same ChatGPT-plan-only auth and env sanitization rules.
   `pi openai --set-context=standard|max` saves each model's default or max context
-  for every subscription model (`openai` and legacy `openai-codex`) in that profile's
+  for every subscription model under `openai` in that profile's
   `models.json` and exits without launching Pi; it preserves gateway providers in the same file.
   `pi claude` and standardized Claude family/version shortcuts (`pi fable`, `pi fable52`,
   `pi opus`, `pi opus55`, `pi sonnet`, `pi haiku`, etc.) launch through `pi-claude-bridge` in

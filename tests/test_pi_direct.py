@@ -47,8 +47,8 @@ def test_direct_install_ignores_catalog_and_preserves_native_models(machine):
     policy = models.read_bytes()
     updated = json.loads(policy)
     assert updated["providers"]["custom"] == json.loads(before)["providers"]["custom"]
-    for provider in ("openai", "openai-codex"):
-        assert {v["contextWindow"] for v in updated["providers"][provider]["modelOverrides"].values()} == {872000}
+    assert "openai-codex" not in updated["providers"]
+    assert {v["contextWindow"] for v in updated["providers"]["openai"]["modelOverrides"].values()} == {872000}
     assert json.loads(settings.read_text())["defaultProvider"] == "zai"
     assert not (home / ".zshrc").exists()
     config = json.loads(machine["config"].read_text())
@@ -253,8 +253,8 @@ def test_add_gateway_preserves_native_configuration_and_is_idempotent(machine, s
     # Unified profile: gateway models join the native models.json beside owner providers.
     native_models = json.loads((native / "models.json").read_bytes())["providers"]
     assert native_models["custom"] == {"apiKey": "$USER_KEY"}
-    for provider in ("openai", "openai-codex"):
-        assert {v["contextWindow"] for v in native_models[provider]["modelOverrides"].values()} == {872000}
+    assert "openai-codex" not in native_models
+    assert {v["contextWindow"] for v in native_models["openai"]["modelOverrides"].values()} == {872000}
     assert {model["id"] for model in native_models["model-gateway"]["models"]} == {"test-1", "other-2"}
     assert not (machine["home"] / ".pi-omlx/agent/models.json").exists()
     before = {path: path.read_bytes() for path in (machine["config"], native / "models.json", settings)}

@@ -734,6 +734,7 @@ test("mcp-server.mjs serves memory_read, memory_write, and ask_pi_model with ant
 	fs.mkdirSync(projectDir, { recursive: true });
 	fs.mkdirSync(agentDir, { recursive: true });
 	fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-claude-bridge@0.11.0"] }));
+	fs.writeFileSync(path.join(agentDir, "auth.json"), JSON.stringify({ openai: { type: "oauth" } }));
 	fs.writeFileSync(launcherConfig, JSON.stringify({ version: 1, routes: { openai: { provider: "openai", model: null, profile: null, gateway: false } } }));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 

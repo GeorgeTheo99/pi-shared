@@ -491,13 +491,9 @@ def route_inventory(config, profile, policy, *, token=None, tier=None, explain=F
         return table
     plan = config["routes"].get("openai")
     if plan and not plan["gateway"] and plan["provider"] == "openai":
-        try:
-            provider = subscription_provider(profile)
-        except ValueError:
-            provider = "openai"  # launch rechecks billing safety; listing stays offline
         for mid in openai_subscription_models(profile):
             if parse_openai_subscription_model(mid):
-                table.add("subscription", {**plan, "model": mid, "provider": provider},
+                table.add("subscription", {**plan, "model": mid},
                           label=f"{mid} · ChatGPT subscription")
     if loads_claude_bridge(profile):
         models = []
@@ -560,7 +556,7 @@ def policy_default(config, table, profile):
 
 
 def openai_subscription_models(profile):
-    """List ChatGPT subscription model IDs from Pi's models-store.json (plus local openai-codex models.json)."""
+    """Use Pi's subscription catalog (metadata only) plus local openai chat models."""
     profile = Path(profile).expanduser()
     models = []
     seen = set()
@@ -592,10 +588,8 @@ def openai_subscription_models(profile):
     except (OSError, ValueError):
         local_models = {}
     providers = local_models.get("providers") if isinstance(local_models, dict) else None
-    if isinstance(providers, dict):
-        for name in ("openai", "openai-codex"):
-            local_provider = providers.get(name)
-            collect(local_provider.get("models") if isinstance(local_provider, dict) else None)
+    local = providers.get("openai") if isinstance(providers, dict) else None
+    collect(local.get("models") if isinstance(local, dict) else None)
     return models
 
 
@@ -864,6 +858,8 @@ def load_config(path):
     if openai and not openai["gateway"] and openai["provider"] == "openai-codex":
         # Written before the shortcut moved to Sign in with ChatGPT; same route otherwise.
         routes["openai"] = {**openai, "provider": "openai"}
+    if any(r["provider"].lower() == "openai-codex" for r in routes.values()):
+        raise ValueError("openai-codex is retired; regenerate launcher routes with pi-shared update")
     return config
 
 
@@ -1125,23 +1121,22 @@ def profile_auth_kinds(profile):
             for name, entry in auth.items()}
 
 
-def subscription_provider(profile, *, require_login=False):
-    """The provider `pi openai` uses: a ChatGPT plan login, never a stored OpenAI API key.
-
-    Without a login it is openai, whose launches clear OPENAI_API_KEY; a saved
-    default launches without that, so require_login refuses it.
-    """
+def check_subscription(profile, *, require_login=False):
+    """Allow first-run sign-in but never substitute another credential for ChatGPT."""
     kinds = profile_auth_kinds(profile)
     if kinds.get("openai") == "oauth":
-        return "openai"
-    if kinds.get("openai-codex") == "oauth":
-        return "openai-codex"
-    if kinds.get("openai") is not None:
+        return
+    if "openai" in kinds:
         raise ValueError("The openai shortcut uses a ChatGPT plan, but this profile stores an OpenAI API key; "
                          "sign in with /login openai (Sign in with ChatGPT), or select --provider openai explicitly")
-    if require_login:
-        raise ValueError("Sign in with /login openai (Sign in with ChatGPT) before saving the openai shortcut as the default")
-    return "openai"
+    if require_login or "openai-codex" in kinds:
+        raise ValueError("Sign in with /login openai (Sign in with ChatGPT) to use the ChatGPT plan")
+    raw = read_owned(Path(profile).expanduser() / "models.json", missing=True)
+    data = json.loads(raw) if raw else {}
+    providers = data.get("providers", {}) if isinstance(data, dict) else None
+    entry = providers.get("openai", {}) if isinstance(providers, dict) else None
+    if not isinstance(entry, dict) or "apiKey" in entry:
+        raise ValueError("The openai shortcut requires /login openai, not a models.json API key")
 
 
 def sanitize_provider_env(env, profile, config, *, route=None, alias=None, explicit_provider=None,
@@ -1154,9 +1149,9 @@ def sanitize_provider_env(env, profile, config, *, route=None, alias=None, expli
     openai_shortcut = (
         shortcut_kind == "openai"
         or alias == "openai"
-        or (route is not None and not route["gateway"] and route["provider"] in ("openai", "openai-codex"))
+        or (route is not None and not route["gateway"] and route["provider"] == "openai")
     )
-    if openai_shortcut or kinds.get("openai") == "oauth" or kinds.get("openai-codex") == "oauth":
+    if openai_shortcut or kinds.get("openai") == "oauth":
         for key in OPENAI_ENV_KEYS:
             env.pop(key, None)
     # Claude-bridge sessions and --claude-bridge-only profiles must never leak
@@ -1836,6 +1831,12 @@ def main(argv=None):
         utility = not direct_shortcut and (bool(argv and argv[0] in COMMANDS)
                                            or bool(opts & {"--help", "-h", "--version", "-v", "--export", "--list-models"}))
         explicit_model = bool(opts & {"--provider", "--model"})
+        if not utility:
+            scope = (option_value(argv, "--models") or "").split(",")
+            scope.append(option_value(argv, "--model") or "")
+            if ((option_value(argv, "--provider") or "").lower() == "openai-codex"
+                    or any(mid.strip().lower().startswith("openai-codex/") for mid in scope)):
+                raise ValueError("openai-codex is retired; use /login openai and select openai/<model>")
         config = None
         route = None
         alias = None
@@ -1880,7 +1881,7 @@ def main(argv=None):
                 if selected:
                     route = selected["route"]
                     if selected["tier"] == "subscription":
-                        shortcut_kind = "openai" if route["provider"] in ("openai", "openai-codex") else route["provider"]
+                        shortcut_kind = route["provider"]
                 elif token in table.by_alias or tier:
                     raise ValueError(f"No eligible {tier or 'automatic'} route for {token}; see pi models --explain {token}")
         if token and route is None:
@@ -1921,7 +1922,7 @@ def main(argv=None):
             if route["provider"] == "antigravity" and antigravity_nesting_blocked(env):
                 raise ValueError("pi agy is disabled inside a nested Pi session started by Antigravity "
                                  "(PI_ANTIGRAVITY_NO_NEST=1)")
-            if route["provider"] in ("openai", "openai-codex", "claude-bridge", "antigravity", "anthropic"):
+            if route["provider"] in ("openai", "claude-bridge", "antigravity", "anthropic"):
                 kind = "api" if route["provider"] == "anthropic" else "subscription"
                 if kind not in policy["auto"] + policy["explicit"]:
                     raise ValueError(f"{kind} is disabled in pi-model-policy.json")
@@ -1947,10 +1948,11 @@ def main(argv=None):
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     argv = ["--provider", "anthropic", *argv]
                 # A GPT model override stays on the ChatGPT plan, never an OpenAI API key.
-                if (shortcut_kind == "openai" and route["provider"] in ("openai", "openai-codex")
+                if (shortcut_kind == "openai" and route["provider"] == "openai"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
                     profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
-                    argv = ["--provider", subscription_provider(profile), *argv]
+                    check_subscription(profile)
+                    argv = ["--provider", "openai", *argv]
                 # An Antigravity model override stays on the antigravity provider.
                 if (alias == "agy" and route["provider"] == "antigravity"
                         and not route["gateway"] and "--model" in opts and "--provider" not in opts):
@@ -1967,8 +1969,8 @@ def main(argv=None):
             profile = explicit_profile or env.get("PI_CODING_AGENT_DIR", route["profile"] or str(Path.home() / ".pi/agent"))
             if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and route["profile"]:
                 env["PI_CODING_AGENT_DIR"] = profile
-            if shortcut_kind == "openai" and route["provider"] in ("openai", "openai-codex") and not route["gateway"]:
-                route = {**route, "provider": subscription_provider(profile, require_login=save)}
+            if shortcut_kind == "openai" and route["provider"] == "openai" and not route["gateway"]:
+                check_subscription(profile, require_login=save)
             if shortcut_kind == "antigravity":
                 env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(antigravity_models(env))
             if alias in ("openai", "anthropic", "agy") and not route["gateway"]:
@@ -2043,15 +2045,21 @@ def main(argv=None):
                     and "openai" not in config["routes"] and subscription_first(policy)):
                 # Turning off native shortcuts restores stock handling, not implicit API routing.
                 family = None
-            if "--models" not in opts and (not subscription_first(policy) or family):
+            if (saved and saved["provider"] == "openai-codex" and subscription_first(policy)
+                    and not family and "--models" not in opts):
+                # Don't let stock Pi restore a retired default or silently bill an API key.
+                check_subscription(default_profile, require_login=True)
+                argv = ["--provider", "openai", "--model", saved["model"], *argv]
+                shortcut_kind = "openai"
+            elif "--models" not in opts and (not subscription_first(policy) or family):
                 config = refresh(path, config)
                 table = route_inventory(config, default_profile, policy, token=family)
                 default = policy_default(config, table, default_profile)
                 if not default:
                     raise ValueError("No preferred default available; choose pi <alias> --default from pi models")
                 provider = default["provider"]
-                if provider in ("openai", "openai-codex"):
-                    provider = subscription_provider(default_profile)
+                if provider == "openai":
+                    check_subscription(default_profile)
                     shortcut_kind = "openai"
                 argv = ["--provider", provider, "--model", default["model"], *argv]
                 default_profile = default["profile"]

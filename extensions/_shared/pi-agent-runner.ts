@@ -19,6 +19,10 @@ import { ProcessGroupLedger } from "./process-group-ledger.ts";
 import { truncateUtf8Head } from "./text-bounds.ts";
 import { appendAuthRecoveryHint } from "./auth-hints.ts";
 import {
+	CHATGPT_LOGIN_REQUIRED, chatGPTLogin, clearOpenAIEnv, isGptModelId,
+	RETIRED_OPENAI_PROVIDER, RETIRED_OPENAI_ROUTE,
+} from "./openai-subscription.ts";
+import {
 	type ActivityToolKind,
 	classifyToolKind,
 	extractThinkingHeadline,
@@ -48,11 +52,6 @@ import {
 	utf8Bytes,
 } from "./interactive-protocol.ts";
 
-// GPT-family subagents use a ChatGPT subscription when any candidate profile has
-// one: Sign in with ChatGPT on the openai provider, else the legacy openai-codex
-// login. Without any, they run as requested.
-const GPT_SUBSCRIPTION_PROVIDERS = ["openai", "openai-codex"];
-const LEGACY_GPT_SUBSCRIPTION_PROVIDER = "openai-codex";
 // Claude-family subagents use the Claude subscription through claude-bridge
 // (Claude Code) when any candidate profile loads it; the built-in anthropic
 // provider bills an API key, or extra usage when signed in. Without the bridge
@@ -624,23 +623,6 @@ function defaultAgentDir(): string {
 	return canonicalAgentDir(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"));
 }
 
-function authFileForAgentDir(agentDir?: string): string {
-	return path.join(agentDir ? canonicalAgentDir(agentDir) : defaultAgentDir(), "auth.json");
-}
-
-function gptSubscriptionProvider(agentDir?: string): string | undefined {
-	try {
-		const raw = fs.readFileSync(authFileForAgentDir(agentDir), "utf8");
-		const auth = JSON.parse(raw) as Record<string, unknown>;
-		return GPT_SUBSCRIPTION_PROVIDERS.find((provider) => {
-			const entry = auth[provider];
-			return Boolean(entry && typeof entry === "object" && (entry as { type?: unknown }).type === "oauth");
-		});
-	} catch {
-		return undefined;
-	}
-}
-
 /** True when the profile's settings load the pi-claude-bridge package. */
 function loadsClaudeBridge(agentDir: string): boolean {
 	try {
@@ -689,10 +671,6 @@ export function getSubagentThinkingArgs(
 	return ["--thinking", DEFAULT_SUBAGENT_THINKING_LEVEL];
 }
 
-function isGptModelId(modelId: string): boolean {
-	return /^(?:gpt|chatgpt|o[1-9])(?:[-.]|$)/i.test(modelId);
-}
-
 function isClaudeModelId(modelId: string): boolean {
 	return /^claude-/i.test(modelId);
 }
@@ -703,11 +681,8 @@ function parseProviderModel(model: string): { provider?: string; modelId: string
 	return { provider: slash > 0 ? base.slice(0, slash) : undefined, modelId: slash > 0 ? base.slice(slash + 1) : base, suffix };
 }
 
-export function schedulerResourceKey(model: string | undefined, resourceLimits: Record<string, number>): string {
-	const provider = model ? parseProviderModel(model).provider ?? "default" : "default";
-	if (!GPT_SUBSCRIPTION_PROVIDERS.includes(provider)) return provider;
-	// Both draw on one ChatGPT plan, so they share one limit under whichever name it was configured.
-	return GPT_SUBSCRIPTION_PROVIDERS.find((name) => name in resourceLimits) ?? "openai";
+export function schedulerResourceKey(model: string | undefined): string {
+	return model ? parseProviderModel(model).provider ?? "default" : "default";
 }
 
 /** A subscription child never sees its provider's API key, so a lost login can't fall back to API billing. */
@@ -715,10 +690,8 @@ export function subagentEnv(env: NodeJS.ProcessEnv, model: string | undefined): 
 	const provider = model ? parseProviderModel(model).provider : undefined;
 	// openai is a subscription only when the child's profile signed in with ChatGPT;
 	// otherwise it is the API route the caller asked for and keeps its key.
-	if (provider === LEGACY_GPT_SUBSCRIPTION_PROVIDER
-		|| (provider === "openai" && gptSubscriptionProvider(env.PI_CODING_AGENT_DIR || undefined) === "openai")) {
-		delete env.OPENAI_API_KEY;
-		delete env.OPENAI_BASE_URL;
+	if (provider === "openai" && chatGPTLogin(env.PI_CODING_AGENT_DIR || defaultAgentDir()) === "oauth") {
+		clearOpenAIEnv(env);
 	}
 	if (provider === CLAUDE_SUBSCRIPTION_PROVIDER) {
 		// Claude Code would use these instead of the Claude login.
@@ -729,49 +702,30 @@ export function subagentEnv(env: NodeJS.ProcessEnv, model: string | undefined): 
 	return env;
 }
 
-function isGptFamilyModel(model: string | undefined): boolean {
-	if (!model) return false;
-	const { provider, modelId } = parseProviderModel(model);
-	return provider === LEGACY_GPT_SUBSCRIPTION_PROVIDER || isGptModelId(modelId);
-}
-
-function isClaudeFamilyModel(model: string | undefined): boolean {
-	if (!model) return false;
-	const { provider, modelId } = parseProviderModel(model);
-	return provider === CLAUDE_SUBSCRIPTION_PROVIDER || isClaudeModelId(modelId);
-}
-
-function subagentProfileForModel(model: string | undefined, requestedAgentDir?: string): string | undefined {
-	const explicitAgentDir = requestedAgentDir ? canonicalAgentDir(requestedAgentDir) : undefined;
-	if (isGptFamilyModel(model)) {
-		return subscriptionAgentDir(explicitAgentDir, (dir) => Boolean(gptSubscriptionProvider(dir))) ?? explicitAgentDir;
-	}
-	if (isClaudeFamilyModel(model)) return subscriptionAgentDir(explicitAgentDir, loadsClaudeBridge) ?? explicitAgentDir;
-	return explicitAgentDir;
-}
-
-function preferSubscription(model: string | undefined, agentDir: string | undefined): string | undefined {
-	if (!model) return model;
-	const { provider, modelId, suffix } = parseProviderModel(model);
-	// agentDir is the subscription profile when one exists (see subagentProfileForModel).
-	let subscription: string | undefined;
-	if (isGptModelId(modelId)) subscription = agentDir ? gptSubscriptionProvider(agentDir) : undefined;
-	else if (isClaudeModelId(modelId)) subscription = agentDir && loadsClaudeBridge(agentDir) ? CLAUDE_SUBSCRIPTION_PROVIDER : undefined;
-	if (!subscription || provider === subscription) return model;
-	return `${subscription}/${modelId}${suffix}`;
-}
-
-/**
- * The profile and model a subagent runs with: GPT-family models go to a ChatGPT
- * subscription and Claude-family models to the Claude subscription via claude-bridge,
- * whenever a candidate profile has one; otherwise the requested model is kept.
- */
+/** Prefer subscription profiles, but never turn a retired ChatGPT login into an API call. */
 export function resolveSubagentModel(
 	requestedModel: string | undefined,
 	requestedAgentDir?: string,
 ): { agentDir: string | undefined; model: string | undefined } {
-	const agentDir = subagentProfileForModel(requestedModel, requestedAgentDir);
-	return { agentDir, model: preferSubscription(requestedModel, agentDir) };
+	const agentDir = requestedAgentDir ? canonicalAgentDir(requestedAgentDir) : undefined;
+	const requested = { agentDir, model: requestedModel };
+	if (!requestedModel) return requested;
+	const { provider, modelId, suffix } = parseProviderModel(requestedModel);
+	if ((provider ?? modelId).toLowerCase() === RETIRED_OPENAI_PROVIDER) throw new Error(RETIRED_OPENAI_ROUTE);
+	if (isGptModelId(modelId)) {
+		let retired = false;
+		const profile = subscriptionAgentDir(agentDir, (dir) => {
+			const login = chatGPTLogin(dir);
+			if (login === "retired") retired = true;
+			return login === "oauth";
+		});
+		if (profile) return { agentDir: profile, model: `openai/${modelId}${suffix}` };
+		if (retired) throw new Error(CHATGPT_LOGIN_REQUIRED);
+	} else if (provider === CLAUDE_SUBSCRIPTION_PROVIDER || isClaudeModelId(modelId)) {
+		const profile = subscriptionAgentDir(agentDir, loadsClaudeBridge);
+		if (profile) return { agentDir: profile, model: `${CLAUDE_SUBSCRIPTION_PROVIDER}/${modelId}${suffix}` };
+	}
+	return requested;
 }
 
 function allowedAgentDirs(): Set<string> {
@@ -1197,7 +1151,7 @@ export async function createInteractivePiAgent(
 		return group.run(
 			{
 				label: `${agent.name} interactive: ${options.task.slice(0, 80)}`,
-				resourceKey: schedulerResourceKey(model, options.config.resourceLimits),
+				resourceKey: schedulerResourceKey(model),
 				onState: (state, queueWaitMs) => {
 					updateProgress(result, {
 						status: state === "running" ? "starting" : "queued",
@@ -1369,8 +1323,13 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 	const requestedModel = options.model ?? agent.model ?? options.parentModel;
 	let antigravity: AntigravityModel | undefined;
 	let antigravityBin: string | undefined;
+	let agentDir: string | undefined;
+	let model: string | undefined;
 	try {
 		antigravity = parseAntigravityModel(requestedModel);
+		// Antigravity runs agy itself: no Pi profile or subscription rerouting applies.
+		if (antigravity) model = requestedModel?.trim();
+		else ({ agentDir, model } = resolveSubagentModel(requestedModel, options.agentDir));
 		if (antigravity && isAntigravityNestingBlocked(process.env)) {
 			throw new Error("Antigravity subagents are blocked because PI_ANTIGRAVITY_NO_NEST is set (cannot nest Antigravity inside an Antigravity-hosted Pi call).");
 		}
@@ -1385,15 +1344,11 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 			model: requestedModel,
 			completedAt: new Date().toISOString(),
 			errorMessage: error instanceof Error ? error.message : String(error),
-			lastEvent: "Antigravity subagent rejected",
+			lastEvent: "Subagent model rejected",
 		});
 		emit();
 		return result;
 	}
-	// Antigravity runs agy itself: no Pi profile or subscription rerouting applies.
-	const { agentDir, model } = antigravity
-		? { agentDir: undefined, model: requestedModel?.trim() }
-		: resolveSubagentModel(requestedModel, options.agentDir);
 	result.model = model;
 	const args = ["--mode", "json", "-p", "--no-session"];
 	if (options.config.depth + 1 >= options.config.maxDepth) {
@@ -1452,7 +1407,7 @@ export async function runPiAgent(options: RunPiAgentOptions): Promise<PiAgentRes
 			{
 				label: `${agent.name}: ${options.task.slice(0, 80)}`,
 				// Every agy run, with or without a slug, shares the "antigravity" limit.
-				resourceKey: antigravity ? ANTIGRAVITY_PROVIDER : schedulerResourceKey(model, options.config.resourceLimits),
+				resourceKey: antigravity ? ANTIGRAVITY_PROVIDER : schedulerResourceKey(model),
 				onState: (state, queueWaitMs) => {
 					updateProgress(result, {
 						status: state === "running" ? "starting" : "queued",

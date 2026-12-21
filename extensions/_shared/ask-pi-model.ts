@@ -25,6 +25,10 @@ import {
 	type AntigravityListedModel,
 } from "./antigravity.ts";
 import { appendAuthRecoveryHint } from "./auth-hints.ts";
+import {
+	CHATGPT_LOGIN_REQUIRED, chatGPTLogin, clearOpenAIEnv, isGptModelId,
+	RETIRED_OPENAI_PROVIDER, RETIRED_OPENAI_ROUTE,
+} from "./openai-subscription.ts";
 
 export const DEFAULT_ASK_TIMEOUT_MS = 600_000;
 export const MAX_OUTPUT_CHARS = 100_000;
@@ -47,6 +51,7 @@ const RESERVED_SHORTCUTS = new Set([
 ]);
 const CLAUDE_MODEL_RE = /^claude-([a-z][a-z0-9]*)-(\d{1,3})(?:[-.](\d{1,2}))?$/i;
 const CLAUDE_KNOWN_SHORTCUT_RE = /^(?:claude|(?:fable|opus|sonnet|haiku)\d*)$/;
+const OPENAI_KNOWN_SHORTCUT_RE = /^(?:openai|astra|sol|luna|terra)\d*$/i;
 const OPENAI_SUBSCRIPTION_MODEL_RE = /^gpt-(\d{1,3})(?:\.(\d{1,2}))?-([a-z][a-z0-9]*)$/i;
 const GENERIC_GPT_SUFFIXES = new Set(["mini", "nano", "pro", "turbo", "latest", "preview", "chat"]);
 const QUOTA_ERROR_RE = /quota|limit|exhaust|429|rate|capacity|usage/i;
@@ -264,6 +269,7 @@ function readOpenAISubscriptionModels(env: NodeJS.ProcessEnv, routeProfile?: str
 		}
 	};
 	try {
+		// Pi still publishes ChatGPT model metadata under this key. It is not a login or a route.
 		const store = JSON.parse(fs.readFileSync(path.join(profile, "models-store.json"), "utf8")) as {
 			"openai-codex"?: { models?: unknown };
 		};
@@ -276,7 +282,6 @@ function readOpenAISubscriptionModels(env: NodeJS.ProcessEnv, routeProfile?: str
 			providers?: Record<string, { models?: unknown } | undefined>;
 		};
 		collect(local?.providers?.openai?.models, false);
-		collect(local?.providers?.["openai-codex"]?.models, false);
 	} catch {
 		// Absent or unreadable models.json: ignore.
 	}
@@ -304,26 +309,26 @@ function readCachedClaudeBridgeModels(env: NodeJS.ProcessEnv): string[] {
 	}
 }
 
-function isDynamicSubscriptionShortcut(
+function dynamicSubscriptionProvider(
 	alias: string,
 	routeMap: Record<string, LauncherRouteInfo> | undefined,
 	env: NodeJS.ProcessEnv,
-): boolean {
+): "claude-bridge" | "openai" | undefined {
 	const lower = alias.toLowerCase();
-	if (CLAUDE_KNOWN_SHORTCUT_RE.test(lower)) return true;
+	if (CLAUDE_KNOWN_SHORTCUT_RE.test(lower)) return "claude-bridge";
 	const cachedClaude = readCachedClaudeBridgeModels(env);
 	if (cachedClaude.length > 0 && Object.prototype.hasOwnProperty.call(buildFamilyAliases(cachedClaude, parseClaudeModel), lower)) {
-		return true;
+		return "claude-bridge";
 	}
 	const openaiRoute = routeMap?.openai;
 	if (openaiRoute && openaiRoute.gateway !== true && openaiRoute.provider === "openai") {
 		const openaiModels = readOpenAISubscriptionModels(env, openaiRoute.profile);
 		if (openaiModels.length > 0) {
 			const openaiAliases = buildFamilyAliases(openaiModels, parseOpenAISubscriptionModel, Object.keys(routeMap));
-			if (Object.prototype.hasOwnProperty.call(openaiAliases, lower)) return true;
+			if (Object.prototype.hasOwnProperty.call(openaiAliases, lower)) return "openai";
 		}
 	}
-	return false;
+	return undefined;
 }
 
 function readLauncherRouteMap(env: NodeJS.ProcessEnv = process.env): Record<string, LauncherRouteInfo> | undefined {
@@ -337,6 +342,12 @@ function readLauncherRouteMap(env: NodeJS.ProcessEnv = process.env): Record<stri
 		// No readable launcher config: caller falls back to explicit --model.
 	}
 	return undefined;
+}
+
+function prepareOpenAIEnv(env: NodeJS.ProcessEnv, routeProfile?: string | null, subscriptionOnly = false): void {
+	const login = chatGPTLogin(activeProfileDir(env, routeProfile));
+	if (login === "retired" || (subscriptionOnly && login !== "oauth")) throw new Error(CHATGPT_LOGIN_REQUIRED);
+	if (login === "oauth") clearOpenAIEnv(env);
 }
 
 /** Map validated arguments to the headless `pi` argv and environment. */
@@ -353,7 +364,11 @@ export function resolvePiInvocation(
 	const anthropicMatch = ANTHROPIC_CLAUDE_RE.exec(resolvedModel);
 	if (anthropicMatch && bridgeDir) resolvedModel = `claude-bridge/${anthropicMatch[1]}`;
 
+	const bare = splitThinkingSuffix(resolvedModel).model;
+	const provider = bare.split("/", 1)[0].toLowerCase();
+	if (provider === RETIRED_OPENAI_PROVIDER) throw new Error(RETIRED_OPENAI_ROUTE);
 	if (resolvedModel.includes("/")) {
+		if (provider === "openai") prepareOpenAIEnv(childEnv);
 		if (CLAUDE_BRIDGE_RE.test(resolvedModel) && bridgeDir) {
 			const current = env.PI_CODING_AGENT_DIR?.trim();
 			if (!current || !loadsClaudeBridge(expandHome(current))) childEnv.PI_CODING_AGENT_DIR = bridgeDir;
@@ -362,23 +377,26 @@ export function resolvePiInvocation(
 	}
 
 	const routeMap = readLauncherRouteMap(env);
-	if (routeMap !== undefined && Object.prototype.hasOwnProperty.call(routeMap, resolvedModel)) {
-		return { resolvedModel, argv: [resolvedModel, ...common, ...thinkingArgs, prompt], env: childEnv };
-	}
-
-	const shortcut = resolvedModel.toLowerCase();
-	if (isDynamicSubscriptionShortcut(shortcut, routeMap, env)) {
+	const route = routeMap && Object.hasOwn(routeMap, resolvedModel) ? routeMap[resolvedModel] : undefined;
+	if (route?.provider?.toLowerCase() === RETIRED_OPENAI_PROVIDER) throw new Error(RETIRED_OPENAI_ROUTE);
+	const dynamic = route ? undefined : dynamicSubscriptionProvider(resolvedModel, routeMap, env);
+	if (dynamic === "openai") prepareOpenAIEnv(childEnv, routeMap?.openai?.profile, true);
+	else if (route?.provider === "openai" && !route.gateway) prepareOpenAIEnv(childEnv, route.profile, resolvedModel === "openai");
+	if (route || dynamic) {
+		const shortcut = route ? resolvedModel : resolvedModel.toLowerCase();
 		return { resolvedModel: shortcut, argv: [shortcut, ...common, ...thinkingArgs, prompt], env: childEnv };
 	}
 
 	if (routeMap !== undefined) {
-		const routes = Object.keys(routeMap);
+		const routes = Object.keys(routeMap).filter((name) => routeMap[name]?.provider !== RETIRED_OPENAI_PROVIDER);
 		const sample = ["claude", "fable", ...routes.filter((r) => r !== "antigravity")].slice(0, 8).join(", ");
 		throw new Error(
 			`Unknown Pi alias ${JSON.stringify(resolvedModel)}. Use a configured alias (${sample}), an Antigravity model (\`antigravity/gemini-4-carbon\`), or an explicit provider/model (for example \`claude-bridge/claude-opus-5-5\` or \`openai/gpt-5.4\`).`,
 		);
 	}
 
+	// Stock Pi may fuzzy-match a GPT shortcut to an API-backed model.
+	if (isGptModelId(bare) || OPENAI_KNOWN_SHORTCUT_RE.test(bare)) prepareOpenAIEnv(childEnv);
 	// Without a launcher config, pass --model so stock Pi fails closed instead of
 	// treating an unknown alias as literal prompt text.
 	return { resolvedModel, argv: [...common, "--model", resolvedModel, ...thinkingArgs, prompt], env: childEnv };
@@ -437,7 +455,7 @@ export function shouldListAntigravityForAsk(
 
 	const lower = model.toLowerCase();
 	const routeMap = readLauncherRouteMap(env);
-	if (lower === "openai" || isDynamicSubscriptionShortcut(lower, routeMap, env)) return false;
+	if (lower === "openai" || dynamicSubscriptionProvider(lower, routeMap, env)) return false;
 
 	if (routeMap && Object.prototype.hasOwnProperty.call(routeMap, model)) {
 		const target = routeMap[model]?.model;
@@ -498,7 +516,7 @@ export function resolveAskTarget(
 
 		if (geminiEntries.length > 0) {
 			const shortName = !route && !bareModel.includes("/") && bareModel.toLowerCase() !== "openai"
-				&& !isDynamicSubscriptionShortcut(bareModel, routeMap, env);
+				&& !dynamicSubscriptionProvider(bareModel, routeMap, env);
 			const matched = isGemini || shortName ? matchListedGeminiSlug(leaf, geminiEntries) : undefined;
 
 			if (matched) {
@@ -813,7 +831,7 @@ function runPiAsk(
 				let inferredProvider: string | undefined;
 				if (slash > 0) {
 					inferredProvider = target.resolvedModel.slice(0, slash);
-				} else if (/^(?:openai|astra|sol|luna|terra)\d*$/i.test(target.resolvedModel)) {
+				} else if (OPENAI_KNOWN_SHORTCUT_RE.test(target.resolvedModel)) {
 					inferredProvider = "openai";
 				} else if (CLAUDE_KNOWN_SHORTCUT_RE.test(target.resolvedModel)) {
 					inferredProvider = "claude-bridge";
