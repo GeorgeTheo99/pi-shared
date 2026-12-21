@@ -26,14 +26,21 @@ const defaultKb = 'Use the configured/default machine-local location';
 const apply = 'Review and create the missing configuration';
 const check = 'Run explicit prerequisite checks (no installs)';
 
-test('all capability IDs have slash completions and menu entries; no startup provisioning', async () => {
+test('all setup targets have slash completions; missing CLI keeps the original wizard menu', async () => {
   const commands = new Map<string, any>();
   setupExtension({ on() {}, registerCommand: (id: string, command: any) => commands.set(id, command) } as any);
   const command = commands.get('setup');
-  assert.deepEqual(command.getArgumentCompletions('').map((item: any) => item.value), ['freeflow', 'peekaboo', ...CAPABILITIES.map(item => item.id)]);
+  assert.deepEqual(command.getArgumentCompletions('').map((item: any) => item.value),
+    ['freeflow', 'peekaboo', ...CAPABILITIES.map(item => item.id), 'pi-jobs', 'model-gateway', 'omlx']);
   assert.equal(command.getArgumentCompletions('not-a-capability'), null);
   const mock = ui([undefined]);
-  await command.handler('', { ...mock.ctx, mode: 'tui', isIdle: () => true });
+  const prior = process.env.PI_SHARED_SETUP_BIN;
+  try {
+    process.env.PI_SHARED_SETUP_BIN = '/missing/setup/fixture';
+    await command.handler('', { ...mock.ctx, mode: 'tui', isIdle: () => true });
+  } finally {
+    if (prior === undefined) delete process.env.PI_SHARED_SETUP_BIN; else process.env.PI_SHARED_SETUP_BIN = prior;
+  }
   assert.equal(mock.menus[0].length, 11);
   for (const item of CAPABILITIES) assert.ok(mock.menus[0].includes(item.label));
   assert.equal(mock.notices.length, 0);

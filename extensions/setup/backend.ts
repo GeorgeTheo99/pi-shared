@@ -130,6 +130,41 @@ export async function runSetupProcess(command: string, args: string[], signal: A
 	return { stdout, exitCode: result.exitCode };
 }
 
+export interface SetupFeature {
+	id: string;
+	label: string;
+	status: string;
+	isNew: boolean;
+}
+
+// Only display metadata. Never accept a command or arguments from the catalog.
+export function parseFeatures(text: string): SetupFeature[] {
+	if (Buffer.byteLength(text) > MAX_OUTPUT) throw new Error("Setup result exceeded its size limit.");
+	const invalid = new Error("Unsupported or malformed feature catalog.");
+	let value: any;
+	try { value = JSON.parse(text); } catch { throw invalid; }
+	if (value?.schemaVersion !== 1 || !Array.isArray(value.features) || value.features.length > 50) throw invalid;
+	const plain = (s: unknown, max: number) => typeof s === "string" && s.length <= max &&
+		!!s.trim() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s);
+	const features: SetupFeature[] = [];
+	for (const row of value.features) {
+		if (!plain(row?.id, 64) || !/^[a-z][a-z0-9-]*$/.test(row.id)) throw invalid;
+		const { id, label, description, status, isNew } = row;
+		if (!plain(label, 80) || !plain(description, 1024) || !plain(status, 48) || typeof isNew !== "boolean" ||
+			features.some(item => item.id === id || item.label === label)) throw invalid;
+		features.push({ id, label, status, isNew });
+	}
+	return features;
+}
+
+export async function runFeaturesBackend(command: string, agentDir: string, signal: AbortSignal): Promise<SetupFeature[]> {
+	if (!isAbsolute(agentDir) || /[\x00-\x1f\x7f]/.test(agentDir)) throw new Error("Setup requires an absolute profile path.");
+	const result = await runSetupProcess(command, ["features", "--json", "--agent-dir", agentDir],
+		AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
+	if (result.exitCode !== 0) throw new Error("Feature catalog unavailable.");
+	return parseFeatures(result.stdout);
+}
+
 export async function runBackend(command: string, action: SetupAction, extra: string[], signal: AbortSignal): Promise<SetupReport> {
 	const result = await runSetupProcess(command, ["peekaboo", action, "--json", ...extra], signal, action === "apply");
 	const report = parseReport(result.stdout, action);

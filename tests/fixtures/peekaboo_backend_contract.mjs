@@ -30,7 +30,7 @@ try {
   }
   writeFileSync(config, JSON.stringify({ mcpServers: { peekaboo: {
     command: '/fixture/peekaboo', args: ['mcp', '--bridge-socket', join(dir, 'original.sock'), '--allow-foreground'],
-    env: { PEEKABOO_DISABLE_TOOLS: 'browser' }, lifecycle: 'lazy-keep-alive', requestTimeoutMs: 30000, directTools: false,
+    lifecycle: 'lazy-keep-alive', requestTimeoutMs: 30000, directTools: false,
   } } }), { mode: 0o600 });
   const conflict = await runBackend(backend, 'plan', ['--config', config, '--bridge-socket', join(dir, 'different.sock')], new AbortController().signal);
   assert.equal(conflict.ok, false);

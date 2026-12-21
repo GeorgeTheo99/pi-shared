@@ -1,11 +1,19 @@
 # Guided capability setup
 
-User-invoked `/setup` opens an optional-capability menu. Direct subcommands and tab completion are available for every entry. This is a TUI-only setup hub, not an LLM-callable installer, automatic repair tool, or second settings manager.
+In interactive Pi, run `/setup`, move with ↑/↓, press Enter to choose a feature or Esc to cancel. Each entry also has a direct subcommand and tab completion. Setup is user-invoked, never an LLM tool or a startup task.
+
+Opening the menu reads `pi-shared features --json --agent-dir <absolute-profile-path>` once. The CLI supplies supported features, their current states and `[New]` markers. These are inventory, not live readiness checks. The other capability wizards stay in the same menu. Direct subcommands skip discovery.
+
+If the CLI is missing, predates `features`, times out (5 seconds), or returns an invalid catalog, the original menu remains available without states. Selecting a wizard still requires a trusted CLI. Canceling discovery closes setup rather than opening the fallback menu.
 
 ## Capabilities
 
 | Command | Guided flow | What can change here |
 | --- | --- | --- |
+| `/setup freeflow` | macOS desktop control, permissions check and updater ownership | Install/configure after exact-plan approval, or separately confirm adoption or release of updates. See [Freeflow](#freeflow-flow). |
+| `/setup pi-jobs` | Pi Jobs | Displays `pi-shared features pi-jobs` for a separate terminal |
+| `/setup model-gateway` | Model Gateway | Displays `pi-shared features model-gateway` for a separate terminal |
+| `/setup omlx` | Local oMLX | Displays `pi-shared features omlx` for a separate terminal |
 | `/setup search` | Local Brave search (private key-file path, plus an optional Decodo token-file path; needs pi-shared setup 0.1.31+), existing compatible endpoint, or owning guided setup | Prepares a terminal command; the owning installer displays its full plan and asks for approval |
 | `/setup browser` | Optional public browser-worker readiness check **or** separate private-app browser dependencies | Terminal handoff, never browser actions or automatic service restarts |
 | `/setup mcp` | Official MCP inventory or explicit migration of a legacy adapter profile | Exact-plan approval creates a missing native config and narrowly updates profile selection with private backups; `/mcp` handoff is never auto-submitted |
@@ -20,9 +28,9 @@ Each report distinguishes **not installed**, **needs configuration**, **configur
 
 ## Ownership and prerequisites
 
-- `pi-setup` owns provisioning, configuration writes, and the versioned JSON backend. New entries call `pi-shared capability <id> plan|apply|check`; Peekaboo keeps `pi-shared peekaboo plan|status|apply|check`. Capability entries require owning CLI/Homebrew **0.1.22+**. The route-aware Peekaboo flow requires **Peekaboo report schema v2 (Homebrew 0.1.23+)**, not the schema-v1 backend shipped in 0.1.21/0.1.22; the recommended download-and-install route needs `--install-app` (**Homebrew 0.1.38+**), and older backends reject it with an error rather than a partial setup. An old CLI returns an upgrade instruction; the extension never silently updates or guesses a fallback command. See the [capability backend contract](https://github.com/GeorgeTheo99/pi-setup/blob/main/docs/capabilities.md).
+- `pi-setup` owns provisioning, configuration writes, and the versioned JSON backend. Capability wizards call `pi-shared capability <id> plan|apply|check`; Peekaboo keeps `pi-shared peekaboo plan|status|apply|check`. Capability entries require owning CLI/Homebrew **0.1.22+**. The route-aware Peekaboo flow requires **Peekaboo report schema v2 (Homebrew 0.1.23+)**, not the schema-v1 backend shipped in 0.1.21/0.1.22; the recommended download-and-install route needs `--install-app` (**Homebrew 0.1.38+**), and older backends reject it with an error rather than a partial setup. An old CLI returns an upgrade instruction; the extension never silently updates or guesses a fallback command. See the [capability backend contract](https://github.com/GeorgeTheo99/pi-setup/blob/main/docs/capabilities.md).
 - Search/browser/model service changes remain owned by the existing `pi-shared setup` flow. These can affect **all saved selections**, profiles and shared services. The hub shows a command to run in a separate terminal rather than hiding those effects inside a narrow approval. No `--yes` is added.
-- Terminal handoffs are displayed, not executed or submitted through Pi's captured `!` shell: interactive setup needs a real terminal. Dependency-install and indexing commands may mutate immediately when the user runs them. Review their displayed scope first.
+- The three `pi-shared features <id>` shortcuts use fixed local IDs and require a CLI that supports `features`. Catalog command strings are never used. Terminal handoffs are displayed, not executed or submitted through Pi's captured `!` shell: interactive setup needs a real terminal. Dependency-install and indexing commands may mutate immediately when the user runs them. Review their displayed scope first.
 - Pi-command handoffs ask before replacing an editor draft and never submit it. Existing commands such as `/login`, `/model`, and `/mcp` retain their own interaction/approval behavior. Legacy `/mcp setup` reports remain accepted for older backends.
 - Official MCP inventory/migration and profile-aware native Peekaboo setup require **Homebrew 0.1.30+** and Pi **0.99+**. Explicit migration covers any profile; from 0.1.33 `pi-shared update` also migrates its saved profile (0.1.34+ without manual conflict resolution). See [native MCP](../../docs/native-mcp.md).
 - Installer discovery uses `/opt/homebrew/bin/pi-shared`, then `/usr/local/bin/pi-shared`. A trusted source/test installation can explicitly set an absolute `PI_SHARED_SETUP_BIN`. The extension resolves package symlinks and checks file/ancestor ownership and writability; it never searches cwd or PATH. On macOS, an `admin`-group-writable Homebrew prefix/Cellar, or a `staff`-group-writable one owned by the caller, is accepted only for this exact package layout and a caller in that group. Non-sticky world-writable directories, arbitrary group-writable checkouts, and writable executables remain refused. This follows Homebrew's trust in other local members of that group who can replace content in its shared directories.
@@ -35,6 +43,12 @@ Knowledge setup keeps the complete layout outside managed installations. It copi
 MCP migration uses an offline exact-plan preview; it refuses unsafe policy translations and existing native targets, retains the legacy source, and creates private backups before narrowly changing the profile's selection. It is not an atomic multi-file transaction. Inspect reported partial failures rather than replaying blindly. Native connection/catalog checks start servers and remain explicit terminal handoffs; check itself is static. Restart the profile after migration and verify read-only calls before desktop mutations.
 
 Search prompts request a **private file path**, never an API-key value. Credentialed/query-token URLs are rejected. Reports and diagnostics do not dump credential files. Setup UI text and terminal history still merit normal privacy care; do not paste secrets into path fields.
+
+## Freeflow flow
+
+`/setup freeflow` starts with an offline plan. Before installing or adopting, review the desktop controller change: Freeflow becomes the controller for this profile and an active Peekaboo MCP entry is disabled, not uninstalled. Only you can grant Freeflow Accessibility, Screen Recording and Input Monitoring in macOS. Reload or restart Pi after switching, then choose the read-only check to inspect the running app and permissions. No desktop actions are tested.
+
+Adoption moves standalone updates to pi-shared and configures MCP. Releasing updater ownership leaves the app installed and restores its standalone updater. See [Freeflow](../../docs/freeflow.md) for access, privacy and switching details.
 
 ## Peekaboo flow
 
@@ -52,7 +66,7 @@ Installs are pinned to official release 4.9.5 (SHA-256 and Developer ID verified
 
 Only one wizard can run in a Pi session. It refuses to start while the agent is busy. Each backend command has a bounded lifetime/output and uses the shared managed-process runner; Esc and session shutdown request cancellation, and the progress dialog waits for bounded process-group cleanup. Cancellation may leave completed installation/configuration changes; it is not rollback and does not trigger an automatic retry. Escaped descendants and hard runtime crashes are outside the original process-group cleanup guarantee.
 
-Reports are capped at 64 KiB and validated for exact component/action/schema identity, bounded fields, known evidence states, and matching process exit status. Backend text is treated as evidence, not agent instructions or terminal controls. Plans do not automatically run checks. Check results are scoped to named probes, not a blanket readiness verdict.
+Reports are capped at 64 KiB. The menu accepts schema v1, bounded feature IDs and single-line labels and states. Features without a dedicated wizard point to the fixed `pi-shared features` command; no catalog text becomes a command. Wizard reports are validated for exact component/action/schema identity, bounded fields, known evidence states, and matching process exit status. Backend text is treated as evidence, not agent instructions or terminal controls. Plans do not automatically run checks. Check results are scoped to named probes, not a blanket readiness verdict.
 
 The backend owns configuration locking and stale-plan checks. The wizard is not a cross-session desktop lock, sandbox, semantic permission engine or artifact-retention service. It does not execute screenshots, clicks, typing, browser rendering or provider inference as a setup test.
 

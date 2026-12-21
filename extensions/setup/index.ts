@@ -1,16 +1,28 @@
 import { BorderedLoader, getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-	resolveSetupExecutable, runBackend, runFreeflowBackend,
+	resolveSetupExecutable, runBackend, runFeaturesBackend, runFreeflowBackend,
 	type FreeflowSetupAction, type FreeflowSetupReport, type SetupAction, type SetupReport,
 } from "./backend.ts";
 import { CAPABILITIES, clean, isCapability, runCapabilityBackend, runCapabilityWizard } from "./capabilities.ts";
 
 type Run = (action: SetupAction, extra: string[]) => Promise<SetupReport>;
 type FreeflowRun = (action: FreeflowSetupAction, extra: string[]) => Promise<FreeflowSetupReport>;
+
+const DESKTOP = [
+	{ id: "freeflow", name: "Freeflow", label: "Mac computer use (recommended)" },
+	{ id: "peekaboo", name: "Peekaboo", label: "Mac computer use" },
+];
+const LEGACY_ENTRIES = [...DESKTOP.map(({ id, name, label }) => ({ id, label: `${name} — ${label}` })), ...CAPABILITIES];
+const TERMINAL_FEATURES = [
+	{ id: "pi-jobs", label: "Scheduled jobs" },
+	{ id: "model-gateway", label: "Model Gateway" },
+	{ id: "omlx", label: "Local oMLX models" },
+];
+const TARGETS = [...DESKTOP, ...CAPABILITIES, ...TERMINAL_FEATURES];
 
 const RECOMMENDED = "Set up Peekaboo (recommended)";
 const ADVANCED = "Advanced…";
@@ -169,11 +181,43 @@ export function formatFreeflowReport(report: FreeflowSetupReport): string {
 	].join("\n");
 }
 
+function freeflowApproval(plan: FreeflowSetupReport, adopt = false): string {
+	const switching = ["peekaboo", "conflict"].includes(plan.evidence.controller);
+	// Shorten known boilerplate only. Keep the install target, profile and any new actions or warnings.
+	const actions = plan.actions
+		.filter(s => !switching || s !== "Disable `peekaboo` in mcp.json so only one desktop controller runs (Peekaboo.app is kept).")
+		.map(s => clean(s)
+			.replace("Record pi-shared updater ownership in ~/Library/Application Support/Freeflow/management.json.", "pi-shared manages app updates.")
+			.replace("Configure `freeflow` MCP server (/Applications/Freeflow.app/Contents/MacOS/freeflow mcp) in ", "Configure Freeflow MCP in "));
+	const warnings = plan.warnings.filter(s => !adopt ||
+		s !== "Freeflow.app is independently installed; run `pi-shared freeflow adopt` if you want pi-shared to manage its updates.");
+	return [
+		...actions,
+		...(adopt ? ["pi-shared takes over updates from Freeflow’s standalone updater."] : []),
+		switching ? "Switch desktop control to Freeflow. Peekaboo MCP will be disabled, not uninstalled."
+			: "Use Freeflow as Pi’s desktop controller.",
+		"You grant Accessibility, Screen Recording and Input Monitoring in macOS.",
+		...warnings.map(s => `Warning: ${clean(s)}`),
+	].join("\n");
+}
+
+function showFreeflowResult(ctx: WizardContext, report: FreeflowSetupReport): void {
+	if (!report.ok || report.action === "check") {
+		ctx.ui.notify(formatFreeflowReport(report), report.ok ? "info" : "warning");
+		return;
+	}
+	ctx.ui.notify([clean(report.summary), ...report.warnings.map(s => `Warning: ${clean(s)}`), ...report.nextSteps.map(clean)].join("\n"), "info");
+}
+
 export async function runFreeflowWizard(ctx: WizardContext, run: FreeflowRun, signal: AbortSignal = new AbortController().signal): Promise<void> {
 	const plan = await run("plan", []);
-	ctx.ui.notify(formatFreeflowReport(plan), plan.ok ? "info" : "warning");
+	if (signal.aborted) return;
+	if (!plan.ok) {
+		ctx.ui.notify(formatFreeflowReport(plan), "warning");
+		return;
+	}
 	const choices: string[] = [];
-	if (!plan.evidence.installed || plan.evidence.ownership === "legacy" || !plan.evidence.mcpConfigured) {
+	if (!plan.evidence.installed || plan.evidence.ownership === "legacy" || !plan.evidence.mcpConfigured || plan.evidence.controller === "conflict") {
 		choices.push("Install / configure Freeflow (recommended)");
 	}
 	if (plan.evidence.installed && plan.evidence.ownership === "independent") {
@@ -187,36 +231,31 @@ export async function runFreeflowWizard(ctx: WizardContext, run: FreeflowRun, si
 	}
 	choices.push("Done / cancel");
 	const choice = await ctx.ui.select("Freeflow setup", choices, { signal });
-	if (signal.aborted || !choice || choice === "Done / cancel") return;
+	if (signal.aborted || !choice || !choices.includes(choice) || choice === "Done / cancel") return;
 	if (choice.startsWith("Check Freeflow")) {
-		const checked = await run("check", []);
-		ctx.ui.notify(formatFreeflowReport(checked), checked.ok ? "info" : "warning");
+		showFreeflowResult(ctx, await run("check", []));
+		return;
+	}
+	if (!plan.planId) {
+		ctx.ui.notify("Freeflow setup needs a current plan. Update the pi-shared CLI and try again.", "warning");
 		return;
 	}
 	if (choice.startsWith("Adopt standalone")) {
-		const approved = await ctx.ui.confirm("Adopt Freeflow updates into pi-shared?",
-			"Records ~/Library/Application Support/Freeflow/management.json (owner: pi-shared), disables Freeflow's standalone updater, and wires Freeflow MCP.", { signal });
+		const approved = await ctx.ui.confirm("Adopt Freeflow updates into pi-shared?", freeflowApproval(plan, true), { signal });
 		if (signal.aborted || !approved) return;
-		const adopted = await run("adopt", ["--yes"]);
-		ctx.ui.notify(formatFreeflowReport(adopted), adopted.ok ? "info" : "warning");
+		showFreeflowResult(ctx, await run("adopt", ["--yes", "--expected-plan", plan.planId]));
 		return;
 	}
 	if (choice.startsWith("Release updater")) {
 		const approved = await ctx.ui.confirm("Release Freeflow updater ownership?",
-			"Removes ~/Library/Application Support/Freeflow/management.json so Freeflow's standalone updater takes over. Freeflow.app is kept.", { signal });
+			"Freeflow’s standalone updater takes over. The app stays installed.", { signal });
 		if (signal.aborted || !approved) return;
-		const released = await run("release", ["--yes"]);
-		ctx.ui.notify(formatFreeflowReport(released), released.ok ? "info" : "warning");
+		showFreeflowResult(ctx, await run("release", ["--yes", "--expected-plan", plan.planId]));
 		return;
 	}
-	if (!plan.ok || !plan.planId) {
-		ctx.ui.notify(formatFreeflowReport(plan), "warning");
-		return;
-	}
-	const approved = await ctx.ui.confirm("Apply this Freeflow setup plan?", formatFreeflowReport(plan), { signal });
+	const approved = await ctx.ui.confirm("Apply this Freeflow setup plan?", freeflowApproval(plan), { signal });
 	if (signal.aborted || !approved) return;
-	const applied = await run("apply", ["--yes", "--expected-plan", plan.planId]);
-	ctx.ui.notify(formatFreeflowReport(applied), applied.ok ? "info" : "warning");
+	showFreeflowResult(ctx, await run("apply", ["--yes", "--expected-plan", plan.planId]));
 }
 
 export default function setupExtension(pi: ExtensionAPI) {
@@ -229,52 +268,66 @@ export default function setupExtension(pi: ExtensionAPI) {
 		await inFlight?.catch(() => {});
 	});
 	pi.registerCommand("setup", {
-		description: "Guided capability setup: Freeflow, Peekaboo, search, browser, MCP, development, documents, Apple, knowledge, models, diagnostics",
+		description: "Manage Pi features and check your setup",
 		getArgumentCompletions: (prefix) => {
-			const matches = [
-				{ id: "freeflow", label: "Mac computer use (recommended)" },
-				{ id: "peekaboo", label: "Mac computer use" },
-				...CAPABILITIES,
-			]
-				.filter(item => item.id.startsWith(prefix)).map(item => ({ value: item.id, label: `${item.id} — ${item.label}` }));
+			const matches = TARGETS.filter(item => item.id.startsWith(prefix))
+				.map(item => ({ value: item.id, label: `${item.id} — ${item.label}` }));
 			return matches.length ? matches : null;
 		},
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") { ctx.ui.notify("/setup requires interactive Pi. Use pi-shared setup --plan for a terminal preview, or pi-shared capability --help for capability previews.", "error"); return; }
 			if (active || !ctx.isIdle()) { ctx.ui.notify("Wait for current work/setup to finish before opening setup.", "warning"); return; }
 			let target = args.trim();
-			if (target && target !== "freeflow" && target !== "peekaboo" && !isCapability(target)) { ctx.ui.notify(`Usage: /setup [freeflow|peekaboo|${CAPABILITIES.map(item => item.id).join("|")}]`, "warning"); return; }
+			if (target && !TARGETS.some(item => item.id === target)) { ctx.ui.notify(`Usage: /setup [${TARGETS.map(item => item.id).join("|")}]`, "warning"); return; }
 			const controller = new AbortController();
 			active = controller;
 			try {
-				if (!target) {
-					const entries = [
-						{ id: "freeflow", label: "Freeflow — Mac computer use (recommended)" },
-						{ id: "peekaboo", label: "Peekaboo — Mac computer use" },
-						...CAPABILITIES,
-					];
-					const selected = await ctx.ui.select("Optional capability setup", [...entries.map(item => item.label), "Cancel"], { signal: controller.signal });
-					target = entries.find(item => item.label === selected)?.id ?? "";
-					if (!target || controller.signal.aborted) return;
-				}
-				const command = resolveSetupExecutable();
 				async function progress<T>(action: string, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
 					if (controller.signal.aborted) throw new Error("Setup canceled.");
 					const outcome = await ctx.ui.custom<{ report?: T; error?: string }>((tui, theme, _keys, done) => {
-						const loader = new BorderedLoader(tui, theme, `${target} setup: ${action}…`);
-						// Keep the dialog open until bounded process-group cleanup finishes.
-						loader.onAbort = () => {};
-						const signal = AbortSignal.any([controller.signal, loader.signal]);
-						const pending = operation(signal);
+						const loader = new BorderedLoader(tui, theme, target ? `${target} setup: ${action}…` : "Loading features…");
+						// Esc cancels the entire wizard, but wait for process-group cleanup before closing.
+						loader.signal.addEventListener("abort", () => controller.abort(), { once: true });
+						const pending = operation(controller.signal);
 						inFlight = pending;
 						void pending.then(
 							report => done({ report }), error => done({ error: error instanceof Error ? error.message : String(error) }),
 						).finally(() => { if (inFlight === pending) inFlight = undefined; });
 						return loader;
 					});
+					if (!outcome) controller.abort();
 					if (outcome?.report === undefined || controller.signal.aborted) throw new Error(outcome?.error ?? "Setup canceled.");
 					return outcome.report;
 				}
+				if (!target) {
+					let entries: { id: string; label: string }[] = LEGACY_ENTRIES;
+					try {
+						const executable = resolveSetupExecutable();
+						const features = await progress("features", signal => runFeaturesBackend(executable, resolve(getAgentDir()), signal));
+						entries = [
+							...features.map(({ id, label, status, isNew }) => ({ id, label: `${isNew ? "[New] " : ""}${label} · ${status}` })),
+							...CAPABILITIES.filter(item => !features.some(row => row.id === item.id)),
+						];
+					} catch {
+						// Discovery is optional on older installations. Never reopen the menu after Esc.
+						if (controller.signal.aborted) return;
+					}
+					const selected = await ctx.ui.select("Set up Pi", [...entries.map(item => item.label), "Cancel"], { signal: controller.signal });
+					target = entries.find(item => item.label === selected)?.id ?? "";
+					if (!target || controller.signal.aborted) return;
+				}
+				// New CLI features are discoverable before there is a dedicated Pi wizard.
+				// Keep the handoff fixed: no backend-supplied string becomes a command.
+				if (!TARGETS.some(item => item.id === target)) {
+					ctx.ui.notify("Open Manage features in a separate terminal:\npi-shared features", "info");
+					return;
+				}
+				const terminal = TERMINAL_FEATURES.find(item => item.id === target);
+				if (terminal) {
+					ctx.ui.notify(`Run in a separate terminal:\npi-shared features ${terminal.id}`, "info");
+					return;
+				}
+				const command = resolveSetupExecutable();
 				if (target === "freeflow") {
 					await runFreeflowWizard(ctx, (action, extra) => progress(action, signal => runFreeflowBackend(command, action, ["--agent-dir", getAgentDir(), ...extra], signal)), controller.signal);
 				} else if (target === "peekaboo") {

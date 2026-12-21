@@ -20,33 +20,43 @@ without `brew trust`, omit that command.
 ```bash
 brew trust --formula georgetheo99/tap/pi-shared
 brew install georgetheo99/tap/pi-shared
-pi-shared setup --plan     # Read-only preview
-pi-shared setup            # Review and approve provisioning
+pi-shared setup            # Choose features, review, then approve
 pi
 ```
 
 Homebrew installs the CLI and a pinned stock Pi runtime. Setup installs selected
 shared resources/services; it never downloads LLM weights or tests inference.
-Fresh defaults are direct providers, with search skipped. Profiles default to
+The checklist starts with native providers and, on supported Macs, Freeflow.
+Web search and scheduled jobs are optional. Profiles default to
 `"tuiMode": "regular"` so the plan, questions and editor scroll with the
 transcript; an explicit `tuiMode` such as `"fullscreen"` is preserved.
 
-The setup examples below target **Homebrew package 0.1.22 and updated shared
+The feature manager requires **Homebrew package 0.1.85 and updated shared
 modules**. On older installations, run `pi-shared update` and check
 `pi-shared setup --help`. Resolve any other installation owning `pi` deliberately;
 do not blindly use `brew link --overwrite`.
 
 ### Guided setup and saved choices
 
-`pi-shared setup --guided` offers keyboard menus followed by plan approval.
-Normal setup uses explicit flags, then saved choices, then defaults; scripts use
-`--yes` to approve. `--plan` never opens menus or applies changes. Setup is not a
-service-removal or arbitrary MCP-configuration wizard.
+Run `pi-shared` to update, **Manage features**, configure model connections or
+check the installation. On a fresh Mac, `pi-shared setup` opens a checklist:
+Space toggles, Enter continues, Esc cancels. On an existing install, it opens
+Manage features instead of repeating setup.
+
+**Adding Freeflow to an existing Mac?** Run `pi-shared features freeflow` or
+`/setup freeflow` in Pi. Review the app and controller change, grant Freeflow
+Accessibility, Screen Recording and Input Monitoring in macOS, then restart Pi
+and use `pi-shared freeflow check`. Peekaboo stays installed but is disabled.
+
+`pi-shared setup --guided` opens the advanced questionnaire. Explicit setup
+flags still take precedence over saved choices and defaults. Scripts use
+`--yes` to approve. `pi-shared setup --plan` never opens menus or applies changes.
 [Full setup guide](https://github.com/GeorgeTheo99/pi-setup/blob/main/docs/homebrew.md).
 
 ### In-Pi capability setup
 
-`/setup` opens a guided menu for search/research, public and private-app browsers,
+`/setup` shares the feature inventory and new markers. It also offers
+search/research, public and private-app browsers,
 MCP, PowerPoint/document prerequisites, Apple development,
 a private knowledge base, models/connections, diagnostics, and Peekaboo. Each entry
 also has a direct subcommand, such as `/setup search` or `/setup diagnostics`.
@@ -565,7 +575,11 @@ own functionality independently. [Resource and source-install reference](docs/re
 ### Managed updates
 
 `pi-shared update --plan` previews saved selections; `pi-shared update` applies
-them. Bare `pi update` delegates to that updater on supported Homebrew installs;
+them. After verification, an interactive terminal offers newly available
+features such as Freeflow. Review the change, snooze it for a week, or dismiss it
+without losing access through Manage features. Pipes, CI and
+`pi-shared update --no-suggestions` never prompt. Add `--verbose` for logs.
+Bare `pi update` delegates to that updater on supported Homebrew installs;
 explicit Pi update options retain their stock routing. The runtime follows the
 published package pin, not npm latest. `--modules-only` skips the CLI/runtime
 upgrade. Changes can restart selected services and are not rolled back as a unit.
