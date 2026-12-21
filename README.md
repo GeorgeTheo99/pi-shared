@@ -141,6 +141,7 @@ pi models --cloud         # Gateway aliases classified as cloud-hosted
 pi models --verbose       # Full route IDs and profiles
 pi models --json          # Machine-readable alias listing
 pi models --explain astra # Why this tier and version?
+pi astra exp              # Experimental Persistent mode (GPT-6.3 Astra, ChatGPT only)
 pi astra --api            # Explicit gateway API route, when configured
 pi agy carbon             # Google subscription via Antigravity
 pi carbon                 # Configured API route

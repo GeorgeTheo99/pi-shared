@@ -93,6 +93,14 @@ test("real SDK: matches Pi's built-in footer whenever the model fits, across ses
 			for (const width of [160, 90]) assert.deepEqual(render(width), builtIn(session, width), `${step} at ${width} columns`);
 		};
 		same("reasoning model, two providers, unsorted statuses");
+		footerData.statuses.set("astra-exp", "∞ Persistent (exp)");
+		try {
+			const lines = plain(render(160));
+			assert.match(lines.at(-1)!, /Persistent/);
+			assert.ok(lines[1].endsWith(session.model.id), "do not show an inactive thinking level");
+		} finally {
+			footerData.statuses.delete("astra-exp");
+		}
 		session.setThinkingLevel("off");
 		same("thinking off");
 		session.setAutoCompactionEnabled(false);

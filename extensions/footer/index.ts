@@ -164,8 +164,10 @@ export default function footer(pi: ExtensionAPI) {
 					parts.push(percent > 90 ? theme.fg("error", context) : percent > 70 ? theme.fg("warning", context) : context);
 					if (process.env.PI_EXPERIMENTAL === "1") parts.push(`${theme.fg("dim", "•")} ${theme.bold(theme.fg("warning", "xp"))}`);
 
+					const statuses = footerData.getExtensionStatuses();
 					let modelText = model?.id || "no-model";
-					if (model?.reasoning) {
+					// The experimental subscription mode replaces fixed effort on the wire.
+					if (model?.reasoning && !statuses.has("astra-exp")) {
 						const level = pi.getThinkingLevel() || "off";
 						modelText = level === "off" ? `${modelText} • thinking off` : `${modelText} • ${level}`;
 					}
@@ -178,7 +180,6 @@ export default function footer(pi: ExtensionAPI) {
 					if (layout.wrapped) lines.push(theme.fg("dim", layout.stats), theme.fg("dim", layout.model));
 					else lines.push(theme.fg("dim", layout.stats) + theme.fg("dim", layout.model));
 
-					const statuses = footerData.getExtensionStatuses();
 					if (statuses.size > 0) {
 						const statusLine = [...statuses.entries()]
 							.sort(([a], [b]) => a.localeCompare(b))

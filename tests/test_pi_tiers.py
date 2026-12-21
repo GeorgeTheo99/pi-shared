@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_pi_cli import invocation, launch, machine, render
+from test_pi_cli import ROOT, invocation, launch, machine, render
 
 
 @pytest.fixture
@@ -47,6 +47,35 @@ def check(machine, *tokens, expected):
     assert (data['selected']['provider'], data['selected']['model']) == expected
     assert [item for item in data['candidates'] if item['selected']] == [data['selected']]
     return data['candidates']
+
+
+def test_astra_exp_only_selects_the_tested_subscription(machine, mixed):
+    set_policy(mixed)
+    (mixed / 'models-store.json').write_text(json.dumps({'openai-codex': {
+        'models': [{'id': 'gpt-6.3-astra'}, {'id': 'gpt-6.4-astra'}]}}))
+    inv = invocation(launch(machine, 'astra', 'exp', '-p', 'check',
+                            env_extra={'OPENAI_API_KEY': 'fixture', 'OPENAI_BASE_URL': 'fixture'}))
+    assert inv['argv'] == ['--provider', 'openai', '--model', 'gpt-6.3-astra',
+                           '--extension', str(ROOT / 'extensions/_shared/astra-exp.ts'), '-p', 'check']
+    assert inv['env']['OPENAI_API_KEY'] is None and inv['env']['OPENAI_BASE_URL'] is None
+    assert not (mixed / 'settings.json').exists()
+    assert invocation(launch(machine, 'astra', '--', 'exp'))['argv'][-2:] == ['--', 'exp']
+    for flag in ('--api', '--default', '--api-key', '--thinking', '--provider', '--model', '--models'):
+        assert launch(machine, 'astra', 'exp', flag, 'x').returncode != 0
+    set_policy(mixed, explicit=())
+    assert launch(machine, 'astra', 'exp').returncode != 0
+
+
+def test_astra_exp_needs_login_and_catalog(machine, mixed):
+    (mixed / 'auth.json').unlink()
+    assert '/login openai' in launch(machine, 'astra', 'exp').stderr
+    (mixed / 'auth.json').write_text(json.dumps({'openai': {'type': 'api_key'}}))
+    assert launch(machine, 'astra', 'exp').returncode != 0
+    (mixed / 'auth.json').write_text(json.dumps({'openai': {'type': 'oauth'}}))
+    (mixed / 'models-store.json').unlink()
+    assert launch(machine, 'astra', 'exp').returncode != 0
+    machine['config'].unlink()
+    assert launch(machine, 'astra', 'exp').returncode != 0
 
 
 def test_tier_before_version_and_explicit_routes(machine, mixed):

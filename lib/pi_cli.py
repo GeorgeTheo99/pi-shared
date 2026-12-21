@@ -1710,6 +1710,7 @@ def main(argv=None):
             print("pi <exact-alias> [Pi options] | pi <alias> --default (save and exit)\n"
                   "pi claude | pi <family>[<version>] (e.g. fable, fable52, opus, sonnet, haiku): Claude Code bridge (when pi-claude-bridge installed)\n"
                   "pi openai | pi <family>[<version>] (e.g. astra, astra62, sol, luna, terra): ChatGPT subscription presets (when direct routes enabled)\n"
+                  "pi astra exp: experimental Persistent mode (GPT-6.3 Astra, ChatGPT subscription only)\n"
                   "pi <family> [--subscription|--databricks|--api|--local]: select one access tier; pi models --explain <family>\n"
                   "Google: pi agy carbon uses Antigravity; pi carbon selects a configured API route.\n"
                   f"ChatGPT sign-in: {CHATGPT_LOGIN}\n"
@@ -1792,6 +1793,12 @@ def main(argv=None):
             return 0
         executable = upstream()
         env = dict(os.environ)
+        astra_exp = argv[:2] == ["astra", "exp"]
+        if astra_exp:
+            if options(argv[2:]) & (TIER_FLAGS | {"--provider", "--model", "--models", "--api-key", "--default", "--thinking"}):
+                raise ValueError("pi astra exp uses GPT-6.3 Astra on ChatGPT only; omit route, key, default and thinking overrides")
+            # Pin the tested model even if a newer family member or a gateway wins ordinary launches.
+            argv = ["astra63", "--subscription", *argv[2:]]
         opts = options(argv)
         agent_dir_arg = option_value(argv, "--agent-dir")
         explicit_profile = str(Path(agent_dir_arg).expanduser().resolve()) if agent_dir_arg else None
@@ -1833,6 +1840,13 @@ def main(argv=None):
         direct_shortcut = bool(argv and argv[0] in ("openai", "anthropic", "agy"))
         utility = not direct_shortcut and (bool(argv and (argv[0] in COMMANDS or argv[0] == "mcp"))
                                            or bool(opts & {"--help", "-h", "--version", "-v", "--export", "--list-models"}))
+        if astra_exp and utility:
+            if argv[2:] in (["--help"], ["-h"]):
+                print("Usage: pi astra exp [Pi options] [prompt...]\n"
+                      "Experimental Persistent mode on GPT-6.3 Astra (ChatGPT only). May use more quota.\n"
+                      "Toggle with /persistent. For a literal prompt: pi astra -- exp")
+                return 0
+            raise ValueError("Use pi astra exp --help for experimental launch options")
         explicit_model = bool(opts & {"--provider", "--model"})
         if not utility:
             scope = (option_value(argv, "--models") or "").split(",")
@@ -1981,7 +1995,7 @@ def main(argv=None):
             if not explicit_profile and "PI_CODING_AGENT_DIR" not in env and route["profile"]:
                 env["PI_CODING_AGENT_DIR"] = profile
             if shortcut_kind == "openai" and route["provider"] == "openai" and not route["gateway"]:
-                check_subscription(profile, require_login=save)
+                check_subscription(profile, require_login=save or astra_exp)
             if shortcut_kind == "antigravity":
                 env["PI_ANTIGRAVITY_MODELS"] = antigravity_models_payload(antigravity_models(env))
             if alias in ("openai", "anthropic", "agy") and not route["gateway"]:
@@ -2038,6 +2052,11 @@ def main(argv=None):
                 print(f"Saved Pi default: {route['provider']}/{route['model']}", file=sys.stderr)
                 return 0
             extra = ["--thinking", agy_thinking] if agy_thinking and "--thinking" not in opts else []
+            if astra_exp:
+                extension = ROOT / "extensions/_shared/astra-exp.ts"
+                if shortcut_kind != "openai" or route["model"] != "gpt-6.3-astra" or not extension.is_file():
+                    raise ValueError("pi astra exp requires GPT-6.3 Astra on ChatGPT and an up-to-date pi-shared installation")
+                extra = ["--extension", str(extension)]
             argv = ["--provider", route["provider"], "--model", route["model"], *extra, *argv]
         elif not utility and "--provider" in opts and "--model" not in opts:
             # Stock Pi rejects --provider without --model: use its own default for that provider.

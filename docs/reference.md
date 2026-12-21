@@ -404,6 +404,14 @@ The built-in policy is equivalent to:
   list breaks ties within that tier. `gatewayPrefixes` defaults to `system.ai.` and
   `databricks-`. Version 1 work policies remain readable. The launcher also reads
   the configured native workspace providers, without rewriting generated files.
+- `pi astra exp` opts into experimental Persistent mode for this launch. It requires
+  GPT-6.3 Astra on the ChatGPT subscription, even when another route is preferred.
+  It can use substantially more quota. Toggle it with `/persistent`; use
+  `pi astra -- exp` for a literal prompt. Ordinary launches and saved defaults are unchanged.
+  The extension follows Codex CLI 0.163's observed request format: no fixed reasoning
+  effort, all-turn reasoning context, persistence instructions and UTC reminders. This
+  is not the API's hosted 24-hour clock. End-to-end results can differ from Codex.
+  Pi must stay running. Use `/goal` separately for tracked continuation across turns.
 - `pi astra --default` follows the family, `pi astra63 --default` pins the version.
   Resumes and stock provider/model options retain their normal semantics.
 - `pi models --explain astra` shows candidate routes and reasons; add `--json` or a
