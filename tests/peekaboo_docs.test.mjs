@@ -25,7 +25,7 @@ test("Peekaboo is tried or offered before handing GUI steps to the user", () => 
     assert.ok(text.includes("/setup peekaboo"));
   }
   assert.match(instructions, /Be optimistic about Peekaboo/);
-  assert.match(instructions, /including GUI steps through Peekaboo/);
+  assert.match(instructions, /active controller could do without first trying or offering it/);
 });
 
 test("MCP example uses a pinned local command and direct foreground-capable stdio", () => {

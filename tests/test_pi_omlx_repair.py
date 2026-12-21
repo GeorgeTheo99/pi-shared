@@ -14,14 +14,11 @@ SHARED_ROOT = Path(__file__).resolve().parents[1]
 REPAIR = SHARED_ROOT / "bin/pi-omlx-repair"
 
 
-def run_repair(tmp_path: Path, *, settings=None, databricks=False, version=None):
+def run_repair(tmp_path: Path, *, settings=None, package_dirs=(), version=None):
     agent = tmp_path / "agent"
     agent.mkdir(exist_ok=True)
     if settings is not None:
         (agent / "settings.json").write_text(json.dumps(settings))
-    overlay = tmp_path / "pi-databricks"
-    if databricks:
-        overlay.mkdir(exist_ok=True)
     bins = tmp_path / "bin"
     bins.mkdir(exist_ok=True)
     python = bins / "python3"
@@ -31,7 +28,8 @@ def run_repair(tmp_path: Path, *, settings=None, databricks=False, version=None)
     # into codemode. The obsolete PI_INSTALL_DIR override stays irrelevant.
     env = {**os.environ, "HOME": str(tmp_path), "PATH": str(bins) + ":/usr/bin:/bin",
            "PI_OMLX_AGENT_DIR": str(agent), "PI_SHARED_DIR": str(SHARED_ROOT),
-           "PI_DATABRICKS_DIR": str(overlay), "PI_INSTALL_DIR": str(tmp_path / "runtime")}
+           "PI_OMLX_PACKAGE_DIRS": os.pathsep.join(map(str, package_dirs)),
+           "PI_INSTALL_DIR": str(tmp_path / "runtime")}
     env.pop("PI_UPSTREAM_BIN", None)
     if version is not None:
         executable = bins / "stock-pi"
@@ -102,15 +100,36 @@ def test_unchanged_settings_are_not_rewritten_and_writes_keep_links_and_mode(tmp
     assert real.stat().st_ino == inode
 
 
-def test_optional_overlay_and_legacy_resource_migration(tmp_path):
-    original = {"packages": [], "extensions": ["../../local_code/pi-databricks/extensions"],
+def test_explicit_package_dirs_are_additive_and_preserve_filters(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "another package"
+    first.mkdir()
+    second.mkdir()
+    filtered = {"source": "../first", "extensions": []}
+    original = {"packages": [filtered], "extensions": ["../first/extensions"],
                 "skills": ["~/.codex/skills"]}
-    result = run_repair(tmp_path, settings=original, databricks=True)
+    dirs = [first, second, second, SHARED_ROOT]
+    result = run_repair(tmp_path, settings=original, package_dirs=dirs)
     assert result.returncode == 0, result.stderr
-    agent = tmp_path / "agent"
-    actual = json.loads((agent / "settings.json").read_text())
-    assert [(agent / p).resolve() for p in actual["packages"]] == [SHARED_ROOT, tmp_path / "pi-databricks"]
-    assert "extensions" not in actual and "skills" not in actual
+    settings = tmp_path / "agent/settings.json"
+    before = settings.read_bytes()
+    actual = json.loads(before)
+    assert actual["packages"] == [filtered, str(SHARED_ROOT), str(second.resolve())]
+    assert actual["extensions"] == original["extensions"]
+    assert "skills" not in actual
+    assert run_repair(tmp_path, package_dirs=dirs).returncode == 0
+    assert run_repair(tmp_path).returncode == 0
+    assert settings.read_bytes() == before
+
+
+@pytest.mark.parametrize("source", [".", "missing", "file"])
+def test_invalid_package_dirs_leave_profile_unchanged(tmp_path, source):
+    (tmp_path / "file").touch()
+    original = {"packages": ["npm:keep"]}
+    directory = source if source == "." else tmp_path / source
+    result = run_repair(tmp_path, settings=original, package_dirs=[tmp_path, directory])
+    assert result.returncode != 0 and "PI_OMLX_PACKAGE_DIRS" in result.stderr
+    assert json.loads((tmp_path / "agent/settings.json").read_text()) == original
+    assert not (tmp_path / "agent/AGENTS.md").exists()
 
 
 def test_does_not_touch_runtime_models_or_credentials(tmp_path):

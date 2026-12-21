@@ -73,11 +73,11 @@ function usage(command?: string) {
     "",
     ...common,
     "",
-    "GreekFlow examples:",
-    "  /apple-detect --cwd ~/local_code/LanguageLearning/GreekFlow",
-    "  /apple-run --cwd ~/local_code/LanguageLearning/GreekFlow --platform ios",
+    "SampleApp examples:",
+    "  /apple-detect --cwd ~/code/SampleApp",
+    "  /apple-run --cwd ~/code/SampleApp --platform ios",
     "  /apple-screenshot --platform ios",
-    "  /apple-logs --platform ios --scheme LanguageFlow --last 5m",
+    "  /apple-logs --platform ios --scheme SampleApp --last 5m",
   ].join("\n");
 
   if (!command) return all;

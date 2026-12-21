@@ -190,53 +190,32 @@ The decisive question is what the post‑wait step is:
 
 | Post‑wait step | Pattern | Pi involved at resume? |
 |---|---|---|
-| Fixed shell command (e.g. `mv .partial final && fan_out && restart gateway`) | Thin launchd shell‑tail | No — launchd runs the shell directly |
+| Fixed shell command (e.g. `./scripts/verify-build.sh`) | Thin launchd shell‑tail | No — launchd runs the shell directly |
 | Needs agent judgment / multi‑step reasoning | Full handoff + launchd resume | Yes — relaunches Pi via `resume‑handoff` |
 
 Most long‑task tails (download→stage→deploy, build→test→publish) are deterministic shell. For those, Pi doesn't need to resume at all — a `launchd` watcher runs the tail when the completion signal fires. Zero Pi, zero tokens, fully event‑driven, reboot‑safe. **Prefer this over full handoff resume whenever the tail is fixed shell.**
 
 ### Pattern A — thin launchd shell‑tail (recommended for deterministic tails)
 
-A `WatchPaths`‑triggered launchd job that runs the fixed shell tail when the long task's completion marker appears.
+For example, have a launchd job watch a build log with `WatchPaths`. Set
+`ProgramArguments` to an absolute path to a script like this one:
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.local.glm52-download-tail</string>
-  <key>WatchPaths</key>
-  <array><string>/Users/<user>/models/mlx/GLM-5.2-mxfp4.download.log</string></array>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/bin/bash</string><string>-lc</string>
-    <string>set -euo pipefail
-# Idempotent: only act once, on the SUCCESS marker, not on every log write.
-LOG="$HOME/models/mlx/GLM-5.2-mxfp4.download.log"
-grep -q '^DONE ' "$LOG" || exit 0
-[ -f "$HOME/models/mlx/GLM-5.2-mxfp4" ] || { echo "DONE but final missing" >&2; exit 1; }
-mv "$HOME/models/mlx/GLM-5.2-mxfp4.partial"/* "$HOME/models/mlx/GLM-5.2-mxfp4/" 2>/dev/null || true
-cd "$HOME/local_code/server/omlx-config" && python3 fan_out_settings.py
-cd "$HOME/local_code/server" && scripts/update-home-server.sh --deploy-current
-launchctl kickstart -k gui/$(id -u)/com.local.model-gateway
-launchctl unload "$HOME/Library/LaunchAgents/com.local.glm52-download-tail.plist"  # one‑shot, clean up
-</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-  </dict>
-  <key>StandardOutPath</key><string>/tmp/glm52-tail.out.log</string>
-  <key>StandardErrorPath</key><string>/tmp/glm52-tail.err.log</string>
-</dict>
-</plist>
+```sh
+#!/bin/sh
+set -eu
+cd "$HOME/code/SampleApp"
+grep -q '^DONE ' build.log || exit 0
+if grep -q '^FAILED ' build.log; then exit 1; fi
+./scripts/verify-build.sh
+launchctl bootout "gui/$(id -u)/com.example.verify-build"
 ```
 
-Load with `launchctl load ~/Library/LaunchAgents/com.local.glm52-download-tail.plist`. This can be driven through the `macos-scheduler` integration bundle (`enterprise_macos_scheduler` tool), which already covers file‑change watchers.
+Use the same label in the LaunchAgent and an absolute path for the log.
+The verification script must be safe to run more than once.
 
 **Gotchas to design for when this becomes a real helper:**
 - `WatchPaths` fires on **any** write to the watched path, including appends — the tail script must be idempotent (guard on a success marker like `^DONE `, exit 0 otherwise) and self‑unload after one real run.
-- Distinguish success vs failure markers (the house convention logs `^DONE ` on success; add a `^FAILED ` marker and refuse to run on it).
+- Distinguish success vs failure markers (this example uses `^DONE ` on success; add a `^FAILED ` marker and refuse to run on it).
 - Minimal environment: launchd has no shell `PATH`/profile — set `PATH` and any `PI_*`/provider env explicitly.
 - TTL / litter: if the long task never completes (download failed), the watcher sits forever — add a calendar‑based expiry or a cleanup step.
 - Collision: don't also re‑enter Pi manually on the same goal while a watcher is armed.

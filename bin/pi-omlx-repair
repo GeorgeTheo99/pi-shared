@@ -22,11 +22,10 @@ _DEFAULT_PI_SHARED_DIR="$(cd "$(dirname "$_self")/.." && pwd)"
 
 PI_OMLX_AGENT_DIR="${PI_OMLX_AGENT_DIR:-$HOME/.pi-omlx/agent}"
 PI_SHARED_DIR="${PI_SHARED_DIR:-$_DEFAULT_PI_SHARED_DIR}"
-PI_DATABRICKS_DIR="${PI_DATABRICKS_DIR:-$(dirname "$PI_SHARED_DIR")/pi-databricks}"
 
 mkdir -p "$PI_OMLX_AGENT_DIR"
 
-python3 - "$PI_OMLX_AGENT_DIR/settings.json" "$PI_SHARED_DIR" "$PI_DATABRICKS_DIR" <<'PY'
+python3 - "$PI_OMLX_AGENT_DIR/settings.json" "$PI_SHARED_DIR" <<'PY'
 import json
 import os
 import re
@@ -39,7 +38,6 @@ from pathlib import Path
 path = Path(sys.argv[1])
 settings_dir = path.parent
 pi_shared_dir = Path(sys.argv[2]).expanduser().resolve()
-pi_databricks_arg = Path(sys.argv[3]).expanduser()
 settings = {}
 original = None
 if path.exists():
@@ -49,8 +47,16 @@ if path.exists():
     except json.JSONDecodeError as exc:
         raise SystemExit(f"Invalid JSON in {path}: {exc}")
 
-# pi-databricks is loaded as a full package (extensions + skills + skills-das),
-# so no separate top-level resource entries are needed.
+# Only explicitly configured directories are trusted to supply additional code.
+extra_dirs = []
+for source in os.environ.get("PI_OMLX_PACKAGE_DIRS", "").split(os.pathsep):
+    if not source:
+        continue
+    directory = Path(source).expanduser()
+    if not directory.is_absolute() or not directory.is_dir():
+        raise SystemExit(f"PI_OMLX_PACKAGE_DIRS requires existing absolute directories: {source}")
+    extra_dirs.append(directory.resolve())
+
 packages = settings.get("packages")
 if packages is None:
     packages = []
@@ -63,14 +69,12 @@ def package_path(entry):
         return None
     return (settings_dir / Path(source).expanduser()).resolve()
 
-for required in [pi_shared_dir, *([pi_databricks_arg.resolve()] if pi_databricks_arg.exists() else [])]:
+for required in [pi_shared_dir, *extra_dirs]:
     if required not in [package_path(entry) for entry in packages]:
         # Absolute, as the installer writes it: hosts that copy settings.json into
         # a per-session agent directory would not resolve a relative source.
         packages.append(str(required))
 settings["packages"] = packages
-if settings.get("extensions") == ["../../local_code/pi-databricks/extensions"]:
-    settings.pop("extensions", None)
 if settings.get("skills") == ["~/.codex/skills"]:
     settings.pop("skills", None)
 # Defaults for a fresh or reset profile. This also runs on every gateway launch

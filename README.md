@@ -142,7 +142,7 @@ pi models --json          # Machine-readable alias listing
 pi models --explain astra # Why this tier and version?
 pi astra --api            # Explicit gateway API route, when configured
 pi agy carbon             # Google subscription via Antigravity
-pi carbon                 # Google API (Databricks on work profiles)
+pi carbon                 # Configured API route
 pi <model-alias>           # Launch a listed route
 pi <model-alias> --default # Save a default and exit
 pi                        # Start with your saved choice
@@ -550,8 +550,11 @@ from the login keychain. None of these skills provisions Apple accounts or certi
 
 ### Custom resources
 
-Shared skills and agent guidance live here; project-specific resources belong in
-that repository's `.pi/` directory. `prompts/` and `themes/` are currently empty
+Shared skills and safety rules live here. Keep personal preferences in your
+profile, project instructions in the project's `AGENTS.md`, and private resources
+in explicitly installed packages. [Profile repair](docs/reference.md#omlxcloud-profile-repair)
+accepts additional trusted directories via `PI_OMLX_PACKAGE_DIRS`; it no longer
+loads packages just because they are next to this repository. `prompts/` and `themes/` are currently empty
 extension points, **not bundled prompt/theme collections**. Core Pi supplies its
 own functionality independently. [Resource and source-install reference](docs/reference.md).
 

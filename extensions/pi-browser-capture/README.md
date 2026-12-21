@@ -49,8 +49,7 @@ work in a new shell. Environment variables shown above take precedence over thes
 is only in the service's private token file. Research routing keys
 (`websearchMcpUrl`, `mcpUrl`) are independent and are not changed by worker setup. URLs must be canonical,
 uncredentialed loopback HTTP `/mcp` endpoints with an explicit port; proxies and
-redirects are not used. The Databricks websearch-shim uses port `8891` and is **not**
-a substitute browser backend.
+redirects are not used. A search endpoint is **not** a substitute browser backend.
 
 ## App testing tools
 
@@ -200,7 +199,7 @@ and is included in root `npm test`; these commands do not activate a Pi profile.
 ## Intended use
 
 - Use `browser_fetch` / `browser_inspect` for actual interaction with public web pages.
-- Use `web_search` / `web_fetch` for informational research and current-facts lookup. Their configured backend is independent: generic Pi defaults to `local_web_search`; the Databricks overlay selects its own shim.
+- Use `web_search` / `web_fetch` for informational research and current-facts lookup. Their configured backend is independent: generic Pi defaults to `local_web_search`; other profiles may select a different backend.
 - Use `app_inspect` to explore/debug local/private app UI and APIs, and `app_test` for reproducible pass/fail runs.
 - Use the privileged `browser_inspect` actions only when the authenticated caller has the matching server-side capability.
 - Use Peekaboo (the user's desktop browser) for signed-in public sites; browser-worker sessions are always signed out.

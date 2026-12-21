@@ -11,7 +11,7 @@ and the unified `pi` launcher. No shell functions need to be sourced.
 - `AGENTS.md` — shared global pi instructions; symlink to `~/.pi/agent/AGENTS.md`.
 - `extensions/` — shared pi extensions, including oversized tool-result summarization (`tool_result_recall`, `/tool-summary`), project memory (`memory_read`, `memory_write`, `/memory`), native subagents (`subagent_run`, `subagent_parallel`, `subagent_chain`, `subagent_interactive`, `subagent_worktree`, `/subagents`), same-process fresh-session handoff (`/self-handoff`), machine-local peer coordination (`peer_sessions`, `peer_send`, `peer_message_status`, `peer_acknowledge`), model-panel second opinions (`/panel`, `panel_models`, `panel_select`), local-search MCP-backed web search/fetch (`web_search`, `web_fetch`), `software-kb` tools (`kb_search`, `kb_read`, `kb_sources`), and commands (`/kb-search`, `/kb-sources`).
 - `knowledge/software-engineering/` — shared source catalog/editorial cards plus optional private, page-cited PDF search. `kb_sources` distinguishes catalog availability from locally indexed content. Book originals/extracted text stay ignored and are not distributed; see [KB ingestion and verification](../knowledge/software-engineering/README.md).
-- `skills/` — shared skills only; local-only skills should live outside this repo, preferably under `~/local_code/pi-databricks/skills`.
+- `skills/` — shared skills only; keep private skills in a separate package or the user's skills directory.
 - `prompts/` — shared prompt templates.
 - `themes/` — shared themes.
 - [Development tooling roadmap](../docs/plans/development-tooling-roadmap.md) — proposed implementation sequence, tool contracts, acceptance criteria, and first delivery slice.
@@ -135,9 +135,21 @@ Requirements and behavior:
 `bin/pi-omlx-repair` repairs a separate gateway profile (default `~/.pi-omlx/agent`) for installations that still use one. It resolves the pi-shared repo from its own script/symlink location, so it works outside `~/local_code`. It:
 
 - updates `settings.json` (atomically, and only when something changed) so this `pi-shared` repo is loaded as a package; preferences such as `enableSkillCommands` are defaults that never override an explicit choice
-- includes the optional sibling `pi-databricks` package when present and removes its obsolete standalone resource entries
+- preserves existing package entries, order and filters; never auto-loads a sibling directory
+- optionally appends local packages from `PI_OMLX_PACKAGE_DIRS` (colon-separated absolute paths to trusted directories; empty entries are ignored). Invalid paths stop repair before settings are written. These packages persist in the target profile until removed from its settings.
 - symlinks `~/.pi-omlx/agent/AGENTS.md` to this repo's `AGENTS.md`, unless a regular `AGENTS.md` file is already there (the installer's `--force` replaces one)
 - leaves Pi/provider runtime files, models, and credentials untouched
+
+If you relied on automatic sibling discovery, explicitly install the package
+in the intended profile or run, for example:
+
+```sh
+PI_OMLX_PACKAGE_DIRS="$HOME/code/team-tools:$HOME/code/personal-tools" pi-omlx-repair
+```
+
+Use only directories you trust to execute code. Check for duplicate standalone
+extension entries when migrating. Do not export this variable across profiles:
+gateway launchers can also run repair against the default profile.
 
 Runtime patching is retired. The zero-usage context guard is upstream in modern
 Pi; custom retry-UI and DSML patches are no longer applied. The old patcher targeted
@@ -314,7 +326,7 @@ profile holds an Anthropic login or key. Direct-only launchers do not support th
   one.
 - New model configs use the provider label `model-gateway`. An existing model
   output keeps the label of the provider that already points at the gateway
-  (including `ls99-models`; `localhost`, `127.0.0.1` and `[::1]` count as the
+  (`localhost`, `127.0.0.1` and `[::1]` count as the
   same host) unless `--provider-name` explicitly overrides it. Providers that
   point anywhere else are the owner's: they are never adopted or rewritten, and
   the generated provider is added alongside them. If several providers point at
@@ -480,12 +492,10 @@ The built-in policy is equivalent to:
 
 ## Shared vs local-only setup
 
-Use this simple mental model:
-
-```text
-~/local_code/pi-shared/  = shared by git across machines
-~/local_code/pi-databricks/   = private to this machine
-```
+- Shared capabilities and safety rules belong in `pi-shared`.
+- Personal and team packages are separate. Install each only on approved machines.
+- Project workflows and narrowly scoped approvals belong in that project's
+  instructions, not in a global profile. Keep credentials machine-local.
 
 ### What goes in `pi-shared`
 
@@ -522,45 +532,18 @@ Do not bypass a failed scan. `.gitleaksignore` contains only exact fingerprints
 for synthetic test credentials; never allowlist an entire file or credential
 pattern.
 
-### What goes in `pi-databricks`
+### Private resources
 
-Put machine-specific resources here. Do not commit this directory to `pi-shared`.
+Install a trusted local checkout with `pi install "$HOME/code/personal-tools"`.
+Pi discovers its `skills/`, `extensions/`, `prompts/` and `themes/` directories.
+For a single local skill, use `~/.pi/agent/skills/<name>/SKILL.md` instead.
+Do not install the same resource both ways.
 
-```text
-~/local_code/pi-databricks/AGENTS.md       # local-only project instructions
-~/local_code/pi-databricks/skills/         # local-only skill source
-~/local_code/pi-databricks/extensions/     # local-only tools/extensions
-~/local_code/pi-databricks/prompts/        # local-only prompt templates, if needed
-~/local_code/pi-databricks/themes/         # local-only themes, if needed
-```
+Keep personal instructions in `~/.pi/agent/APPEND_SYSTEM.md` rather than editing
+the managed `AGENTS.md` symlink. A trusted project's `.pi/APPEND_SYSTEM.md`
+takes precedence over the profile file.
 
-Recommended local-only skill pattern:
-
-```bash
-mkdir -p ~/local_code/pi-databricks/skills/my-private-skill
-cat > ~/local_code/pi-databricks/skills/my-private-skill/SKILL.md <<'MD'
----
-name: my-private-skill
-description: What this private machine-local skill does and when to use it.
----
-
-# My Private Skill
-
-Instructions go here.
-MD
-
-mkdir -p ~/.pi/agent/skills
-ln -sfn ~/local_code/pi-databricks/skills/my-private-skill ~/.pi/agent/skills/my-private-skill
-```
-
-Recommended local-only extension pattern:
-
-```bash
-mkdir -p ~/local_code/pi-databricks/extensions
-# Add local extension files here, then include this path in local Pi settings if needed.
-```
-
-Recommended shared-skill pattern:
+### Adding a shared skill
 
 ```bash
 mkdir -p ~/local_code/pi-shared/skills/my-shared-skill
@@ -632,8 +615,7 @@ Use Omnigent's native Pi terminal with the normal `~/.pi/agent` profile:
 `pi-shared` loads as an ordinary Pi package; no Omnigent-specific extension,
 profile rewrite, runtime patch, or change to normal `pi-*` launchers is required
 for this narrow path. Providers must already be configured and reachable on the
-harness host. When `pi-databricks` is installed, keep it before `pi-shared` in
-`packages`.
+harness host. Configure any additional packages explicitly in the intended profile.
 
 The compatibility scope covers native launch and package/model selection;
 basic agent-operation claims require a separate inference test. Browser/mobile

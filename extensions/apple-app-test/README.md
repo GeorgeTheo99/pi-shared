@@ -31,13 +31,13 @@ Shared pi extension for iOS Simulator and macOS app build/run/test diagnostics.
 ## iOS examples
 
 ```text
-/apple-detect --cwd ~/local_code/LanguageLearning/GreekFlow
+/apple-detect --cwd ~/code/SampleApp
 /apple-simulators
-/apple-build --cwd ~/local_code/LanguageLearning/GreekFlow --platform ios
-/apple-run --cwd ~/local_code/LanguageLearning/GreekFlow --platform ios
+/apple-build --cwd ~/code/SampleApp --platform ios
+/apple-run --cwd ~/code/SampleApp --platform ios
 /apple-screenshot --platform ios
-/apple-logs --platform ios --scheme LanguageFlow --last 5m
-/apple-test --cwd ~/local_code/LanguageLearning/GreekFlow --platform ios
+/apple-logs --platform ios --scheme SampleApp --last 5m
+/apple-test --cwd ~/code/SampleApp --platform ios
 ```
 
 `/apple-run --platform ios` builds, boots/selects a simulator, installs the `.app`, reads the bundle id from `Info.plist`, and launches it.
