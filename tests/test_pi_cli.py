@@ -1836,6 +1836,12 @@ def test_claude_versioned_aliases_and_disk_cache(machine, tmp_path):
     assert invocation(launch(machine, "mythos6"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-mythos-6"]
     assert len(calls_log.read_text().splitlines()) == 2
 
+    # Updating models-store.json invalidates the warm disk cache immediately.
+    models_file.write_text(models_file.read_text() + "claude-opus-5-6\n")
+    (agent / "models-store.json").write_text(json.dumps({"claude-bridge": {"models": [{"id": "claude-opus-5-6"}]}}))
+    assert invocation(launch(machine, "opus"))["argv"] == ["--provider", "claude-bridge", "--model", "claude-opus-5-6"]
+    assert len(calls_log.read_text().splitlines()) == 3
+
     # Truly missing Claude version fails clearly instead of passing as a literal prompt.
     missing_ver = launch(machine, "fable99")
     assert missing_ver.returncode == 1 and "no claude-bridge model matches 'fable99'" in missing_ver.stderr

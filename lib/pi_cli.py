@@ -648,6 +648,7 @@ def _read_claude_bridge_cache(profile, executable=None, env=None):
             0 <= age <= CLAUDE_MODELS_CACHE_TTL
             and data.get("settingsStamp") == _file_stamp(resolved_profile / "settings.json")
             and data.get("bridgeConfigStamp") == _file_stamp(resolved_profile / "claude-bridge.json")
+            and data.get("modelsStoreStamp") == _file_stamp(resolved_profile / "models-store.json")
             and (not resolved_exec or data.get("executableStamp") == _file_stamp(resolved_exec))
         )
         return models, fresh
@@ -667,6 +668,7 @@ def _write_claude_bridge_cache(profile, executable, models, env=None):
             "executableStamp": _file_stamp(resolved_exec),
             "settingsStamp": _file_stamp(resolved_profile / "settings.json"),
             "bridgeConfigStamp": _file_stamp(resolved_profile / "claude-bridge.json"),
+            "modelsStoreStamp": _file_stamp(resolved_profile / "models-store.json"),
             "updatedAt": time.time(),
             "models": list(models),
         }
