@@ -9,6 +9,9 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 const memoryDir = mkdtempSync(join(tmpdir(), "pi-memory-test-"));
+for (const key of Object.keys(process.env)) {
+	if (key.startsWith("PI_JOBS_") || key === "PI_SUBAGENT_DEPTH") delete process.env[key];
+}
 process.env.PI_MEMORY_DIR = memoryDir;
 const extensionUrl = new URL("../extensions/memory/index.ts", import.meta.url).href;
 const loaderUrl = new URL("./fixtures/research_test_loader.mjs", import.meta.url).href;

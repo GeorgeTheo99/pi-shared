@@ -959,8 +959,8 @@ export function summarizeCodemodeScript(
 
 	const invoked: string[] = [];
 	const seen = new Set<string>();
-	for (const match of cleaned.matchAll(/\b(?:tools|models)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
-		const full = match[0].startsWith("models.") ? `models.${match[1]}` : match[1];
+	for (const match of cleaned.matchAll(/\b(tools|models)\.([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)\s*\(/g)) {
+		const full = match[1] === "models" ? `models.${match[2]}` : match[2];
 		if (CODEMODE_MODEL_HELPERS.has(full)) continue;
 		if (!seen.has(full)) {
 			seen.add(full);
@@ -979,12 +979,15 @@ export function summarizeCodemodeScript(
 		return collapseLine(`${shown}${extra}`, maxChars);
 	}
 
-	const discovery = cleaned.match(/\b(searchTools|describeTool|describeNamespace)\s*\(([^)\n]{0,64})\)/);
+	const discovery = cleaned.match(/(?<!\.)\b(api|searchTools|describeTool|describeNamespace)\s*\(([^)\n]{0,64})\)/);
 	if (discovery) {
 		const fn = discovery[1];
 		const arg = discovery[2].replace(/\s+/g, " ").trim();
 		if (style === "human") {
 			const cleanArg = stripOuterQuotes(arg);
+			if (fn === "api") {
+				return collapseLine(cleanArg ? `Look up API "${cleanArg}"` : "Look up tool APIs", maxChars);
+			}
 			if (fn === "searchTools") {
 				return collapseLine(cleanArg ? `Search tools for "${cleanArg}"` : "Search available tools", maxChars);
 			}
