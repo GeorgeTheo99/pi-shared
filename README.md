@@ -447,13 +447,17 @@ confirmed cleanup.
 
 ### Scheduled agent jobs
 
-With a [pi-jobs](https://github.com/GeorgeTheo99/pi-jobs) server configured, `jobs_create`,
-`jobs_update`, `jobs_run`, `jobs_runs`, `jobs_list` and `jobs_approve` schedule unattended
-coding-agent runs (cron, webhook, watch command or on demand) and approve the ones waiting for it
-from any session. pi-jobs is a separate install; runs happen on
-its server in fresh worktrees and leave branches, never merges or deploys. Interactive sessions
-confirm each change; the tools are absent inside pi-jobs runs and read-only for subagents.
-[Configuration and repository matching](extensions/pi-jobs/README.md).
+With a [pi-jobs](https://github.com/GeorgeTheo99/pi-jobs) server configured, use `jobs_list`,
+`jobs_create`, `jobs_update` and `jobs_run` to manage scheduled or on-demand work. Inspect
+Inbox decisions with `jobs_items`, diagnose a run with `jobs_activity`, and use `jobs_sessions`
+to open or resume Pi. An item handoff reserves work for Pi; a management session does not.
+
+With pi-jobs 0.42.0 or later, export job definitions with `jobs_export`, preview a group
+edit or import with `jobs_bulk`, then confirm the reviewed revision with `jobs_apply`.
+Changed jobs require a fresh preview. Command jobs execute directly in their directory;
+agent jobs normally use isolated worktrees. `jobs_ship` and configured automatic releases
+can merge, push or deploy. The tools are absent inside pi-jobs runs and read-only for
+subagents. [Tools, approvals and configuration](extensions/pi-jobs/README.md).
 
 ### Blocking waits
 

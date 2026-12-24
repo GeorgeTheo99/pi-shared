@@ -12,13 +12,15 @@ import { readClientConfig } from "../extensions/pi-jobs/config.ts";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const TOKEN = "pjt_fixture";
-const TOOLS = ["jobs_approve", "jobs_create", "jobs_list", "jobs_run", "jobs_runs", "jobs_ship", "jobs_update"];
+const TOOLS = ["jobs_activity", "jobs_apply", "jobs_approve", "jobs_bulk", "jobs_create", "jobs_export", "jobs_item_action", "jobs_items",
+	"jobs_list", "jobs_run", "jobs_run_action", "jobs_runs", "jobs_sessions", "jobs_settings", "jobs_ship", "jobs_update"];
 
 interface Received { method: string; path: string; body: any }
 
 /** A minimal pi-jobs server: records requests and answers from canned state. */
 async function fakeServer(t: any, options: { apiVersion?: number; preview?: boolean; piModels?: string[] } = {}) {
 	const received: Received[] = [];
+	const routes = new Map<string, (body: any) => [number, unknown]>();
 	const jobs = new Map<number, any>();
 	const job = (id: number, draft: any) => ({
 		id, ...draft, agent: draft.agent ?? null, effectiveAgent: draft.agent ?? "pi", schedule: draft.schedule || null,
@@ -35,6 +37,8 @@ async function fakeServer(t: any, options: { apiVersion?: number; preview?: bool
 		const send = (status: number, value: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
 		if (url.pathname === "/api/health") return send(200, { ok: true, apiVersion: options.apiVersion ?? 1 });
 		if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: "Sign in with an API token" });
+		const route = routes.get(`${req.method} ${req.url}`);
+		if (route) return send(...route(body));
 		const id = Number(url.pathname.split("/")[3]);
 		if (url.pathname === "/api/jobs" && req.method === "GET") return send(200, [...jobs.values()]);
 		// Servers from 0.11.0 list Pi's model aliases; older ones don't have the route.
@@ -71,7 +75,7 @@ async function fakeServer(t: any, options: { apiVersion?: number; preview?: bool
 	});
 	await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 	t.after(() => server.close());
-	return { received, jobs, port: (server.address() as AddressInfo).port };
+	return { received, jobs, routes, port: (server.address() as AddressInfo).port };
 }
 
 /** Loads the extension through the real Pi SDK with the given environment. */
@@ -129,7 +133,7 @@ test("client config: URL and token come together from the environment or the fil
 	assert.match((readClientConfig({}, file) as { warning: string }).warning, /not valid JSON/);
 });
 
-test("registers seven closed-schema tools when configured, and none inside a pi-jobs run", async (t) => {
+test("registers closed-schema tools when configured, and none inside a pi-jobs run", async (t) => {
 	const server = await fakeServer(t);
 	const { tools } = await load(t, { PI_JOBS_URL: `http://127.0.0.1:${server.port}`, PI_JOBS_TOKEN: TOKEN, PI_JOBS_RUN_ID: undefined });
 	assert.deepEqual([...tools.keys()].sort(), TOOLS);
@@ -140,6 +144,196 @@ test("registers seven closed-schema tools when configured, and none inside a pi-
 	}
 	const inRun = await load(t, { PI_JOBS_URL: `http://127.0.0.1:${server.port}`, PI_JOBS_TOKEN: TOKEN, PI_JOBS_RUN_ID: "7" });
 	assert.equal(inRun.tools.size, 0);
+});
+
+async function management(t: any) {
+	const server = await fakeServer(t);
+	const { tools, checkout } = await load(t, { PI_JOBS_URL: `http://127.0.0.1:${server.port}`, PI_JOBS_TOKEN: TOKEN, PI_JOBS_RUN_ID: undefined, PI_SUBAGENT_DEPTH: undefined, PI_JOBS_AUTO_APPROVE: "1" });
+	const dialogs: string[] = [];
+	const invoke = (name: string, args: any, answer: boolean | null = true, session = "owner") => call(tools, name, args, ctx(checkout, {
+		hasUI: answer !== null, sessionManager: { getSessionId: () => session },
+		ui: { confirm: async (title: string, body: string) => { dialogs.push(`${title}\n${body}`); return answer; } },
+	}));
+	return { ...server, invoke, dialogs };
+}
+
+test("Inbox and Activity show only the selected public fields, with a separate single-item history", async (t) => {
+	const { routes, invoke, dialogs } = await management(t);
+	const run = { id: 9, jobId: 1, status: "failed", payload: "private", summary: `untrusted ${TOKEN}`, live: { headline: "Building", preview: "private" } };
+	const item = { id: 8, jobId: 1, runs: [{ id: 8 }, run], latestHandoff: { id: 5, sessionId: "owner", terminalUrl: "private" }, chats: ["private"] };
+	routes.set("GET /api/items?jobId=1&waiting=1", () => [200, [item, { ...item, id: 6 }]]);
+	routes.set("GET /api/runs/9/item", () => [200, { ...item, reports: [{ id: 4, message: "verified" }] }]);
+	routes.set("GET /api/runs/9", () => [200, run]);
+	routes.set("GET /api/runs/9/changes?since=base", () => [200, { from: "a", to: "b", files: [{ path: "a.ts", status: "M", additions: 3, deletions: 1 }], truncated: false, patch: "private" }]);
+	const inbox = await invoke("jobs_items", { jobId: 1, limit: 1 }, null);
+	assert.equal(inbox.structuredContent.data.more, true);
+	assert.deepEqual(inbox.details.items[0].runs.map((r: any) => r.id), [9]);
+	assert.match(inbox.content[0].text, /^<pi-jobs-data /);
+	const history = await invoke("jobs_items", { runId: 9 });
+	assert.equal(history.details.items[0].runs.length, 2);
+	assert.equal(history.details.items[0].reports[0].message, "verified");
+	const activity = await invoke("jobs_activity", { runId: 9, changes: "base" });
+	assert.equal(activity.details.run.live.headline, "Building");
+	assert.equal(activity.details.changes.files[0].path, "a.ts");
+	assert.doesNotMatch(JSON.stringify([inbox, history, activity]), /private|pjt_fixture/);
+	await assert.rejects(invoke("jobs_items", { runId: 9, jobId: 3 }), /scope/);
+	assert.equal(dialogs.length, 0);
+});
+
+test("session list, focus, resume, return and Open in Pi use only confirmed, explicit scopes", async (t) => {
+	const { routes, invoke, received } = await management(t);
+	const handoff = { id: 5, jobId: 1, agent: "pi", alive: true, sessionId: "owner", terminalUrl: "private", resumeCommand: "private" };
+	routes.set("GET /api/handoffs", () => [200, [handoff]]);
+	for (const action of ["focus", "resume"]) routes.set(`POST /api/handoffs/5/${action}`, () => [200, handoff]);
+	routes.set("POST /api/handoffs/return", (body) => [200, { returned: body.handoffIds.length }]);
+	routes.set("POST /api/handoffs/manage-prompt", () => [200, { defaultAgent: "pi", cwd: "/test", tmuxSession: "0", prompt: "private" }]);
+	routes.set("POST /api/handoffs/manage", () => [200, handoff]);
+	const listed = await invoke("jobs_sessions", { action: "list" }, null);
+	assert.equal(listed.details.sessions[0].id, 5);
+	assert.doesNotMatch(JSON.stringify(listed), /private/);
+	await assert.rejects(invoke("jobs_sessions", { action: "open", jobId: 1, runId: 9 }), /scope/);
+	await assert.rejects(invoke("jobs_sessions", { action: "return", handoffIds: [5, 5] }), /Invalid arguments/);
+	await assert.rejects(invoke("jobs_sessions", { action: "resume", handoffId: 5 }, null), /interactive/);
+	assert.equal((await invoke("jobs_sessions", { action: "focus", handoffId: 5 }, false)).structuredContent.status, "aborted");
+	assert.ok(!received.some(r => r.method === "POST"));
+	for (const action of ["focus", "resume"]) assert.equal((await invoke("jobs_sessions", { action, handoffId: 5 })).details.sessions[0].alive, true);
+	assert.equal((await invoke("jobs_sessions", { action: "return", handoffIds: [5, 7] })).details.returned, 2);
+	assert.deepEqual(received.at(-1)!.body, { handoffIds: [5, 7] });
+	await invoke("jobs_sessions", { action: "manage", page: "jobs", jobIds: [1] });
+	assert.deepEqual(received.at(-1)!.body, { scope: "jobs", jobIds: [1] });
+});
+
+test("export → import preserves nullable fields and applies only a single reviewed, confirmed preview", async (t) => {
+	const { routes, invoke, received, dialogs } = await management(t);
+	const definition = { name: "Checks", repoPath: "/test", agent: null, checkTimeoutMinutes: null, enabled: true, webhookEnabled: true };
+	routes.set("POST /api/jobs/export", () => [200, { schemaVersion: 1, jobs: [{ ...definition, webhookToken: "private", workspace: "private" }] }]);
+	const preview = { revision: "abc", rows: [{ index: 0, id: null, name: "Checks", status: "create", changes: { enabled: { before: null, after: false } }, warning: "Starts paused", secret: "private" }] };
+	routes.set("POST /api/jobs/bulk", body => [200, body.revision ? { ...preview, applied: true, rows: [{ ...preview.rows[0], id: 2 }] } : preview]);
+	const exported = await invoke("jobs_export", { jobIds: [1] });
+	assert.deepEqual(exported.structuredContent.data, { schemaVersion: 1, jobs: [definition] });
+	assert.deepEqual(received.at(-1)!.body, { jobIds: [1] });
+	const args = { action: "import", jobs: exported.details.jobs, updateExisting: false };
+	const apply = { revision: "abc" };
+	await assert.rejects(invoke("jobs_apply", apply), /No matching preview/);
+	const result = await invoke("jobs_bulk", args);
+	assert.equal(result.structuredContent.data.revision, apply.revision);
+	assert.equal(result.details.rows[0].changes.enabled.after, false);
+	assert.equal(dialogs.length, 0);
+	assert.deepEqual(received.at(-1)!.body, args);
+	await assert.rejects(invoke("jobs_apply", apply, null), /interactive/);
+	await assert.rejects(invoke("jobs_apply", apply, true, "other"), /No matching preview/);
+	await invoke("jobs_bulk", args);
+	assert.equal((await invoke("jobs_apply", apply, false)).details.applied, false);
+	assert.ok(!received.some(r => r.body?.revision));
+	await assert.rejects(invoke("jobs_apply", apply), /No matching preview/);
+	await invoke("jobs_bulk", args);
+	const saved = await invoke("jobs_apply", apply);
+	assert.deepEqual(received.at(-1)!.body, { ...args, ...apply });
+	assert.equal(saved.details.applied, true);
+	assert.equal(saved.details.rows[0].id, 2);
+	assert.match(dialogs.at(-1)!, /Checks[\s\S]+enabled: null → false[\s\S]+Starts paused/);
+	assert.doesNotMatch(JSON.stringify([exported, result, saved, dialogs]), /private/);
+	await assert.rejects(invoke("jobs_apply", apply), /No matching preview/);
+});
+
+test("bulk rejects ambiguous inputs, mismatched rows and errors; conflicts consume approval without retry", async (t) => {
+	const { routes, invoke, received, dialogs } = await management(t);
+	for (const args of [
+		{ action: "delete" }, { action: "run", jobIds: [] }, { action: "delete", jobIds: [1, 1] }, { action: "run", jobIds: ["1"] },
+		{ action: "edit", jobIds: [1], changes: {} }, { action: "import", jobs: [{ name: "x", webhookToken: "private" }] },
+		{ action: "run", jobIds: [1], revision: "abc" }, { action: "delete", jobIds: [1], changes: { enabled: false } },
+		{ action: "import", jobs: [{ name: "x" }], jobIds: [1] }, { action: "edit", jobIds: [1], changes: { prompt: TOKEN } },
+	]) await assert.rejects(invoke("jobs_bulk", args), /scope|Invalid arguments|change|credentials/);
+	for (const args of [{}, { all: true, jobIds: [1] }, { jobIds: [] }]) await assert.rejects(invoke("jobs_export", args), /scope|Invalid arguments/);
+	assert.equal(received.length, 0);
+	const args = { action: "edit", jobIds: [1], changes: { folder: null } };
+	const row = { index: 0, id: 1, status: "update", name: "Job", changes: { folder: { before: "daily", after: null } } };
+	const revision = "preview-1";
+	routes.set("POST /api/jobs/bulk", () => [200, { rows: [{ ...row, id: 2 }], revision }]);
+	await assert.rejects(invoke("jobs_bulk", args), /scope/);
+	routes.set("POST /api/jobs/bulk", () => [200, { rows: [{ ...row, status: "error", error: "Missing" }], revision }]);
+	assert.equal((await invoke("jobs_bulk", args)).details.revision, undefined);
+	await assert.rejects(invoke("jobs_apply", { revision }), /No matching preview/);
+	routes.set("POST /api/jobs/bulk", body => body.revision ? [409, { error: `Stale ${TOKEN}` }] : [200, { rows: [row], revision }]);
+	await invoke("jobs_bulk", args);
+	await assert.rejects(invoke("jobs_apply", { revision: "different" }), /No matching preview/);
+	assert.equal(dialogs.length, 0);
+	await invoke("jobs_bulk", args);
+	await assert.rejects(invoke("jobs_apply", { revision }), /Stale \[REDACTED\].*review/);
+	await assert.rejects(invoke("jobs_apply", { revision }), /No matching preview/);
+	assert.deepEqual(received.filter(r => r.body?.revision).map(r => r.body), [{ ...args, revision }]);
+});
+
+test("bulk run, archive and delete show every selected job and preserve server outcomes", async (t) => {
+	const { routes, invoke, dialogs } = await management(t);
+	const jobIds = Array.from({ length: 18 }, (_, index) => index + 1);
+	routes.set("POST /api/jobs/bulk", body => [200, { revision: "rev", applied: !!body.revision, rows: jobIds.map((id, index) => ({
+		index, id, name: `Job ${id}`, status: body.action, changes: body.action === "archive" ? { archived: { before: false, after: true } } : {},
+		runId: body.revision && body.action === "run" ? id + 100 : undefined,
+	})) }]);
+	for (const action of ["run", "archive", "delete"]) {
+		dialogs.length = 0;
+		await invoke("jobs_bulk", { action, jobIds });
+		const result = await invoke("jobs_apply", { revision: "rev" });
+		assert.equal(result.details.applied, true);
+		if (action === "run") assert.equal(result.details.rows[0].runId, 101);
+		if (action === "archive") assert.match(dialogs.join("\n"), /archived: false → true/);
+		if (action === "delete") assert.match(dialogs.join("\n"), /Permanent deletion/);
+		assert.ok(dialogs.length > 1 && dialogs.every(d => d.split("\n").length <= 13));
+		assert.match(dialogs.at(-1)!, /#18/);
+	}
+});
+
+test("item replies and fixes require the latest reviewed server revision", async (t) => {
+	const { routes, invoke, received, dialogs } = await management(t);
+	const jobFix = { before: { retries: 1 }, changes: { retries: 2 } };
+	routes.set("GET /api/runs/9/item", () => [200, { id: 8, jobId: 1, thread: { revision: "reviewed", action: "proceed", jobFix, command: "private" } }]);
+	routes.set("POST /api/runs/9/message", () => [200, { id: 11, status: "queued" }]);
+	routes.set("POST /api/runs/9/fix-job", () => [200, { id: 1, webhookToken: "private" }]);
+	const reply = { action: "reply", runId: 9, revision: "reviewed", message: "Proceed", decision: "proceed" };
+	await assert.rejects(invoke("jobs_run_action", { ...reply, revision: "old" }), /Review jobs_items/);
+	await assert.rejects(invoke("jobs_run_action", { ...reply, decision: "start" }), /Review jobs_items/);
+	assert.equal(dialogs.length, 0);
+	assert.equal((await invoke("jobs_run_action", reply)).details.run.id, 11);
+	assert.deepEqual(received.at(-1)!.body, { revision: "reviewed", message: "Proceed", action: "proceed" });
+	const result = await invoke("jobs_run_action", { action: "fix-job", runId: 9, revision: "reviewed" });
+	assert.deepEqual(received.at(-1)!.body, { revision: "reviewed" });
+	assert.match(dialogs.at(-1)!, /retries/);
+	assert.doesNotMatch(JSON.stringify([dialogs, result]), /private/);
+});
+
+test("item and run actions bind ownership, batch target and follow-up mode; settings never publish commands", async (t) => {
+	const { routes, invoke, dialogs, received } = await management(t);
+	routes.set("POST /api/items/8/report", () => [200, { reported: true }]);
+	routes.set("POST /api/items/8/batch/accept", () => [200, {}]);
+	routes.set("POST /api/items/closed", () => [200, { changed: [9], skipped: [] }]);
+	routes.set("POST /api/runs/9/follow-up", () => [200, { id: 12, mode: "ask" }]);
+	const settings = { defaultAgent: "pi", maxConcurrent: 1, agents: { pi: { command: "private" } }, notifyCommand: "private", handoffTerminalUrl: "private" };
+	routes.set("GET /api/settings", () => [200, settings]);
+	routes.set("PUT /api/settings", body => [200, body]);
+	await invoke("jobs_item_action", { action: "report", itemId: 8, message: "Verified" });
+	assert.deepEqual(received.at(-1)!.body, { sessionId: "owner", message: "Verified" });
+	await invoke("jobs_item_action", { action: "accept", itemId: 8, expectedRunId: 9 });
+	assert.deepEqual(received.at(-1)!.body, { expectedRunId: 9 });
+	await invoke("jobs_item_action", { action: "close", runIds: [9] });
+	assert.deepEqual(received.at(-1)!.body, { runIds: [9], value: true });
+	await invoke("jobs_run_action", { action: "ask", runId: 9, instructions: "Why?" });
+	assert.deepEqual(received.at(-1)!.body, { instructions: "Why?", mode: "ask" });
+	const updated = await invoke("jobs_settings", { changes: { maxConcurrent: 2 } });
+	assert.equal(updated.details.settings.maxConcurrent, 2);
+	assert.deepEqual(received.at(-1)!.body.agents, settings.agents);
+	assert.doesNotMatch(JSON.stringify([updated, dialogs]), /private/);
+	let reads = 0;
+	routes.set("GET /api/settings", () => [200, { ...settings, maxConcurrent: ++reads }]);
+	await assert.rejects(invoke("jobs_settings", { changes: { maxConcurrent: 3 } }), /Settings changed/);
+	assert.equal(received.filter(r => r.method === "PUT").length, 1);
+	process.env.PI_SUBAGENT_DEPTH = "1";
+	const count = received.length;
+	for (const [name, args] of Object.entries({ jobs_bulk: { action: "run", jobIds: [1] }, jobs_apply: { revision: "rev" }, jobs_settings: { changes: { maxConcurrent: 2 } },
+		jobs_item_action: { action: "close", runIds: [9] }, jobs_run_action: { action: "cancel", runId: 9 }, jobs_sessions: { action: "focus", handoffId: 5 } })) {
+		await assert.rejects(invoke(name, args), /not available to subagents/);
+	}
+	assert.equal(received.length, count);
 });
 
 test("create uses the local checkout path for a loopback server and confirms first", async (t) => {

@@ -52,7 +52,65 @@ release to that commit, so a follow-up that lands meanwhile makes it refuse. `ve
 after a release and must pass; `autoRelease` then also needs a `checkCommand`, and releases only
 runs whose check passed and whose report says implemented or fixed.
 
-Deleting jobs, managing tokens and webhook tokens stay in the pi-jobs UI.
+## Open in Pi
+
+An interactive session opened from the app can inspect current server state and act on it with
+these same tools. A selection is context, not approval. A management session owns no items.
+Before working on a handed-off item, check `latestHandoff.sessionId`, `returnedAt` and active runs;
+stop if ownership is unclear. Use numeric **handoff IDs**, not Pi session UUIDs, for session actions.
+
+```javascript
+jobs_items({})                              // waiting Inbox; waiting:false for recent items
+jobs_items({runId:41})                      // one item's history, handoff and reports
+jobs_activity({runId:41, changes:"base"})   // phases, progress, diagnosis and changed files
+jobs_sessions({action:"list"})              // optional jobId, itemId, limit
+jobs_sessions({action:"focus", handoffId:5})  // resume instead if the session ended
+jobs_sessions({action:"return", handoffIds:[5,6]}) // stop writers first; doesn't stop Pi
+jobs_sessions({action:"manage", page:"jobs", jobIds:[3,4]})
+jobs_settings({})                           // defaults and agent names, not commands
+```
+
+- `jobs_items` lists the latest run per item. Use `jobId`, `limit` (default 25) and `offset`
+  to narrow the list, or `runId` alone for detail. `jobs_activity` accepts `changes:"previous"`
+  or `"base"` for file counts without a patch. Use `jobs_runs` for logs.
+- `jobs_sessions` can also `open` a `jobId`, `runId` or selected Inbox `runIds` (optional
+  `agent` and `note`). Opening items transfers ownership. `manage` opens an Inbox, Jobs,
+  Activity, Settings or Sessions page context without doing so (`page` is lowercase).
+- `jobs_item_action`: `close`/`reopen` with `runIds`; `batch` with two or more `runIds`
+  and optional `instructions`/`agent`; `accept`/`split` with `itemId` and `expectedRunId`.
+  `report` and `resolve` take `itemId` and `message` and use the current Pi session ID.
+  Resolve only after verified delivery: this closes the item and dismisses pending approval.
+- `jobs_run_action`: `cancel`, `reverify`, `set-agent`, `propose`, `ask` or `change` with
+  `runId`. `ask` and `change` require `instructions`; `set-agent` requires `agent`.
+  Use the latest `thread.revision` from `jobs_items` as `revision` for `reply` (with
+  `message` and optional `decision`) or `fix-job` (apply the proposed job settings only).
+- `jobs_settings` accepts `changes` to `defaultAgent`, `maxConcurrent` and `handoffTmuxSession`.
+  Manage credentials, agent commands and webhook tokens in the app.
+
+## Bulk jobs and portable definitions
+
+```javascript
+jobs_export({jobIds:[3,4]})                 // or {all:true}; returns schemaVersion:1 and jobs
+jobs_bulk({action:"edit", jobIds:[3,4], changes:{enabled:false}})
+// Show every row, warning and automation effect. Wait for the user's explicit approval.
+jobs_apply({revision:"<exact preview revision>"})
+```
+
+`jobs_bulk` is **preview only**. `edit`, `run`, `archive` and `delete` require 1–200 distinct
+job IDs. Only `edit` takes `changes`. Use server draft fields (`folder`, `webhookEnabled`,
+`setupCommand`, etc.), not local `repo` mapping. For import pass `action:"import"` and the
+export's `jobs` array. New jobs start paused; existing matches by name and repository are
+skipped unless `updateExisting:true`. No tokens, histories or private workspaces are exported.
+
+Only the latest successful preview in the current Pi session can be applied. A separate
+interactive confirmation shows the scope and changes, with long values excerpted. The server
+receives the original request and exact revision. If anything changed, preview again and get
+fresh approval. Never retry an uncertain write automatically; inspect the jobs and runs first.
+
+These operations need a server with the corresponding API v1 routes. If a tool is missing,
+`pi-jobs --help` lists available CLI commands. For private or large exports prefer
+`pi-jobs jobs export 3 4 --file jobs.json` and review with `pi-jobs jobs bulk --file jobs.json`
+without `--revision` first. Don't paste credentials into tool arguments or the session.
 
 ## Configuration
 
@@ -85,7 +143,9 @@ for its main checkout.
   job and act only after the user confirms. Non-interactive sessions (print mode, scripts) change
   nothing unless `PI_JOBS_AUTO_APPROVE=1` declares their prompt trusted. `jobs_ship` always asks
   the user in an interactive session, and is refused without one, auto-approve or not: a ship may
-  not be undoable. Confirmations stay dialog-sized (at most 12 lines, 800 characters): `jobs_update`
+  not be undoable. All new management writes, including session actions, likewise require an
+  interactive confirmation even with auto-approve. Confirmations stay dialog-sized (at most
+  12 lines, 800 characters per page): `jobs_update`
   lists only the fields it changes, and instructions and release instructions appear as a one-line
   excerpt with their size; the full text is saved and shown by `jobs_list`.
 - **Not offered inside runs:** nothing is registered inside a pi-jobs run (`PI_JOBS_RUN_ID` set).
