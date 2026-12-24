@@ -408,9 +408,15 @@ The built-in policy is equivalent to:
   GPT-6.3 Astra on the ChatGPT subscription, even when another route is preferred.
   It can use substantially more quota. Toggle it with `/persistent`; use
   `pi astra -- exp` for a literal prompt. Ordinary launches and saved defaults are unchanged.
-  The extension follows Codex CLI 0.163's observed request format: no fixed reasoning
-  effort, all-turn reasoning context, persistence instructions and UTC reminders. This
-  is not the API's hosted 24-hour clock. End-to-end results can differ from Codex.
+  The extension follows Codex CLI 0.179's subscription behavior: `disabled` effort,
+  `all_turns` for Responses Lite, and local UTC reminders. It reads Astra guidance
+  and turn budgets from the user-owned `$CODEX_HOME/models_cache.json` (default
+  `~/.codex/models_cache.json`), adapting Codex-only tool references for Pi. Without
+  usable catalog data it uses built-in guidance and does not invent a deadline.
+  A budget starts with the task, not each tool call. For example, a 24-hour budget
+  with a 12-hour refresh renews from the next request at or after 12 hours. Timing
+  guidance is in memory, not an enforced runtime limit or the API's hosted clock.
+  No separate API billing, background process or extra compaction is enabled.
   Pi must stay running. Use `/goal` separately for tracked continuation across turns.
 - `pi astra --default` follows the family, `pi astra63 --default` pins the version.
   Resumes and stock provider/model options retain their normal semantics.
