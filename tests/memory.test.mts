@@ -10,6 +10,20 @@ import { promisify } from "node:util";
 
 const memoryDir = mkdtempSync(join(tmpdir(), "pi-memory-test-"));
 process.env.PI_MEMORY_DIR = memoryDir;
+// Isolate top-level session tests from any outer pi-jobs or subagent runner environment.
+for (const key of [
+	"PI_JOBS_WORKSPACE",
+	"PI_JOBS_RUN_ID",
+	"PI_JOBS_CHAT_ID",
+	"PI_JOBS_JOB_ID",
+	"PI_JOBS_MEMORY",
+	"PI_JOBS_PROJECT_MEMORY",
+	"PI_JOBS_PROJECT_ROOT",
+	"PI_JOBS_PROJECT_SECTIONS",
+	"PI_SUBAGENT_DEPTH",
+]) {
+	delete process.env[key];
+}
 const extensionUrl = new URL("../extensions/memory/index.ts", import.meta.url).href;
 const loaderUrl = new URL("./fixtures/research_test_loader.mjs", import.meta.url).href;
 const { default: memoryExtension } = await import(extensionUrl);

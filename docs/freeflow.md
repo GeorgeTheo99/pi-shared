@@ -39,7 +39,7 @@ Because `freeflow mcp` answers `initialize`, `ping`, and `tools/list` lazily wit
 
 ## Direct (account-free) vs. delegated usage
 
-1. Discover `mcp__freeflow__*` tools via `codemode` (`searchTools` / `describeTool`) or `tool_search`.
+1. Discover `mcp__freeflow__*` tools via `codemode` (`api()` / `searchTools` / `describeTool`) or `tool_search`.
 2. Call `status` or `permissions` first to confirm OS grants and active state (`ready`, `paused`, `permission_required`, `busy`, `locked`). Check `peer_sessions` before mutating the desktop.
 3. **Account-free direct tools (no Freeflow cloud account required):**
    - **Diagnostics & control:** `status`, `permissions`, `stop`.

@@ -9,7 +9,7 @@ live so they load only in the projects that use them.
 | Resource | Cost in every session | How to scope it |
 |---|---|---|
 | CLI on `PATH` | None | Not needed |
-| MCP server with `codemode` exposure | One `mcp_servers` line | Project `.pi/mcp.json` enable override |
+| MCP server with `codemode` exposure | One `codemode` / `mcp_servers` line | Project `.pi/mcp.json` enable override |
 | Skill | Name and description | Project `.agents/skills/` |
 | Extension tool | Full JSON schema | Keep only essential shared extensions; disable per run via `--exclude-tools` |
 

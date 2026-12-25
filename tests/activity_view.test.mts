@@ -119,6 +119,14 @@ test("pure helpers: mode parsing, tool kind classification, and concise tool tit
 		'codemode: searchTools("databricks genie")',
 	);
 	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api("freeflow");' }),
+		'codemode: api("freeflow")',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api({ query: "screenshot window" });' }),
+		'codemode: api({ query: "screenshot window" })',
+	);
+	assert.equal(
 		summarizeCodemodeScript('const rows = load("cached_items") ?? [];\nreturn rows.length;'),
 		'const rows = load("cached_items") ?? [];',
 	);
@@ -1483,6 +1491,18 @@ test("pure helpers: human vs raw activity label formatting, path shortening, com
 	assert.equal(
 		formatToolTitle("codemode", { code: 'return searchTools("databricks genie");' }, "/repo", "human"),
 		'Search tools for "databricks genie"',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api("freeflow");' }, "/repo", "human"),
+		'Inspect API "freeflow"',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api("github", "mcp__github__get_me");' }, "/repo", "human"),
+		"Inspect APIs: github, mcp__github__get_me",
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api({ query: "screenshot window", namespace: "freeflow" });' }, "/repo", "human"),
+		'Search tools for "screenshot window"',
 	);
 	assert.equal(
 		formatCodemodeCallTitle("read", '{"path":"/repo/src/index.ts","offset":5,"limit":10}', "/repo", "human"),

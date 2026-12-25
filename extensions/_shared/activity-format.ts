@@ -979,11 +979,28 @@ export function summarizeCodemodeScript(
 		return collapseLine(`${shown}${extra}`, maxChars);
 	}
 
-	const discovery = cleaned.match(/\b(searchTools|describeTool|describeNamespace)\s*\(([^)\n]{0,64})\)/);
+	const discovery = cleaned.match(/(?<![.\w$])(api|searchTools|describeTool|describeNamespace)\s*\(([^)\n]{0,64})\)/);
 	if (discovery) {
 		const fn = discovery[1];
 		const arg = discovery[2].replace(/\s+/g, " ").trim();
 		if (style === "human") {
+			if (fn === "api") {
+				const queryMatch = arg.match(/\bquery\s*:\s*(?:"([^"]+)"|'([^']+)')/);
+				const query = (queryMatch?.[1] ?? queryMatch?.[2] ?? "").trim();
+				if (query) {
+					return collapseLine(`Search tools for "${query}"`, maxChars);
+				}
+				const names = [...arg.matchAll(/(?:"([^"]+)"|'([^']+)')/g)]
+					.map((m) => (m[1] ?? m[2] ?? "").trim())
+					.filter(Boolean);
+				if (names.length === 1) {
+					return collapseLine(`Inspect API "${names[0]}"`, maxChars);
+				}
+				if (names.length > 1) {
+					return collapseLine(`Inspect APIs: ${names.join(", ")}`, maxChars);
+				}
+				return collapseLine("Inspect APIs", maxChars);
+			}
 			const cleanArg = stripOuterQuotes(arg);
 			if (fn === "searchTools") {
 				return collapseLine(cleanArg ? `Search tools for "${cleanArg}"` : "Search available tools", maxChars);
