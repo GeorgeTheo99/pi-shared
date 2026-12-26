@@ -119,6 +119,14 @@ test("pure helpers: mode parsing, tool kind classification, and concise tool tit
 		'codemode: searchTools("databricks genie")',
 	);
 	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api("github");' }),
+		'codemode: api("github")',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await tools.mcp__docs.search({ query: "hooks" });' }),
+		"codemode: mcp__docs.search",
+	);
+	assert.equal(
 		summarizeCodemodeScript('const rows = load("cached_items") ?? [];\nreturn rows.length;'),
 		'const rows = load("cached_items") ?? [];',
 	);
@@ -1483,6 +1491,18 @@ test("pure helpers: human vs raw activity label formatting, path shortening, com
 	assert.equal(
 		formatToolTitle("codemode", { code: 'return searchTools("databricks genie");' }, "/repo", "human"),
 		'Search tools for "databricks genie"',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api("github");' }, "/repo", "human"),
+		'Inspect API "github"',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await api({ query: "latest release" });' }, "/repo", "human"),
+		'Search APIs for "latest release"',
+	);
+	assert.equal(
+		formatToolTitle("codemode", { code: 'return await tools.mcp__docs.search({ query: "hooks" });' }, "/repo", "human"),
+		"Run mcp__docs.search",
 	);
 	assert.equal(
 		formatCodemodeCallTitle("read", '{"path":"/repo/src/index.ts","offset":5,"limit":10}', "/repo", "human"),
