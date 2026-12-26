@@ -16,6 +16,7 @@ export interface CommandStart {
 	label?: string;
 	readiness?: { kind: "tcp" | "http"; port: number; path?: string; timeoutSeconds: number };
 }
+const FINAL_SAVE_ATTEMPTS = 3;
 const LOG_LIMIT = 2 * 1024 * 1024;
 const READ_LIMIT = 64 * 1024;
 function positive(value: number, max: number, name: string): void {
@@ -97,7 +98,8 @@ export class CommandJobRunner {
 		let publishing = Promise.resolve();
 		let stopped = false;
 		const save = () => {
-			publishing = publishing.then(async () => {
+			// One failed save must not poison the saves after it.
+			publishing = publishing.catch(() => undefined).then(async () => {
 				const next = await this.store.update(r.id, this.owner, current => {
 					if (current.cancelRequested) r.cancelRequested = true;
 					return { ...r, updatedAt: Date.now() };
@@ -146,7 +148,9 @@ export class CommandJobRunner {
 			heartbeat = setInterval(() => {
 				if (beatPending) return;
 				beatPending = true;
-				void save().catch(() => { live.failing = "Job state storage failed"; live.handle?.terminate("aborted", live.failing); }).finally(() => { beatPending = false; });
+				// A busy host can miss a beat. The next one retries: never kill a healthy command for its bookkeeping.
+				// If saves keep failing, the lease lapses and readers see the job as lost.
+				void save().catch(() => undefined).finally(() => { beatPending = false; });
 			}, 500);
 			heartbeat.unref();
 			const readinessTask = (async () => {
@@ -184,10 +188,9 @@ export class CommandJobRunner {
 			for (const fd of [stdout, stderr]) if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
 			if (r.readiness === "pending") r.readiness = "failed";
 			r.finishedAt = Date.now();
-			// Recover a rejected publishing chain for one final bounded best effort.
-			await publishing.catch(() => undefined);
-			publishing = Promise.resolve();
-			try { await save(); } catch { /* Existing lease becomes lost; never fabricate durable success. */ }
+			for (let attempt = 0; attempt < FINAL_SAVE_ATTEMPTS; attempt++) {
+				try { await save(); break; } catch { /* Existing lease becomes lost; never fabricate durable success. */ }
+			}
 			this.live.delete(r.id);
 		}
 	}

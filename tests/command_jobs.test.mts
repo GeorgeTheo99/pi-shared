@@ -106,9 +106,54 @@ test("concurrent reservation respects capacity and does not overwrite records", 
 	assert.equal(results.filter(r => r.status === "fulfilled").length, 3);
 	assert.equal(f.store.list().length, 3);
 	const first = f.store.list()[0];
-	await f.store.update(first.id, first.owner, r => ({ ...r, updatedAt: Date.now()-60_000 }));
+	await f.store.update(first.id, first.owner, r => ({ ...r, updatedAt: Date.now() - 301_000 }));
 	assert.equal(f.store.read(first.id)?.status, "lost");
 	assert.equal(f.store.read(first.id)?.cleanup, "unconfirmed");
+});
+
+test("missed saves on a busy host neither kill the command nor lose its result", async t => {
+	const f = fixture(t);
+	const update = f.store.update.bind(f.store);
+	let calls = 0;
+	let failures = 0;
+	// The first save (running) works, then the next three fail, as lock timeouts do; saves then recover.
+	f.store.update = async (...args) => {
+		if (++calls > 1 && failures < 3) { failures++; throw new Error("Timed out waiting for lock"); }
+		return update(...args);
+	};
+	const job = await f.start("setTimeout(()=>process.stdout.write('done'),2600)", { timeoutSeconds: 20 });
+	const r = await f.runner.completion(job.id);
+	assert.equal(failures, 3);
+	assert.equal(r?.status, "succeeded"); assert.equal(r?.exitCode, 0);
+	assert.equal(commandLogs(f.store, job.id, f.cwd, "stdout").text, "done");
+});
+
+test("a failed final save is retried", async t => {
+	const f = fixture(t);
+	const update = f.store.update.bind(f.store);
+	let failed = false;
+	f.store.update = async (id, owner, mutate) => update(id, owner, current => {
+		const next = mutate(current);
+		if (COMMAND_TERMINAL.has(next.status) && !failed) { failed = true; throw new Error("Timed out waiting for lock"); }
+		return next;
+	});
+	const job = await f.start("");
+	assert.equal((await f.runner.completion(job.id))?.status, "succeeded");
+	assert.equal(failed, true);
+});
+
+test("a stalled live owner is not lost for minutes; a dead one is at once", async t => {
+	const f = fixture(t);
+	const job = await f.start("");
+	await f.runner.completion(job.id);
+	const at = (over: Partial<CommandRecord>) => {
+		const file = path.join(f.store.jobDir(job.id), "job.json");
+		fs.writeFileSync(file, JSON.stringify({ ...f.store.read(job.id, false), status: "running", ...over }));
+		return f.store.read(job.id)?.status;
+	};
+	assert.equal(at({ updatedAt: Date.now() - 120_000 }), "running");
+	assert.equal(at({ updatedAt: Date.now() - 301_000 }), "lost");
+	assert.equal(at({ updatedAt: Date.now(), ownerPid: 2 ** 30 }), "lost");
 });
 
 test("shutdown cancels all live jobs and refuses future starts", async t => {

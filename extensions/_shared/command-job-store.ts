@@ -28,6 +28,8 @@ export interface CommandRecord {
 	stdoutOmitted: number;
 	stderrOmitted: number;
 }
+// A dead owner is seen at once by its PID. A live one may only be stalled on a busy host, so give it time to catch up.
+export const STALLED_OWNER_MS = 5 * 60_000;
 export function commandStateDir(): string {
 	return path.resolve(process.env.PI_COMMAND_STATE_DIR || path.join(os.homedir(), ".pi", "command-jobs"));
 }
@@ -51,7 +53,7 @@ export class CommandJobStore {
 			if (!stat.isFile() || stat.size > 65536) throw new Error("Invalid command job record");
 			const r = JSON.parse(fs.readFileSync(file, "utf8")) as CommandRecord;
 			if (r.version !== 1 || r.id !== id || typeof r.owner !== "string" || !Number.isInteger(r.ownerPid) || r.ownerPid <= 0 || typeof r.project !== "string" || !Number.isFinite(r.updatedAt) || !["starting", "running", "canceling", ...COMMAND_TERMINAL].includes(r.status)) throw new Error("Invalid command job record");
-			if (reconcile && !COMMAND_TERMINAL.has(r.status) && (!alive(r.ownerPid) || Date.now() - r.updatedAt > 30_000)) {
+			if (reconcile && !COMMAND_TERMINAL.has(r.status) && (!alive(r.ownerPid) || Date.now() - r.updatedAt > STALLED_OWNER_MS)) {
 				return { ...r, status: "lost", cleanup: "unconfirmed", reason: "Owner absent or lease expired; execution cannot be resumed and descendants may remain" };
 			}
 			return r;
