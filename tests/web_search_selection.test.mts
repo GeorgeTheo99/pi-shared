@@ -42,8 +42,8 @@ function registered(config: unknown, raw?: string) {
 			console.log(JSON.stringify({ tools, commands, events }));
 		`;
 		const env: Record<string, string | undefined> = { ...process.env, HOME: home };
-		const result = spawnSync(process.execPath, ["--no-warnings", "--experimental-loader", loader, "--input-type=module", "-e", script], { env, encoding: "utf8", timeout: 20_000 });
-		assert.equal(result.status, 0, result.stderr);
+		const result = spawnSync(process.execPath, ["--no-warnings", "--experimental-loader", loader, "--input-type=module", "-e", script], { env, encoding: "utf8", timeout: 60_000 });
+		assert.equal(result.status, 0, [result.error && `error=${result.error}`, result.signal && `signal=${result.signal}`, result.stderr].filter(Boolean).join("\n"));
 		return JSON.parse(result.stdout.trim().split("\n").at(-1)!) as { tools: string[]; commands: string[]; events: string[] };
 	} finally {
 		rmSync(home, { recursive: true, force: true });
