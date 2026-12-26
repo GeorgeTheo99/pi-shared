@@ -381,7 +381,7 @@ test("a consumed wake attempt survives reload without repeating or claiming an a
 });
 
 test("multiple pending requests surface as cards with one automatic waking batch", async () => {
-	const pair = await responsePair();
+	const pair = await responsePair({ steer: false });
 	try {
 		await pair.request("First question");
 		await pair.request("Second question");
