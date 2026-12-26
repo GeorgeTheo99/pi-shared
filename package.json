@@ -19,7 +19,7 @@
     "test:self-handoff": "node --no-warnings --test tests/self_handoff.test.mts tests/self_handoff_peer_requests.test.mts tests/self_handoff_model_preservation.test.mts",
     "test:tool-summary": "node --no-warnings --test tests/tool_summary_policy.test.mts tests/tool_summary_json_query.test.mts tests/tool_summary_cache_batching.test.mts && node --no-warnings --experimental-loader ./tests/fixtures/tool_summary_test_loader.mjs --test tests/tool_summary_extension.test.mts",
     "test:panel": "node --no-warnings --experimental-loader ./tests/fixtures/panel_test_loader.mjs --test tests/panel_models.test.mts",
-    "test:subagents": "node --no-warnings --experimental-loader ./tests/fixtures/subagent_test_loader.mjs --test tests/subagent_*.test.mts",
+    "test:subagents": "node --no-warnings --experimental-loader ./tests/fixtures/subagent_test_loader.mjs --test --test-concurrency=2 tests/subagent_*.test.mts",
     "test:antigravity-chat": "node --no-warnings --experimental-loader ./tests/fixtures/integration_bundles_test_loader.mjs --test tests/antigravity_chat.test.mts",
     "test:pi-shared-mcp": "node --no-warnings --test tests/pi_shared_mcp.test.mts",
     "test:freeflow": "node --no-warnings --test tests/freeflow_mcp.test.mts && node --no-warnings --experimental-loader ./tests/fixtures/integration_bundles_test_loader.mjs --test tests/freeflow_sdk.test.mts",
