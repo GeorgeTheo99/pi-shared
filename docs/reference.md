@@ -219,9 +219,12 @@ Contract:
   `pi claude` and standardized Claude family/version shortcuts (`pi fable`, `pi fable52`,
   `pi opus`, `pi opus55`, `pi sonnet`, `pi haiku`, etc.) launch through `pi-claude-bridge` in
   the unified `~/.pi/agent` profile with no `--models` scope restriction, so `/model` can
-  switch mid-session across every configured provider. Known Claude families and their
-  versioned shortcuts fail with an installation hint when the bridge is missing; use
-  `pi -- fable52` to send the word as a prompt. Env sanitization is profile-driven
+  switch mid-session across every configured provider. When Claude isn't set up yet, these
+  shortcuts offer to do it and then launch; without a terminal they stop and point to
+  `pi claude setup`. Setup installs a pinned bridge, signs in to your Claude plan, turns on
+  `--claude-bridge-only` for managed gateway launchers and fetches the current Claude models.
+  It is safe to re-run, and `--keep-gateway-claude` leaves gateway and API Claude models listed.
+  Use `pi -- fable52` to send the word as a prompt. Env sanitization is profile-driven
   (clearing `OPENAI_API_KEY`/`OPENAI_BASE_URL` whenever `auth.json` has ChatGPT OAuth, and
   clearing `ANTHROPIC_*` whenever `--claude-bridge-only` is active or `pi-claude-bridge` is
   loaded without native Anthropic auth) so mid-session `/model` switching stays subscription-safe.
@@ -314,13 +317,8 @@ subscription, and never falls back to Pi's native `anthropic` provider. When
 `pi-claude-bridge` is not loaded — or for the removed `pi anthropic` preset — it fails
 with a bridge setup or routing hint instead of starting Pi with the
 word as a prompt (`pi -- <word>` still sends it literally). The flag is stored in the launcher's generation args, so
-`--launcher-refresh` and `pi-shared update` keep it. Enable it on an existing
-installation by re-rendering with the saved arguments (`--no-claude-bridge-only`
-turns it off):
-
-```bash
-jq -c .generation.args ~/.pi/launcher.json | pi-catalog --args-stdin --claude-bridge-only --cli-out ~/.pi/launcher.json
-```
+`--launcher-refresh` and `pi-shared update` keep it. `pi claude setup` turns it on, and
+`pi claude setup --keep-gateway-claude` turns it off.
 
 It covers only generated routes and models: Pi's built-in `anthropic` provider stays
 reachable through `/model`, `--provider anthropic`, or a saved default while that

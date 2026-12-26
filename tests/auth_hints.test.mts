@@ -31,14 +31,14 @@ test("retired providers do not get a generic login hint", () => {
 	assert.equal(hint, undefined);
 });
 
-test("claude-bridge returns claude auth login and warns against Pi /login", () => {
+test("claude-bridge returns pi claude setup and warns against Pi /login", () => {
 	const hint = formatAuthRecoveryHint({
 		errorMessage: "Authentication failed: not logged in",
 		provider: "claude-bridge",
 		model: "claude-opus-5-5",
 	});
 	assert.ok(hint);
-	assert.match(hint, /claude auth login/);
+	assert.match(hint, /pi claude setup/);
 	assert.match(hint, /not Pi's \/login/i);
 });
 

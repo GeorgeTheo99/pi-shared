@@ -767,8 +767,7 @@ def claude_missing_error(shortcut, profile, env):
     legacy_hint = ""
     if not env.get("PI_CODING_AGENT_DIR") and loads_claude_bridge(legacy):
         legacy_hint = " (the isolated ~/.pi-claude/agent profile was retired so /model can switch across all providers)"
-    return (f"pi {shortcut}: pi-claude-bridge is not installed in {profile}{legacy_hint}. "
-            f"Run: pi claude install npm:pi-claude-bridge@0.11.0")
+    return f"pi {shortcut}: Claude isn't set up in {profile}{legacy_hint}. Run: pi claude setup"
 
 
 def claude_route(config, env=None):
@@ -1645,6 +1644,9 @@ def print_models(config, flags):
         print("\n★ Saved profile default (project/session overrides may differ).")
     if any(row["group"] == "local" for row in rows):
         print("\nLocal = locally hosted inference, possibly on another machine.")
+    if not loads_claude_bridge(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent") and any(
+            "claude" in str(row["model"]) for row in rows):
+        print("\nUse your Claude plan instead of gateway or API billing: pi claude setup")
     print("\nLaunch: pi <alias> · Details: pi models --verbose")
 
 
@@ -1654,6 +1656,7 @@ def main(argv=None):
     # `pi -- <literal>` therefore arrives here as `-- <literal>` and is passed
     # through to the stock CLI verbatim, so aliases never intercept it.
     argv = list(sys.argv[1:] if argv is None else argv)
+    launch_argv = list(argv)
     path = Path(os.environ.get("PI_LAUNCHER_CONFIG", "~/.pi/launcher.json")).expanduser().absolute()
     try:
         if argv[:1] == ["models"]:
@@ -1681,16 +1684,12 @@ def main(argv=None):
                   "       pi <family>[<version>] [Pi options] [prompt...]   (e.g. pi fable, pi fable52, pi opus, pi opus55)\n"
                   "       pi claude --default | pi <family>[<version>] --default\n"
                   "       pi claude --list-models [search]\n"
+                  "       pi claude setup   (install the bridge, sign in; safe to re-run)\n"
                   "       pi claude install|list|remove ...\n"
                   "\n"
                   "Launch Pi through the Claude Code bridge (pi-claude-bridge) in the unified\n"
                   "Pi profile (~/.pi/agent), with /model unrestricted across all configured providers.\n"
-                  "\n"
-                  "First-time setup (requires Claude Code):\n"
-                  "  claude auth login\n"
-                  "  pi claude install npm:pi-claude-bridge@0.11.0\n"
-                  "  pi claude --list-models\n"
-                  "  pi claude")
+                  "The first launch offers to set Claude up.")
             return 0
         if argv[:1] == ["agy"] and argv[1:] in (["--help"], ["-h"]):
             print("Usage: pi agy [model] [Pi options] [prompt...]\n"
@@ -1814,6 +1813,10 @@ def main(argv=None):
                 except (OSError, ValueError, KeyError):
                     claude_is_alias = False
             if not claude_is_alias:
+                if argv[1] == "setup":
+                    from pi_claude_setup import main as claude_setup
+                    return claude_setup(argv[2:], path, executable,
+                                        env.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent", env)
                 if argv[1] in CLAUDE_SUBCOMMANDS or argv[1] in ("-v", "--version"):
                     if argv[1] in ("install", "remove", "uninstall", "config"):
                         _invalidate_claude_bridge_cache(env)
@@ -1876,6 +1879,9 @@ def main(argv=None):
             tier = argv.pop(1)[2:]
         if not utility and not literal and path.exists():
             config = load_config(path)
+        # Claude shortcuts mean the Claude plan. Without its bridge, offer to set it up, then start over.
+        claude_unset = bool(token and CLAUDE_KNOWN_SHORTCUT_RE.fullmatch(token) and tier in (None, "subscription")
+                            and subscription_first(policy) and not loads_claude_bridge(active_profile))
         if token == "agy" and antigravity_nesting_blocked(env):
             raise ValueError("pi agy is disabled inside a nested Pi session (PI_ANTIGRAVITY_NO_NEST=1)")
         if token and config:
@@ -1901,7 +1907,7 @@ def main(argv=None):
                     route = selected["route"]
                     if selected["tier"] == "subscription":
                         shortcut_kind = route["provider"]
-                elif token in table.by_alias or tier:
+                elif (token in table.by_alias or tier) and not claude_unset:
                     raise ValueError(f"No eligible {tier or 'automatic'} route for {token}; see pi models --explain {token}")
         if token and route is None:
             # Positional slash commands are prompts in stock Pi, not interactive commands.
@@ -1920,6 +1926,10 @@ def main(argv=None):
                 raise ValueError(f"No preferred route for {token}; check pi models or use pi {token} --subscription")
             if known_claude:
                 if not loads_claude_bridge(active_profile):
+                    from pi_claude_setup import offer
+                    if claude_unset and offer(token, path, executable, active_profile, env,
+                                              headless=bool(opts & {"-p", "--print", "--mode"})):
+                        os.execve(sys.executable, [sys.executable, str(ROOT / "bin/pi-launch"), *launch_argv], os.environ)
                     raise ValueError(claude_missing_error(token, active_profile, env))
                 if explicit_model:
                     chosen = None

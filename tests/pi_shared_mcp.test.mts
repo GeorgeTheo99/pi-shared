@@ -437,7 +437,7 @@ test("ask_pi_model and the real launcher fail closed without the bridge or agy d
 	execFileSync(launcher, ["--launcher-init-direct"], { env });
 	const ask = (model: string, viaApi = false) => session.askPiModel({ model, prompt: "fixture", viaApi }, { cwd: home, env });
 	for (const alias of ["fable52", "opus55", "sonnet46", "haiku45"]) {
-		await assert.rejects(ask(alias), /pi claude install/);
+		await assert.rejects(ask(alias), /pi claude setup/);
 	}
 	const gemini = "ls99-models/google/gemini-4-carbon";
 	await assert.rejects(ask(gemini), /do not retry with viaApi: true/);

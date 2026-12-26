@@ -1568,7 +1568,7 @@ def test_claude_and_family_shortcuts_run_in_unified_profile_without_models_scope
     (legacy / "settings.json").write_text(json.dumps({"packages": ["npm:pi-claude-bridge@0.11.0"]}))
     for alias in ("claude", "fable", "fable52", "opus55", "sonnet46", "haiku45"):
         missing = launch(machine, alias, "-p", "hi")
-        assert missing.returncode == 1 and "pi claude install" in missing.stderr and ".pi-claude/agent" in missing.stderr
+        assert missing.returncode == 1 and "pi claude setup" in missing.stderr and ".pi-claude/agent" in missing.stderr
     assert invocation(launch(machine, "--", "fable52"))["argv"] == ["--", "fable52"]
 
     # With pi-claude-bridge installed in ~/.pi/agent, routes work without --models scoping.
@@ -1603,6 +1603,131 @@ def test_claude_and_family_shortcuts_run_in_unified_profile_without_models_scope
     # `pi models --direct` includes `claude`.
     listed = json.loads(launch(machine, "models", "--direct", "--json", upstream=False).stdout)
     assert "claude" in [row["alias"] for row in listed["models"]]
+
+
+CLAUDE_CATALOG = {
+    "cloud:claude": {"name": "claude-opus-5.6", "alias": "gw-opus", "provider": "anthropic",
+                     "provider_model_id": "claude-opus-5-6"},
+    "cloud:test": ALIASES["cloud:test"],
+}
+
+
+def install_claude_setup_stub(machine):
+    """Stub Pi that installs a fake bridge (with a fake Claude Code) and refreshes its catalog in RPC mode."""
+    log = machine["home"] / "calls.jsonl"
+    claude = (f"#!{sys.executable}\nimport json, os, sys\n"
+              "flag = os.path.expanduser('~/signed-in')\n"
+              f"open({str(log)!r}, 'a').write(json.dumps(['claude', *sys.argv[1:]]) + '\\n')\n"
+              "if sys.argv[1:] == ['auth', 'login'] and not os.environ.get('REFUSE_LOGIN'): open(flag, 'w').close()\n"
+              "if sys.argv[1:3] == ['auth', 'status']:\n"
+              "    key = 'ANTHROPIC_API_KEY' in os.environ\n"
+              "    plan = os.path.exists(flag)\n"
+              "    print(json.dumps({'loggedIn': key or plan, 'authMethod': 'api_key' if key else 'claude.ai' if plan else 'none'}))\n")
+    upstream = Path(machine["upstream"])
+    upstream.write_text(
+        f"#!{sys.executable}\nimport json, os, sys, time\nfrom pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "agent = Path(os.environ.get('PI_CODING_AGENT_DIR') or Path.home() / '.pi/agent')\n"
+        f"open({str(log)!r}, 'a').write(json.dumps(['pi', *argv]) + '\\n')\n"
+        "if argv[:1] == ['install']:\n"
+        "    root = agent / 'git/github.com/GeorgeTheo99/pi-claude-bridge/node_modules/@anthropic-ai/claude-agent-sdk-test'\n"
+        "    root.mkdir(parents=True, exist_ok=True)\n"
+        f"    (root / 'claude').write_text({claude!r}); (root / 'claude').chmod(0o755)\n"
+        "    (agent / 'settings.json').write_text(json.dumps({'packages': [argv[1]]}))\n"
+        "elif '--mode' in argv:\n"
+        "    (agent / 'models-store.json').write_text(json.dumps({'claude-bridge': {'models': [{'id': 'claude-opus-5-6'}]}}))\n"
+        "    time.sleep(30)\n"
+        "elif '--list-models' in argv:\n"
+        "    print('provider model')\n"
+        "    print('claude-bridge claude-opus-5-6')\n"
+    )
+    upstream.chmod(0o755)
+    machine["aliases"].write_text(json.dumps(CLAUDE_CATALOG))
+    agent = machine["home"] / ".pi/agent"
+    agent.mkdir(parents=True, exist_ok=True)
+    assert render(machine, "--direct-launchers", models_out=agent / "models.json", pi_agent_dir=None).returncode == 0
+    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def launch_in_terminal(machine, *argv, answer, env_extra=None):
+    import pty
+    parent, child = pty.openpty()
+    try:
+        os.write(parent, answer.encode())
+        process = subprocess.Popen([sys.executable, str(LAUNCH), *argv], env={**machine["env"], **(env_extra or {})},
+                                   stdin=child, stdout=child, stderr=child, close_fds=True)
+        os.close(child)
+        output = b""
+        while True:
+            try:
+                chunk = os.read(parent, 65536)
+            except OSError:  # Linux reports EIO when the terminal closes
+                break
+            if not chunk:
+                break
+            output += chunk
+        return process.wait(30), output.decode()
+    finally:
+        os.close(parent)
+
+
+def test_first_claude_launch_sets_everything_up_then_launches(machine):
+    calls = install_claude_setup_stub(machine)
+    routes = lambda: json.loads(machine["config"].read_text())["routes"]
+    assert {"gw-opus", "anthropic", "test"} <= routes().keys()
+    assert "pi claude setup" in launch(machine, "models", upstream=False).stdout
+
+    # Declining, or running without a terminal, changes nothing and never sends the word as a prompt.
+    code, output = launch_in_terminal(machine, "opus", answer="n\n")
+    assert code == 1 and "Set it up now?" in output and "pi claude setup" in output
+    refused = launch(machine, "opus", "-p", "hi")
+    assert refused.returncode == 1 and "pi claude setup" in refused.stderr
+    assert calls() == [] and "gw-opus" in routes()
+
+    # An API key in the shell is not a plan login.
+    code, output = launch_in_terminal(machine, "opus", "hello", answer="\n", env_extra={"ANTHROPIC_API_KEY": "sk-x"})
+    assert code == 0, output
+    from pi_claude_setup import BRIDGE_SOURCE
+    assert calls()[0] == ["pi", "install", BRIDGE_SOURCE]
+    assert ["claude", "auth", "login"] in calls()
+    assert calls()[-1] == ["pi", "--provider", "claude-bridge", "--model", "claude-opus-5-6", "hello"]
+    assert "test" in routes() and not {"gw-opus", "anthropic"} & routes().keys()
+    assert "claude" not in (machine["home"] / ".pi/agent/models.json").read_text()
+    assert "pi claude setup" not in launch(machine, "models", upstream=False).stdout
+
+    # Re-running repeats nothing; the opt-out puts the gateway models back.
+    before = len(calls())
+    again = launch(machine, "claude", "setup")
+    assert again.returncode == 0, again.stderr
+    assert calls()[before:] == [["claude", "auth", "status", "--json"]]
+    assert launch(machine, "claude", "setup", "--keep-gateway-claude").returncode == 0
+    assert "gw-opus" in routes()
+
+
+def test_claude_setup_stops_when_sign_in_does_not_finish(machine):
+    install_claude_setup_stub(machine)
+    code, output = launch_in_terminal(machine, "claude", "setup", answer="", env_extra={"REFUSE_LOGIN": "1"})
+    assert code == 1 and "sign-in did not finish" in output
+    assert "gw-opus" in json.loads(machine["config"].read_text())["routes"]
+
+
+@pytest.mark.parametrize("source,moves", [
+    ("git:github.com/GeorgeTheo99/pi-claude-bridge@old", True),
+    ("npm:pi-claude-bridge@0.13.4", False),
+    ("../../src/pi-claude-bridge", False),
+])
+def test_claude_setup_updates_only_its_own_bridge_pin(machine, source, moves):
+    calls = install_claude_setup_stub(machine)
+    agent = machine["home"] / ".pi/agent"
+    subprocess.run([machine["upstream"], "install", "x"], env=machine["env"], check=True)
+    (machine["home"] / "signed-in").touch()
+    bin_dir = machine["home"] / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").symlink_to(next(agent.glob("git/**/claude")))
+    (agent / "settings.json").write_text(json.dumps({"packages": [source]}))
+    result = launch(machine, "claude", "setup", env_extra={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert result.returncode == 0, result.stderr
+    assert (len([c for c in calls() if c[:2] == ["pi", "install"]]) == 2) is moves
 
 
 def test_profile_driven_env_sanitization_is_symmetric_across_entry_points(machine, tmp_path):

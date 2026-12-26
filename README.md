@@ -329,7 +329,7 @@ to its own line instead and otherwise matches Pi's footer.
 
 When a settled model turn fails with an expired token, 401 authentication
 rejection, or missing credential, pi-shared displays a path-specific
-re-authentication command (`/login openai`, `claude auth login`, `agy login`,
+re-authentication command (`/login openai`, `pi claude setup`, `agy login`,
 `model-gateway chatgpt login`, or `model-gateway admin`) below the error without
 adding noise to the conversation history.
 [Covered paths](extensions/auth-hints/README.md).

@@ -158,7 +158,7 @@ export function formatAuthRecoveryHint(ctx: AuthHintContext): string | undefined
 	if (provider === "claude-bridge") {
 		return [
 			"How to re-authenticate (Claude Code subscription via claude-bridge):",
-			"  claude auth login",
+			"  pi claude setup",
 			"(Run in a terminal; claude-bridge uses Claude Code's login, not Pi's /login.)",
 		].join("\n");
 	}
@@ -174,7 +174,7 @@ export function formatAuthRecoveryHint(ctx: AuthHintContext): string | undefined
 		return [
 			"How to re-authenticate (Pi direct Anthropic):",
 			`  ${loginCommand("anthropic", surface)}`,
-			"(Or set ANTHROPIC_API_KEY. For Claude subscription quota via claude-bridge, run `claude auth login` in a terminal instead.)",
+			"(Or set ANTHROPIC_API_KEY. For Claude subscription quota via claude-bridge, run `pi claude setup` in a terminal instead.)",
 		].join("\n");
 	}
 
