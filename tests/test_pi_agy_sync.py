@@ -79,10 +79,12 @@ def test_real_agents_md_rule_fits_and_keeps_preferences_only():
     )
     for kept in ("Always use Peekaboo", "| Need | Tool | Boundary |", "Never print a credential",
                  "check `git status --short`", "Always confirm before destructive",
+                 "Stricter project rules win", "never inherits a parent's approval", "verify the live revision",
                  "Simplicity & surgical changes", "native query language",
                  "Skill cross-loading", "`search_web` (built-in)", "`pi_app` (`inspect`)", "`pi_app` (`test`)"):
         assert kept in rule, kept
     for omitted in ("Standing authorization", "pre-approved", "## Response Style", "Default to action",
+                    "without another question", "including production",
                     "agy:omit", "start_goal", "update_goal", "update_steps", "/self-handoff", "`work_plan`",
                     "subagent_run", "panel_select", "wait_for_condition", "wait_for_jobs",
                     "web_search", "deep_research", "`app_inspect`", "`app_test`"):
