@@ -36,6 +36,12 @@ when Pi settles, the goal pauses until `/goal resume`.
 - During a fresh `/self-handoff` child's orientation turn, goal changes and
   continuation are held until the user sends an explicit message.
 
+A goal extends the work across turns, not the agent's permissions. The prompt
+directs the agent to block before an action that needs approval and to verify
+the requested outcome before reporting completion. A queued deployment is
+not evidence that the intended revision is live. These instructions are not
+an access-control mechanism; retain independent deployment gates.
+
 ## Limits
 
 Goals run only inside a live Pi session with usable model access. This is not a

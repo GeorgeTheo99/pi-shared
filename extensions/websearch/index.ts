@@ -96,14 +96,10 @@ const webSearch = defineTool({
 	name: "web_search",
 	label: "Web Search",
 	description:
-		"Search the web via the configured local-search MCP broker. The broker owns provider selection and policy (Brave or Parallel in the standalone service). Use this for ANY question about current events, news, facts, people, places, or any topic that requires up-to-date information. Returns ranked results with titles, URLs, and snippets.",
+		"Look up current information via the configured search broker. Returns ranked titles, URLs and snippets.",
 	promptSnippet: "web_search for quick web lookups via the local-search MCP broker",
 	promptGuidelines: [
-		"Use web_search for quick facts, current information, or single-page lookups. Use web_fetch to read a specific URL found via web_search.",
-		"Keep web_search's query to a few keywords and put the goal in objective (what you need and why, plus any source or date preference); goal-aware providers rank and excerpt results against it.",
-		"Do NOT use web_search for deep multi-source research — use deep_research instead.",
-		"Do NOT make 3+ sequential web_search + web_fetch calls for the same topic — use deep_research once instead.",
-		"For low-risk, reversible local actions, treat strong web_search results as execution hints: try the most plausible fix quickly, verify it directly, and escalate to deep_research only if that path fails.",
+		"Use web_search for quick facts. For multi-source work or 3+ lookups on one topic, use deep_research. Verify suggestions before relying on them.",
 	],
 	parameters: Type.Object({
 		query: Type.String({ description: "Search query: a few keywords" }),
@@ -170,12 +166,10 @@ const webFetch = defineTool({
 	name: "web_fetch",
 	label: "Web Fetch",
 	description:
-		"Fetch a URL via the local-search MCP broker and return its text content. Use this to read the full content of a web page found via web_search, or any URL the user provides.",
+		"Read a known public URL as text via the configured search broker.",
 	promptSnippet: "web_fetch to retrieve full page content through the local-search MCP broker",
 	promptGuidelines: [
-		"Use web_fetch to read a specific URL's content — typically a URL found via web_search.",
-		"Do NOT use web_fetch for research questions — use web_search or deep_research instead.",
-		"If web_fetch fails, looks incomplete, or the page needs JavaScript, use browser_fetch when available; use browser_fetch directly for sensitive URLs because web_fetch may fall back to third-party fetchers.",
+		"For sensitive public URLs use browser_fetch directly: web_fetch may use third-party fetchers. Also try browser_fetch for incomplete or JavaScript pages.",
 	],
 	parameters: Type.Object({
 		url: Type.String({ description: "URL to fetch" }),

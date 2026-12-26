@@ -73,7 +73,7 @@ async function loadGoalExtension(label: string) {
 async function startGoal(harness: ReturnType<typeof makeHarness>) {
   const tool = harness.tools.get("start_goal");
   assert.ok(tool, "start_goal should be registered");
-  await tool.execute(
+  const result = await tool.execute(
     "start",
     { objective: "Verify abort behavior", maxTurns: 5 },
     new AbortController().signal,
@@ -82,6 +82,7 @@ async function startGoal(harness: ReturnType<typeof makeHarness>) {
   );
   harness.sent.length = 0;
   harness.notifications.length = 0;
+  return result as { content: Array<{ text: string }> };
 }
 
 test("latestAssistantMessage returns the newest assistant turn", () => {
@@ -230,6 +231,52 @@ test("a normal productive turn still consumes budget and queues continuation", a
   assert.equal(harness.sent.length, 1);
   assert.equal(harness.sent[0]?.message.customType, "goal-autopilot");
   assert.deepEqual(harness.sent[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+});
+
+test("goal start, normal continuation and stall recovery preserve the same approval and verification boundary", async () => {
+  const harness = makeHarness();
+  (await loadGoalExtension("delivery"))(harness.pi as any);
+  const start = await startGoal(harness);
+  const prompts = [start.content[0].text];
+  const end = harness.handlers.get("agent_end")!;
+  for (const content of [
+    [{ type: "toolCall", name: "command_start" }],
+    [],
+    [{ type: "text", text: "Next step: deploy. ".repeat(16) }],
+  ]) {
+    await end({ messages: [{ role: "assistant", stopReason: "stop", content }] }, harness.ctx);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const next = harness.sent.shift();
+    assert.ok(next);
+    assert.equal(next.message.customType, "goal-autopilot");
+    prompts.push(next.message.content);
+  }
+  for (const prompt of prompts) {
+    assert.match(prompt, /goal grants no additional permissions/i);
+    assert.match(prompt, /blocked.*before/i);
+    assert.match(prompt, /verify.*live/i);
+    assert.doesNotMatch(prompt, /redeploying after a fix|only after attempting|banned end-of-turn/i);
+  }
+  assert.equal(latestGoalState(harness.branch).status, "active");
+  // Two consecutive stall retries are enough; a third must not loop or claim success.
+  await end({ messages: [{ role: "assistant", stopReason: "stop", content: [] }] }, harness.ctx);
+  assert.equal(latestGoalState(harness.branch).status, "blocked");
+  assert.deepEqual(harness.sent.map(s => s.message.customType), ["goal"]);
+});
+
+test("a required approval can block immediately without retrying the gated operation", async () => {
+  const harness = makeHarness();
+  (await loadGoalExtension("approval"))(harness.pi as any);
+  await startGoal(harness);
+  const result = await harness.tools.get("update_goal")!.execute("stop", {
+    status: "blocked", note: "Approve the production migration before it runs.",
+  }, undefined, undefined, harness.ctx);
+  assert.equal((result as { terminate: boolean }).terminate, true);
+  assert.equal(latestGoalState(harness.branch).status, "blocked");
+  await harness.handlers.get("agent_end")!({ messages: [] }, harness.ctx);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(harness.sent.map(s => s.message.customType), ["goal"]);
+  assert.match(harness.sent[0].message.content, /Approve the production migration/);
 });
 
 test("self-handoff orientation remains gated before abort handling and budget accounting", async () => {

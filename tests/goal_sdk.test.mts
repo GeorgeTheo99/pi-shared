@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -25,7 +25,7 @@ function goalState(session: any) {
   return session.sessionManager.getBranch().findLast((entry: any) => entry.type === "custom" && entry.customType === "pi-goal-state")?.data;
 }
 
-async function fixture(run: (session: any) => Promise<void>) {
+async function fixture(run: (session: any) => Promise<void>, ownerPolicy?: string) {
   const dir = mkdtempSync(join(tmpdir(), "pi-goal-sdk-"));
   const fetch = globalThis.fetch;
   let networkAttempts = 0;
@@ -33,8 +33,10 @@ async function fixture(run: (session: any) => Promise<void>) {
   globalThis.fetch = async () => { networkAttempts++; throw new Error("Network forbidden in goal fixture"); };
   try {
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+    copyFileSync(resolve("AGENTS.md"), join(dir, "AGENTS.md"));
+    if (ownerPolicy) writeFileSync(join(dir, "APPEND_SYSTEM.md"), ownerPolicy);
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager,
-      noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+      noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
       additionalExtensionPaths: [resolve("extensions/goal/index.ts")] });
     await loader.reload();
     assert.deepEqual(loader.getExtensions().errors, []);
@@ -44,7 +46,7 @@ async function fixture(run: (session: any) => Promise<void>) {
     assert(model);
     await runtime.setRuntimeApiKey("openai", "local-fixture-not-a-real-key");
     ({ session } = await createAgentSession({ cwd: dir, agentDir: dir, modelRuntime: runtime, model,
-      resourceLoader: loader, settingsManager, sessionManager: SessionManager.inMemory(dir), tools: [] }));
+      resourceLoader: loader, settingsManager, sessionManager: SessionManager.inMemory(dir) }));
     const errors: unknown[] = [];
     await session.bindExtensions({ onError: (error: unknown) => errors.push(error) });
     await session.extensionRunner.getToolDefinition("start_goal").execute("start", {
@@ -63,6 +65,24 @@ async function fixture(run: (session: any) => Promise<void>) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("real SDK: shared prompt defaults to confirmation; owner scope is separate", async () => {
+  const optIn = "Owner scope: only the reversible fixture rollout.";
+  for (const policy of [undefined, optIn]) {
+    await fixture(async session => {
+      const prompt = session.extensionRunner.createContext().getSystemPrompt();
+      assert.equal(prompt.includes(optIn), Boolean(policy));
+      assert.ok(session.getActiveToolNames().includes("start_goal"));
+      assert.match(prompt, /Use start_goal only/);
+      assert.doesNotMatch(prompt, /Log only meaningful changes/);
+      assert.match(prompt, /confirm.*externally visible/i);
+      assert.match(prompt, /standing approval/i);
+      assert.match(prompt, /destructive, irreversible.*high-impact/i);
+      assert.match(prompt, /verify.*live revision/i);
+      assert.doesNotMatch(prompt, /redeploying after a fix|Banned end-of-turn/);
+    }, policy);
+  }
+});
 
 test("real SDK: goal continuation stops after the final budget-summary turn", { timeout: 15000 }, async () => {
   await fixture(async session => {
