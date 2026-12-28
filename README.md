@@ -452,6 +452,8 @@ With a [pi-jobs](https://github.com/GeorgeTheo99/pi-jobs) server configured, use
 `jobs_create`, `jobs_update` and `jobs_run` to manage scheduled or on-demand work. Inspect
 Inbox decisions with `jobs_items`, diagnose a run with `jobs_activity`, and use `jobs_sessions`
 to open or resume Pi. An item handoff reserves work for Pi; a management session does not.
+Manager asks once per operation in plain language. A combined run lists the affected
+items and spells out checks, branch pushes and the separate release decision.
 
 With pi-jobs 0.42.0 or later, export job definitions with `jobs_export`, preview a group
 edit or import with `jobs_bulk`, then confirm the reviewed revision with `jobs_apply`.

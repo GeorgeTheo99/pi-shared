@@ -144,10 +144,16 @@ for its main checkout.
   nothing unless `PI_JOBS_AUTO_APPROVE=1` declares their prompt trusted. `jobs_ship` always asks
   the user in an interactive session, and is refused without one, auto-approve or not: a ship may
   not be undoable. All new management writes, including session actions, likewise require an
-  interactive confirmation even with auto-approve. Confirmations stay dialog-sized (at most
-  12 lines, 800 characters per page): `jobs_update`
-  lists only the fields it changes, and instructions and release instructions appear as a one-line
-  excerpt with their size; the full text is saved and shown by `jobs_list`.
+  interactive confirmation even with auto-approve. Job Manager shows one scrollable confirmation
+  per action, not pages of tool arguments. Item decisions show job names, item subjects and
+  links, the consequence of accepting, and the actual instructions. Combining work can push
+  a working branch but never releases automatically. If the selection or push policy changes
+  while you decide, review again. Job changes use named fields and before/after values.
+  Manager refuses an unverified release preview and oversized decisions rather than
+  dropping the end. In a terminal, a long selection uses pages of at most 12 lines and
+  800 characters. Only the last page approves the action. `jobs_update`
+  lists only the fields it changes. In terminal job dialogs long instructions appear as a
+  one-line excerpt with their size; the full text is saved and shown by `jobs_list`.
 - **Not offered inside runs:** nothing is registered inside a pi-jobs run (`PI_JOBS_RUN_ID` set).
   This keeps scheduled agents from reaching for these tools; it is not a sandbox, since an
   unsandboxed agent runs as the owner and could read a token file.
