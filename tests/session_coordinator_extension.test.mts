@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { withInterprocessLock } from "../extensions/_shared/file-lock.ts";
+import { BIND_PEER_REPLY, type PeerReply, type PeerReplyBinding } from "../extensions/_shared/peer-reply-bridge.ts";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
@@ -95,7 +98,9 @@ function createHarness(
 		},
 	};
 	const { sessionFile, persistMessage } = options;
+	const events = new EventEmitter();
 	const pi = {
+		events,
 		on(event: string, handler: (event: any, ctx: any) => Promise<void> | void) {
 			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 		},
@@ -145,6 +150,7 @@ function createHarness(
 	}
 	return {
 		handlers,
+		events,
 		tools,
 		commands,
 		messageRenderers,
@@ -284,6 +290,89 @@ test("busy peers receive requests and correlated replies by steering, without a 
 	} finally { await pair.close(); }
 });
 
+test("the hosted reply channel only answers surfaced requests on the bound active session branch", async () => {
+	const pair = await responsePair();
+	const { sender, recipient, senderPeer, recipientPeer } = pair;
+	const wrong = createHarness();
+	await emit(wrong, "session_start");
+	try {
+		const foreign: PeerReplyBinding = { sessionId: senderPeer.sessionId };
+		recipient.events.emit(BIND_PEER_REPLY, foreign);
+		assert.equal(foreign.reply, undefined);
+		const binding: PeerReplyBinding = { sessionId: recipientPeer.sessionId };
+		recipient.events.emit(BIND_PEER_REPLY, binding);
+		const reply = (answer: PeerReply) => binding.reply!(answer, () => {});
+		const id = (await pair.request()).details.message.id;
+		const answer = { inReplyTo: id, message: "No shared edits." };
+		await waitUntil(() => steers(recipient, id).length === 1);
+		Object.assign(recipient.ctx, { model: { provider: "antigravity" } });
+		await assert.rejects(reply(answer), /active Pi session branch/, "not yet surfaced");
+		await recipient.consumeSteering();
+		const controller = new AbortController();
+		Object.assign(recipient.ctx, { signal: controller.signal });
+		const aborted = reply(answer);
+		controller.abort();
+		Object.assign(recipient.ctx, { signal: undefined });
+		await assert.rejects(aborted, /active Pi session branch/, "a cancelled prompt cannot publish after its first await");
+		const branch = recipient.ctx.sessionManager.getBranch;
+		recipient.ctx.sessionManager.getBranch = () => [];
+		await assert.rejects(reply(answer), /active Pi session branch/);
+		recipient.ctx.sessionManager.getBranch = branch;
+		Object.assign(recipient.ctx, { model: { provider: "other" } });
+		await assert.rejects(reply(answer), /active Pi session branch/);
+		Object.assign(recipient.ctx, { model: { provider: "antigravity" } });
+		recipient.setIdle(true);
+		await assert.rejects(reply(answer), /active Pi session branch/);
+		recipient.setIdle(false);
+		const other = state.listAllActivePeers().find((peer) => peer.sessionId === wrong.ctx.sessionManager.getSessionId())!;
+		await assert.rejects(reply({ ...answer, target: other.runtimeId }), /exact Pi session that sent/);
+		const notice = await sender.tools.get("peer_send").execute("notice", {
+			target: recipientPeer.runtimeId, priority: true, message: "One way.",
+		}, undefined, undefined, sender.ctx);
+		const noticeId = notice.details.message.id;
+		await waitUntil(() => state.readOutgoingMessageStatuses(senderPeer.sessionId, noticeId)[0]?.effectiveStatus === "surfaced");
+		await assert.rejects(reply({ ...answer, inReplyTo: noticeId }), /active Pi session branch/);
+		assert.equal(state.readOutgoingMessageStatuses(senderPeer.sessionId, id)[0].responseStatus, "pending");
+		assert.equal(state.readOutgoingMessageStatuses(recipientPeer.sessionId).length, 0);
+		assert.match(await reply(answer), /PEER REPLY QUEUED/);
+		await assert.rejects(recipient.tools.get("peer_send").execute("duplicate", {
+			target: senderPeer.runtimeId, ...answer,
+		}, undefined, undefined, recipient.ctx), /already consumed/);
+		assert.equal(state.readOutgoingMessageStatuses(recipientPeer.sessionId).length, 1);
+		await emit(recipient, "session_shutdown");
+		await assert.rejects(reply(answer), /active Pi session branch/);
+	} finally {
+		await emit(wrong, "session_shutdown");
+		await pair.close();
+	}
+});
+
+test("host shutdown while the reply waits for the inbox lock cancels publication and drains it", async () => {
+	const pair = await responsePair();
+	const { recipient, sender, recipientPeer, senderPeer } = pair;
+	try {
+		const id = (await pair.request()).details.message.id;
+		await waitUntil(() => steers(recipient, id).length === 1);
+		await recipient.consumeSteering();
+		Object.assign(recipient.ctx, { model: { provider: "antigravity" } });
+		const binding: PeerReplyBinding = { sessionId: recipientPeer.sessionId };
+		recipient.events.emit(BIND_PEER_REPLY, binding);
+		const status = () => state.readOutgoingMessageStatuses(senderPeer.sessionId, id)[0]?.responseStatus;
+		const inbox = state.inboxDir(senderPeer.roomId, senderPeer.runtimeId);
+		let attempt!: Promise<void>, shutdown!: Promise<void>;
+		await withInterprocessLock(inbox + ".lock", async () => {
+			attempt = assert.rejects(binding.reply!({ inReplyTo: id, message: "Cancelled" }, () => {}), /active Pi session branch/);
+			await waitUntil(() => status() === "unanswered"); // claimed, but cannot enqueue yet
+			shutdown = emit(recipient, "session_shutdown");
+		});
+		await Promise.all([attempt, shutdown]);
+		assert.equal(status(), "unanswered");
+		assert.equal(state.readOutgoingMessageStatuses(recipientPeer.sessionId).length, 0);
+		assert.equal(state.readInbox(senderPeer.roomId, senderPeer.runtimeId).length, 0);
+		assert.equal(sender.entries.some((e) => e.details?.inReplyTo === id), false);
+	} finally { await pair.close(); }
+});
+
 test("a dropped steer falls back to idle delivery, and an unanswered steered request gets one idle wake", async () => {
 	const pair = await responsePair();
 	try {
@@ -308,8 +397,10 @@ test("a dropped steer falls back to idle delivery, and an unanswered steered req
 	} finally { await pair.close(); }
 });
 
-const busyDeliveryCases: Array<[string, { requestResponse: boolean; compacting?: boolean; orientation?: "invalid" | "pending"; steer?: boolean }]> = [
+const busyDeliveryCases: Array<[string, { requestResponse: boolean; priority?: boolean; compacting?: boolean; orientation?: "invalid" | "pending"; steer?: boolean }]> = [
 	["notifications wait for idle", { requestResponse: false }],
+	["priority notices wait through handoff orientation", { requestResponse: false, priority: true, orientation: "pending" }],
+	["priority notices wait through a run-less compaction", { requestResponse: false, priority: true, compacting: true }],
 	["a run-less compaction is not steered", { requestResponse: true, compacting: true }],
 	["a self-handoff orientation turn is not steered", { requestResponse: true, orientation: "pending" }],
 	["an unreadable self-handoff orientation state fails closed", { requestResponse: true, orientation: "invalid" }],
@@ -340,7 +431,7 @@ for (const [name, options] of busyDeliveryCases) {
 		try {
 			const target = state.listAllActivePeers().find((peer) => peer.sessionId === recipient.ctx.sessionManager.getSessionId())!;
 			const sent = await sender.tools.get("peer_send").execute("send", {
-				target: target.runtimeId, message: "Question?", requestResponse: options.requestResponse || undefined,
+				target: target.runtimeId, message: "Question?", requestResponse: options.requestResponse || undefined, priority: options.priority,
 			}, undefined, undefined, sender.ctx);
 			const messageId = sent.details.message.id;
 			await waitUntil(() => state.readOutgoingMessageStatuses(sender.ctx.sessionManager.getSessionId(), messageId)[0]?.effectiveStatus === "delivered");
@@ -709,6 +800,18 @@ test("throwing shutdown widget cleanup still withdraws presence and drains the b
 		assert.equal(state.listAllActivePeers().some((peer) => peer.runtimeId === pair.recipientPeer.runtimeId), false);
 		assert.equal(state.readInbox(pair.recipientPeer.roomId, pair.recipientPeer.runtimeId).length, 0);
 		assert.ok(state.readSessionReceipts(pair.recipientPeer.sessionId).some((receipt) => receipt.envelope.id === result.details.message.id));
+	} finally { await pair.close(); }
+});
+
+test("priority delivery is explicit, never inferred from a notification or downgraded for an unsupported peer", async () => {
+	const pair = await responsePair({ steer: false });
+	try {
+		assert.equal(pair.recipientPeer.priorityVersion, undefined);
+		await assert.rejects(pair.sender.tools.get("peer_send").execute("urgent", {
+			target: pair.recipientPeer.runtimeId, message: "Release ready.", priority: true,
+		}, undefined, undefined, pair.sender.ctx), /does not support priority/);
+		assert.equal(state.readOutgoingMessageStatuses(pair.senderPeer.sessionId).length, 0);
+		assert.equal(inboundPeerDisplay({ content: "Priority notification: release ready.", details: {} }).priority, false);
 	} finally { await pair.close(); }
 });
 

@@ -193,11 +193,11 @@ export async function withInterprocessLock<T>(
 	}
 }
 
-export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-	await atomicWriteText(filePath, `${JSON.stringify(data, null, 2)}\n`);
+export async function atomicWriteJson(filePath: string, data: unknown, beforeCommit?: () => void): Promise<void> {
+	await atomicWriteText(filePath, `${JSON.stringify(data, null, 2)}\n`, beforeCommit);
 }
 
-export async function atomicWriteText(filePath: string, text: string): Promise<void> {
+export async function atomicWriteText(filePath: string, text: string, beforeCommit?: () => void): Promise<void> {
 	await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
 	const tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
 	try {
@@ -205,6 +205,9 @@ export async function atomicWriteText(filePath: string, text: string): Promise<v
 			encoding: "utf8",
 			mode: 0o600,
 		});
+		// A caller with revocable authority can fail closed after any lock or
+		// temporary-file wait, immediately before the atomic publication.
+		beforeCommit?.();
 		await fs.promises.rename(tmpPath, filePath);
 	} finally {
 		await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);

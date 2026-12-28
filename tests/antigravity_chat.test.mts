@@ -571,9 +571,9 @@ test("project MCP: value resolution and server conversion match Pi's mcp.json ru
 test("pi-session MCP server prefers pi-shared-mcp --profile=session, falls back to mcp-server.mjs, and merges project servers", (t) => {
 	const fx = createProjectMcpFixture(t);
 	const sharedServer = path.join(fx.root, "server.mjs");
-	const env = { PI_MEMORY_DIR: "/mem", PI_SESSION_COORDINATOR_DIR: "/coord", UNRELATED: "x" };
+	const env = { PI_MEMORY_DIR: "/mem", PI_SESSION_COORDINATOR_DIR: "/coord", PI_SHARED_MCP_PEER_REPLY: "untrusted", UNRELATED: "x" };
 
-	const fallback = buildPiSessionMcpServer({ cwd: fx.repo, sessionId: "pi-1", env, sharedServerPath: sharedServer });
+	const fallback = buildPiSessionMcpServer({ cwd: fx.repo, sessionId: "pi-1", env, sharedServerPath: sharedServer, peerReplyChannel: "not-for-legacy" });
 	assert.equal(fallback.name, "pi-session");
 	assert.equal(fallback.command, process.execPath);
 	assert.deepEqual(fallback.args, ["--no-warnings", mcpServerPath]);
@@ -586,7 +586,7 @@ test("pi-session MCP server prefers pi-shared-mcp --profile=session, falls back 
 	]);
 
 	fs.writeFileSync(sharedServer, "");
-	const shared = buildPiSessionMcpServer({ cwd: fx.repo, sessionFile: "/s.jsonl", sessionName: "Fix login", env: {}, sharedServerPath: sharedServer });
+	const shared = buildPiSessionMcpServer({ cwd: fx.repo, sessionFile: "/s.jsonl", sessionName: "Fix login", env: { PI_SHARED_MCP_PEER_REPLY: "untrusted" }, sharedServerPath: sharedServer });
 	assert.deepEqual(shared.args, ["--no-warnings", sharedServer, "--profile=session"]);
 	assert.deepEqual(shared.env, [
 		{ name: "PI_ANTIGRAVITY_CWD", value: fx.repo },
@@ -598,9 +598,12 @@ test("pi-session MCP server prefers pi-shared-mcp --profile=session, falls back 
 	const merged = buildAntigravityMcpServers({
 		cwd: fx.repo,
 		env: fx.env,
+		peerReplyChannel: "pi-session-only",
 		sharedServerPath: sharedServer,
 		project: { agentDir: fx.agentDir, pluginMcpPath: fx.pluginMcpPath, trustPath: fx.trustPath, homeDir: fx.home, projectTrusted: true },
 	});
+	assert.equal(JSON.stringify(merged.servers[0]).includes("pi-session-only"), true);
+	assert.equal(JSON.stringify(merged.servers.slice(1)).includes("pi-session-only"), false);
 	assert.deepEqual(merged.servers.map((server) => server.name), ["pi-session", "vercel", "stripe", "xcode", "repo-tool", "repo-http"]);
 	assert.deepEqual(merged.skipped.map((line) => line.split(":")[0]), ["ghost", "pi-session", "pi-shared"]);
 });

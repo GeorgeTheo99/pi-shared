@@ -578,6 +578,66 @@ process.stdin.on("end", () => {
 	assert.ok(agyCalls.every((call) => call.noNest === "1" && call.argv.includes("--disable-slash-commands") && call.argv.includes("--settings")));
 });
 
+test("pi-session authenticates the private reply channel and never degrades a rejected reply to a notification", needsSdk, async (t) => {
+	const { openPeerReplyBridge, sendHostPeerReply } = await import("../extensions/_shared/peer-reply-bridge.ts");
+	const accepted: string[] = [];
+	const bridge = await openPeerReplyBridge(async ({ inReplyTo }) => {
+		accepted.push(inReplyTo);
+		return "PEER REPLY QUEUED";
+	});
+	t.after(() => bridge.close());
+	const { path: socketPath } = JSON.parse(bridge.channel);
+	const inReplyTo = crypto.randomUUID();
+	const answer = { action: "send", inReplyTo, message: "Ready." };
+	const env = { PI_SESSION_ID: "cannot-grant-reply-authority", PI_SHARED_MCP_PEER_REPLY: bridge.channel };
+	const all = startServer(t, { profile: "all", env });
+	const generic = await all.call("pi_peers", answer);
+	assert.equal(generic.isError, true);
+	assert.equal(await all.close(), 0);
+	const hosted = startServer(t, { profile: "session", env });
+	for (const bad of [{ requestResponse: true }, { requestAcknowledgment: true }, { priority: true },
+		{ inReplyTo: "" }, { target: null }, { target: "  " }]) {
+		const result = await hosted.call("pi_peers", { ...answer, ...bad });
+		assert.equal(result.isError, true);
+	}
+	const forged = JSON.stringify({ path: socketPath, nonce: crypto.randomUUID() });
+	await assert.rejects(sendHostPeerReply(forged, answer), /channel unavailable/);
+	assert.equal(accepted.length, 0);
+	const result = await hosted.call("pi_peers", answer);
+	assert.match(text(result), /PEER REPLY QUEUED/);
+	assert.deepEqual(accepted, [inReplyTo]);
+	bridge.close();
+	const closed = await hosted.call("pi_peers", answer);
+	assert.equal(closed.isError, true);
+	assert.match(text(closed), /outcome uncertain/);
+	assert.ok(!JSON.stringify(hosted.messages).includes(socketPath));
+	assert.equal(await hosted.close(), 0);
+	if (process.platform !== "win32") assert.equal(fs.existsSync(path.dirname(socketPath)), false);
+});
+
+test("MCP cancellation revokes a connected host reply before publication", { timeout: 10000 }, async (t) => {
+	const { openPeerReplyBridge } = await import("../extensions/_shared/peer-reply-bridge.ts");
+	const connected = Promise.withResolvers<AbortSignal>();
+	const revoked = Promise.withResolvers<void>();
+	const bridge = await openPeerReplyBridge(async (_args, signal) => {
+		connected.resolve(signal);
+		signal.addEventListener("abort", () => revoked.resolve(), { once: true });
+		await revoked.promise;
+		signal.throwIfAborted();
+		return "Should not publish";
+	});
+	t.after(() => bridge.close());
+	const server = startServer(t, { profile: "session", env: { PI_SHARED_MCP_PEER_REPLY: bridge.channel } });
+	const result = server.call("pi_peers", { action: "send", message: "Cancelled", inReplyTo: crypto.randomUUID() });
+	const signal = await connected.promise;
+	assert.equal(signal.aborted, false);
+	server.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } }) + "\n");
+	assert.equal((await result).isError, true);
+	await revoked.promise;
+	assert.equal(signal.aborted, true);
+	assert.equal(await server.close(), 0);
+});
+
 test("pi_peers lists peers, sends bounded notifications and fails closed for replies, responses and acks", needsSdk, async (t) => {
 	const state: any = await import("../extensions/_shared/coordinator-state.ts");
 	const repo = state.discoverRepository(project);
@@ -586,7 +646,7 @@ test("pi_peers lists peers, sends bounded notifications and fails closed for rep
 	await state.writePresence({
 		version: 1, roomId: repo.roomId, runtimeId: peerRuntime, pid: process.pid, sessionId: "peer-session-1", sessionName: "Peer One",
 		cwd: project, worktreeRoot: repo.worktreeRoot, activity: "idle", status: "Reviewing", startedAt: now, heartbeatAt: now,
-		leaseExpiresAt: now + 60_000, capabilities: ["messages"], protocolVersion: 2, requestResponseVersion: 1, autoWakeVersion: 1,
+		leaseExpiresAt: now + 60_000, capabilities: ["messages"], protocolVersion: 2, requestResponseVersion: 1, autoWakeVersion: 1, priorityVersion: 1,
 	});
 	t.after(() => state.removeRuntimeState(repo.roomId, peerRuntime).catch(() => undefined));
 
@@ -628,8 +688,12 @@ test("pi_peers lists peers, sends bounded notifications and fails closed for rep
 	assert.equal(missing.isError, true);
 	assert.equal(state.readInbox(repo.roomId, peerRuntime).length, 1, "rejected sends never enqueue");
 
+	const priority = await tools.callTool("pi_peers", { action: "send", target: peerRuntime, message: "Baseline ready.", priority: true });
+	assert.match(text(priority), /Priority notification/);
+	assert.ok(state.readInbox(repo.roomId, peerRuntime).some((item: any) => item.envelope.priority === true));
+
 	// The same 5-per-minute send rate limit as the session-coordinator extension.
-	for (let i = 0; i < 4; i++) {
+	for (let i = 0; i < 3; i++) {
 		assert.equal((await tools.callTool("pi_peers", { action: "send", target: peerRuntime, message: `n${i}` })).isError, undefined);
 	}
 	const limited = await tools.callTool("pi_peers", { action: "send", target: peerRuntime, message: "one too many" });

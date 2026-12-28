@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { AcpClient } from "../extensions/antigravity-chat/acp-client.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import antigravity from "../extensions/antigravity-chat/index.ts";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -31,7 +34,8 @@ function completion(model: any, content: any[]) {
 
 async function fixture(run: (f: { makeSession: (before?: ExtensionFactory[], ephemeral?: boolean) => Promise<any>; stats: { work: number } }) => Promise<void>, env: Record<string, string> = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-coordinator-sdk-"));
-	const variables = ["PI_SESSION_COORDINATOR_DIR", "PI_SESSION_COORDINATOR_POLL_MS", "PI_SESSION_COORDINATOR_HEARTBEAT_MS", "PI_SUBAGENT_DEPTH", "PI_SESSION_COORDINATOR_STEER"];
+	const variables = [...new Set(["PI_SESSION_COORDINATOR_DIR", "PI_SESSION_COORDINATOR_POLL_MS",
+		"PI_SESSION_COORDINATOR_HEARTBEAT_MS", "PI_SUBAGENT_DEPTH", "PI_SESSION_COORDINATOR_STEER", ...Object.keys(env)])];
 	const previous = variables.map((key) => process.env[key]);
 	process.env.PI_SESSION_COORDINATOR_DIR = join(dir, "state");
 	process.env.PI_SESSION_COORDINATOR_POLL_MS = "50";
@@ -190,6 +194,65 @@ test("real SDK: a steer kept queued by a non-interactive abort cannot duplicate 
 	});
 });
 
+test("real SDK: priority handoffs reach the next natural turn, without creating a turn", { timeout: 20000 }, async (t) => {
+	await fixture(async ({ makeSession }) => {
+		const sender = await makeSession();
+		const recipient = await makeSession();
+		const target = peer(recipient);
+		assert.equal(target.priorityVersion, 1);
+		const send = async (message: string, priority = true) => {
+			const result = await sender.extensionRunner.getToolDefinition("peer_send").execute("notice", {
+				target: target.runtimeId, message, priority,
+			}, undefined, undefined, sender.extensionRunner.createContext());
+			const id = result.details.message.id;
+			return () => state.readOutgoingMessageStatuses(peer(sender).sessionId, id)[0];
+		};
+		const contexts: string[] = [];
+		const finish: Array<() => void> = [];
+		recipient.agent.streamFunction = (model: any, context: any) => {
+			const step = contexts.push(JSON.stringify(context.messages));
+			if (step > 2) return completion(model, [{ type: "text", text: "Unwanted wake" }]);
+			const stream = createAssistantMessageEventStream();
+			finish.push(() => {
+				void (async () => {
+					const result = completion(model, step === 1
+						? [{ type: "toolCall", id: "work", name: "fixture_work", arguments: {} }]
+						: [{ type: "text", text: "Done." }]);
+					for await (const event of result) stream.push(event);
+					stream.end();
+				})();
+			});
+			return stream;
+		};
+		const sends = t.mock.method(recipient, "sendCustomMessage");
+		const work = recipient.prompt("Continue testing.");
+		await waitUntil(() => contexts.length === 1);
+		const ordinary = await send("Ordinary FYI", false);
+		const baseline = await send("Baseline ready");
+		await waitUntil(() => sends.mock.callCount() >= 1);
+		assert.equal(baseline().effectiveStatus, "delivered");
+		assert.equal(baseline().priority, true);
+		finish[0]();
+		await waitUntil(() => contexts.length === 2);
+		await waitUntil(() => baseline().effectiveStatus === "surfaced");
+		assert.equal(recipient.isIdle, false);
+		assert.equal(ordinary().effectiveStatus, "delivered");
+		assert.match(contexts[1], /work completed.*Baseline ready/);
+		assert.doesNotMatch(contexts[1], /Ordinary FYI/);
+		const release = await send("Production verified");
+		await waitUntil(() => sends.mock.callCount() >= 2);
+		finish[1]();
+		await work;
+		await waitUntil(() => [ordinary, release].every((read) => read().effectiveStatus === "surfaced"));
+		const idle = await send("Shared checkout free");
+		await waitUntil(() => idle().effectiveStatus === "surfaced");
+		const entries = recipient.sessionManager.getEntries();
+		assert.equal(entries.filter((e: any) => e.customType === "pi-peer-message").length, 4);
+		assert.equal(entries.filter((e: any) => e.customType === "pi-peer-wake").length, 0);
+		assert.equal(contexts.length, 2, "neither a final-step handoff nor an idle notification should trigger a model call");
+	});
+});
+
 test("real SDK: notifications and acknowledgment requests stay silent", { timeout: 20000 }, async () => {
 	await fixture(async ({ makeSession }) => {
 		const sender = await makeSession();
@@ -208,6 +271,90 @@ test("real SDK: notifications and acknowledgment requests stay silent", { timeou
 		assert.equal(calls, 0);
 		assert.equal(status(sender).effectiveStatus, "acknowledged");
 	});
+});
+
+const offlineAgy = {
+	PI_ANTIGRAVITY_BIN: fileURLToPath(new URL("./fixtures/peer_reply_agy.mjs", import.meta.url)),
+	PI_ANTIGRAVITY_MODELS: "gemini-4-neon-high\tGemini 4 Neon (High)",
+	PI_ANTIGRAVITY_NO_NEST: "0",
+};
+
+test("real SDK: failed ACP initialization closes the channel and suppresses configuration echoes", {
+	timeout: 20000, skip: process.platform === "win32",
+}, async (t) => {
+	let socketPath = "";
+	const original = AcpClient.prototype.newSession;
+	t.mock.method(AcpClient.prototype, "newSession", function (this: AcpClient, params: any) {
+		const env = params.mcpServers.find((s: any) => s.name === "pi-session").env;
+		socketPath = JSON.parse(env.find((v: any) => v.name === "PI_SHARED_MCP_PEER_REPLY").value).path;
+		return original.call(this, params);
+	});
+	await fixture(async ({ makeSession }) => {
+		const recipient = await makeSession([antigravity]);
+		await recipient.setModel(recipient.modelRuntime.getModel("antigravity", "gemini-4-neon"));
+		await recipient.prompt("Test setup failure.");
+		assert.ok(socketPath && !existsSync(socketPath), "private socket should be gone before shutdown");
+		const assistant = recipient.sessionManager.getEntries().find((e: any) => e.message?.role === "assistant");
+		const error = String(assistant?.message.errorMessage);
+		assert.ok(error.includes("Private MCP channel details withheld.") && !error.includes(socketPath) && !error.includes("nonce"));
+	}, { ...offlineAgy, PI_TEST_PEER_ECHO_FAILURE: "1" });
+});
+
+test("real SDK: hosted Antigravity answers through pi-session once, under the correct Pi identity", {
+	timeout: 20000, skip: process.platform === "win32",
+}, async () => {
+	await fixture(async ({ makeSession }) => {
+		const sender = await makeSession();
+		const recipient = await makeSession([antigravity]);
+		const agy = recipient.modelRuntime.getModel("antigravity", "gemini-4-neon");
+		assert.ok(agy);
+		await recipient.setModel(agy);
+		const contexts: string[] = [];
+		let finish!: () => void;
+		sender.agent.streamFunction = (model: any, context: any) => {
+			contexts.push(JSON.stringify(context.messages));
+			if (contexts.length > 1) return completion(model, [{ type: "text", text: "Received." }]);
+			const stream = createAssistantMessageEventStream();
+			finish = () => {
+				void (async () => {
+					for await (const event of completion(model, [{ type: "text", text: "Finished initial step." }])) stream.push(event);
+					stream.end();
+				})();
+			};
+			return stream;
+		};
+		const work = sender.prompt("Check the baseline.");
+		await waitUntil(() => !!finish);
+		let id: string;
+		try {
+			const sent = await request(sender, recipient);
+			id = sent.details.message.id;
+			await waitUntil(() => recipient.isIdle && recipient.sessionManager.getEntries()
+				.some((entry: any) => entry.message?.role === "assistant"));
+			assert.ok(recipient.sessionManager.getEntries().some((e: any) => e.message?.content?.[0]?.text === "Answered once."),
+				"ACP must queue the reply and reject its replay");
+			await waitUntil(() => sender.agent.hasQueuedMessages());
+			assert.equal(sender.isIdle, false, "a linked answer reaches the busy sender without waiting for idle");
+		} finally { finish(); }
+		await work;
+		const entries = recipient.sessionManager.getEntries();
+		const receipt = status(sender);
+		assert.equal(receipt.effectiveStatus, "replied");
+		assert.equal(receipt.responseStatus, "answered");
+		const sentCards = entries.filter((entry: any) => entry.customType === "pi-peer-message-sent");
+		assert.equal(sentCards.length, 1);
+		const envelope = sentCards[0].data.message;
+		assert.equal(envelope.sender.sessionId, peer(recipient).sessionId);
+		assert.equal(envelope.sender.runtimeId, peer(recipient).runtimeId);
+		assert.equal(envelope.inReplyTo, id);
+		assert.equal(envelope.hops, 1);
+		assert.equal(contexts.length, 2);
+		assert.match(contexts[1], /Camera edits complete/);
+		assert.doesNotMatch(contexts[1], /Automatic peer coordination turn/);
+		const replies = sender.sessionManager.getEntries().filter((e: any) => e.customType === "pi-peer-message");
+		assert.equal(replies.length, 1);
+		assert.equal(replies[0].details.inReplyTo, id);
+	}, offlineAgy);
 });
 
 test("real SDK: idle request and reply wake both sessions without any user prompt", { timeout: 20000 }, async () => {
