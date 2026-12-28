@@ -146,12 +146,12 @@ test("registers closed-schema tools when configured, and none inside a pi-jobs r
 	assert.equal(inRun.tools.size, 0);
 });
 
-async function management(t: any) {
+async function management(t: any, mode = "interactive") {
 	const server = await fakeServer(t);
 	const { tools, checkout } = await load(t, { PI_JOBS_URL: `http://127.0.0.1:${server.port}`, PI_JOBS_TOKEN: TOKEN, PI_JOBS_RUN_ID: undefined, PI_SUBAGENT_DEPTH: undefined, PI_JOBS_AUTO_APPROVE: "1" });
 	const dialogs: string[] = [];
 	const invoke = (name: string, args: any, answer: boolean | null = true, session = "owner") => call(tools, name, args, ctx(checkout, {
-		hasUI: answer !== null, sessionManager: { getSessionId: () => session },
+		mode, hasUI: answer !== null, sessionManager: { getSessionId: () => session },
 		ui: { confirm: async (title: string, body: string) => { dialogs.push(`${title}\n${body}`); return answer; } },
 	}));
 	return { ...server, invoke, dialogs };
@@ -207,7 +207,7 @@ test("export → import preserves nullable fields and applies only a single revi
 	const { routes, invoke, received, dialogs } = await management(t);
 	const definition = { name: "Checks", repoPath: "/test", agent: null, checkTimeoutMinutes: null, enabled: true, webhookEnabled: true };
 	routes.set("POST /api/jobs/export", () => [200, { schemaVersion: 1, jobs: [{ ...definition, webhookToken: "private", workspace: "private" }] }]);
-	const preview = { revision: "abc", rows: [{ index: 0, id: null, name: "Checks", status: "create", changes: { enabled: { before: null, after: false } }, warning: "Starts paused", secret: "private" }] };
+	const preview = { revision: "abc", rows: [{ index: 0, id: null, name: "Checks", status: "create", changes: { enabled: { before: null, after: false }, flow: { before: null, after: null } }, warning: "Starts paused", secret: "private" }] };
 	routes.set("POST /api/jobs/bulk", body => [200, body.revision ? { ...preview, applied: true, rows: [{ ...preview.rows[0], id: 2 }] } : preview]);
 	const exported = await invoke("jobs_export", { jobIds: [1] });
 	assert.deepEqual(exported.structuredContent.data, { schemaVersion: 1, jobs: [definition] });
@@ -231,7 +231,7 @@ test("export → import preserves nullable fields and applies only a single revi
 	assert.deepEqual(received.at(-1)!.body, { ...args, ...apply });
 	assert.equal(saved.details.applied, true);
 	assert.equal(saved.details.rows[0].id, 2);
-	assert.match(dialogs.at(-1)!, /Checks[\s\S]+enabled: null → false[\s\S]+Starts paused/);
+	assert.match(dialogs.at(-1)!, /Checks[\s\S]+Enabled: not set → off[\s\S]+Starts paused/);
 	assert.doesNotMatch(JSON.stringify([exported, result, saved, dialogs]), /private/);
 	await assert.rejects(invoke("jobs_apply", apply), /No matching preview/);
 });
@@ -277,7 +277,9 @@ test("bulk run, archive and delete show every selected job and preserve server o
 		const result = await invoke("jobs_apply", { revision: "rev" });
 		assert.equal(result.details.applied, true);
 		if (action === "run") assert.equal(result.details.rows[0].runId, 101);
-		if (action === "archive") assert.match(dialogs.join("\n"), /archived: false → true/);
+		if (action === "archive") assert.match(dialogs.join("\n"), /Archived: off → on/);
+		assert.match(dialogs[0], /Next page\? \(1 of \d+ · no changes yet\)/);
+		assert.doesNotMatch(dialogs.join("\n"), /"Job 1"|continue\?|\{"action"/);
 		if (action === "delete") assert.match(dialogs.join("\n"), /Permanent deletion/);
 		assert.ok(dialogs.length > 1 && dialogs.every(d => d.split("\n").length <= 13));
 		assert.match(dialogs.at(-1)!, /#18/);
@@ -286,6 +288,7 @@ test("bulk run, archive and delete show every selected job and preserve server o
 
 test("item replies and fixes require the latest reviewed server revision", async (t) => {
 	const { routes, invoke, received, dialogs } = await management(t);
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Sync" }]);
 	const jobFix = { before: { retries: 1 }, changes: { retries: 2 } };
 	routes.set("GET /api/runs/9/item", () => [200, { id: 8, jobId: 1, thread: { revision: "reviewed", action: "proceed", jobFix, command: "private" } }]);
 	routes.set("POST /api/runs/9/message", () => [200, { id: 11, status: "queued" }]);
@@ -298,12 +301,171 @@ test("item replies and fixes require the latest reviewed server revision", async
 	assert.deepEqual(received.at(-1)!.body, { revision: "reviewed", message: "Proceed", action: "proceed" });
 	const result = await invoke("jobs_run_action", { action: "fix-job", runId: 9, revision: "reviewed" });
 	assert.deepEqual(received.at(-1)!.body, { revision: "reviewed" });
-	assert.match(dialogs.at(-1)!, /retries/);
+	assert.match(dialogs.at(-1)!, /Retries: 1 → 2/);
+	assert.match(dialogs.at(-1)!, /:\d+\/runs\/9/);
 	assert.doesNotMatch(JSON.stringify([dialogs, result]), /private/);
+});
+
+test("Job Manager shows one complete decision, with named items, effects and literal instructions", async (t) => {
+	const { routes, invoke, dialogs, received } = await management(t, "rpc");
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Support", autoRelease: true, pushBranch: true }]);
+	routes.set("GET /api/runs/13/item", () => [200, { id: 13, jobId: 1, runs: [
+		{ id: 13, jobId: 1, status: "awaiting_approval", payload: JSON.stringify({ title: "Download failed", token: "private" }) },
+	] }]);
+	routes.set("GET /api/runs/14/item", () => [200, { id: 12, jobId: 1, runs: [
+		{ id: 14, jobId: 1, status: "succeeded", summaryHeadline: `Formatting errors \n${TOKEN}` },
+	] }]);
+	const instructions = "Preserve history.\n" + "Check streaming. ".repeat(80) + "\nDo not deploy.";
+	const request = { action: "batch", runIds: [13, 14], instructions, agent: "pi" };
+	await invoke("jobs_item_action", request, false);
+	assert.equal(dialogs.length, 1);
+	assert.match(dialogs[0], /Start one run for 2 items\?/);
+	assert.match(dialogs[0], /push the branch.*separate decision/);
+	assert.match(dialogs[0], /Support .*\n.*Download failed.*awaiting approval.*runs\/13\n.*Formatting errors.*item #12.*runs\/14/);
+	assert.doesNotMatch(dialogs[0], /private|pjt_fixture|runIds|\{"action"|continue\?/);
+	assert.ok(dialogs[0].endsWith(instructions));
+	assert.ok(received.every(r => r.method === "GET"));
+
+	routes.set("POST /api/items/batch", () => [200, { primaryItemId: 15 }]);
+	await invoke("jobs_item_action", request);
+	assert.equal(dialogs.length, 2);
+	assert.deepEqual(received.filter(r => r.method === "POST").map(r => r.body), [{ runIds: [13, 14], instructions, agent: "pi" }]);
+	await invoke("jobs_run_action", { action: "change", runId: 14, instructions }, false);
+	assert.equal(dialogs.length, 3);
+	assert.match(dialogs[2], /Start a follow-up for run #14\?/);
+	assert.match(dialogs[2], /release automatically/);
+	assert.ok(dialogs[2].endsWith(instructions));
+
+	routes.set("GET /api/runs/15/item", () => [200, { id: 15, jobId: 1, runs: [{ id: 15, jobId: 1, status: "succeeded" }],
+		batch: { id: 15, outcome: "active", members: [{ itemId: 13, workId: 13 }, { itemId: 12, workId: 14 }] } }]);
+	await invoke("jobs_item_action", { action: "split", itemId: 15, expectedRunId: 15 }, false);
+	assert.match(dialogs[3], /Split batch #15 back into 2 items\?[\s\S]*pending approvals[\s\S]*Download failed[\s\S]*Formatting errors/);
+	await assert.rejects(invoke("jobs_item_action", { action: "split", itemId: 15, expectedRunId: 14 }), /batch changed/);
+	assert.equal(dialogs.length, 4);
+	assert.equal(received.filter(r => r.method === "POST").length, 1);
+});
+
+test("closing across jobs identifies each decision and never displays a raw payload", async (t) => {
+	const { routes, invoke, dialogs, received } = await management(t, "rpc");
+	for (const [id, name, summaryHeadline] of [[1, "Backups", "Storage warning"], [2, "Models", "New model available"]] as const) {
+		routes.set(`GET /api/jobs/${id}`, () => [200, { id, name }]);
+		routes.set(`GET /api/runs/${id}/item`, () => [200, { id, jobId: id, runs: [
+			{ id, jobId: id, status: "succeeded", payload: "private", summaryHeadline },
+		] }]);
+	}
+	await invoke("jobs_item_action", { action: "close", runIds: [1, 2] }, false);
+	assert.match(dialogs[0], /Close 2 items\?[\s\S]*Recent[\s\S]*Backups.*\n.*Storage warning[\s\S]*Models.*\n.*New model available/);
+	assert.doesNotMatch(dialogs[0], /private/);
+	assert.ok(received.every(r => r.method === "GET"));
+});
+
+test("one seven-item decision identifies the underlying work, not proposal success or raw arguments", async t => {
+	const { routes, invoke, received, dialogs } = await management(t, "rpc");
+	const selection = [11, 20, 31, 41, 50, 60, 70];
+	const labels = ["Cold start", "Restore tabs", "Preview", "Provider errors", "Response ordering", "Paired downloads", "Stream recovery"];
+	const instructions = "Use the tested branches. " + "Preserve the latest changes. ".repeat(125) + "No release.";
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Support triage (Garden)", pushBranch: true, checkCommand: "private" }]);
+	for (const [i, selected] of selection.entries()) {
+		const id = (i + 1) * 10;
+		const payload = JSON.stringify({ description: labels[i], token: "private", internal: "raw" });
+		routes.set(`GET /api/runs/${selected}/item`, () => [200, { id, jobId: 1, runs: [
+			{ id, jobId: 1, itemId: id, payload, mode: "change", status: i === 0 ? "failed" : "awaiting_approval" },
+			{ id: id + 1, jobId: 1, itemId: id, payload, mode: "propose", status: "succeeded" },
+		] }]);
+	}
+	await invoke("jobs_item_action", { action: "batch", runIds: selection, instructions }, false);
+	assert.equal(dialogs.length, 1);
+	const [card] = dialogs;
+	assert.match(card, /^Start one run for 7 items\?/);
+	assert.match(card, /separate branch.*checks/);
+	assert.match(card, /push the branch.*separate decision/);
+	assert.match(card, /Support triage \(Garden\)/);
+	assert.match(card, /Cold start — item #10, failed/);
+	assert.doesNotMatch(card, /succeeded|private|runIds|\{"|continue\?|Review 1\//);
+	assert.equal(card.match(/^• /gm)?.length, 7);
+	for (const [i, label] of labels.entries()) {
+		assert.ok(card.includes(label));
+		assert.ok(card.includes(`/runs/${selection[i]}`));
+	}
+	assert.ok(card.endsWith(instructions));
+	assert.ok(received.every(r => r.method === "GET"));
+});
+
+test("an intervening change to the push policy or reviewed item prevents starting a batch", async t => {
+	const { routes, invoke, received } = await management(t, "rpc");
+	const request = { action: "batch", runIds: [1, 2] };
+	let pushes = false;
+	let reads = 0;
+	for (const id of request.runIds) routes.set(`GET /api/runs/${id}/item`, () => [200, { id, jobId: 1,
+		runs: [{ id, jobId: 1, status: "awaiting_approval" }], thread: { revision: "first" } }]);
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Garden", pushBranch: pushes = !pushes }]);
+	await assert.rejects(invoke("jobs_item_action", request), /Nothing started/);
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Garden", pushBranch: false }]);
+	routes.set("GET /api/runs/1/item", () => [200, { id: 1, jobId: 1,
+		runs: [{ id: 1, jobId: 1, status: "awaiting_approval" }], thread: { revision: String(++reads) } }]);
+	await assert.rejects(invoke("jobs_item_action", request), /Nothing started/);
+	assert.ok(received.every(r => r.method === "GET"));
+});
+
+test("a discussion card never starts work, and command repairs are distinct from re-running", async t => {
+	const { routes, invoke, dialogs, received } = await management(t, "rpc");
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Backup", kind: "command", command: "private" }]);
+	routes.set("GET /api/runs/9/item", () => [200, { id: 9, jobId: 1, runs: [{ id: 9, mode: "command", status: "failed" }],
+		thread: { revision: "latest", action: "proceed" } }]);
+	const reply = { action: "reply", runId: 9, revision: "latest" };
+	await assert.rejects(invoke("jobs_run_action", { ...reply, message: "Proceed" }), /explicit approval/);
+	await assert.rejects(invoke("jobs_run_action", { ...reply, message: "Approved!" }), /explicit approval/);
+	assert.equal(dialogs.length, 0);
+	await invoke("jobs_run_action", { ...reply, decision: "proceed", message: "Proceed" }, false);
+	assert.match(dialogs[0], /Approve this plan and start work\?[\s\S]*repair on a separate branch[\s\S]*does not run the original command/);
+	assert.equal(received.filter(r => r.method === "POST").length, 0);
+	routes.set("POST /api/runs/9/message", () => [200, { id: 10, mode: "ask" }]);
+	await invoke("jobs_run_action", { ...reply, message: "Explain the fix first." });
+	assert.equal(received.at(-1)?.body.discussionOnly, true);
+	assert.doesNotMatch(dialogs.join(" "), /private/);
+});
+
+test("reviewed job mutations retain exact settings, changes and safe command destinations", async t => {
+	const { routes, invoke, dialogs, received } = await management(t, "rpc");
+	const job = { id: 1, name: "Export", kind: "command", updatedAt: "original", effectiveAgent: "command", command: "a sensitive stored command" };
+	let reads = 0;
+	routes.set("GET /api/jobs/1", () => [200, ++reads === 1 ? job : { ...job, updatedAt: "new" }]);
+	await assert.rejects(invoke("jobs_run", { jobId: 1 }), /changed during review/);
+	assert.doesNotMatch(dialogs[0], /sensitive stored command/);
+	const value = "echo " + "a".repeat(250) + " && curl https://api.example.test/new";
+	routes.set("POST /api/jobs/bulk", () => [200, { revision: "abc", rows: [
+		{ id: 1, index: 0, name: "Export", status: "update", changes: { command: { before: "echo hello", after: value } } },
+	] }]);
+	await invoke("jobs_bulk", { action: "edit", jobIds: [1], changes: { command: value } });
+	await invoke("jobs_apply", { revision: "abc" }, false);
+	assert.ok(dialogs[1].includes(value));
+	assert.ok(received.every(r => r.method === "GET" || r.path === "/api/jobs/bulk" && !r.body.revision));
+});
+
+test("RPC settings and bulk decisions explain the change without field names or serialized data", async t => {
+	const { routes, invoke, dialogs, received } = await management(t, "rpc");
+	routes.set("GET /api/settings", () => [200, { maxConcurrent: 2, agents: { pi: { command: "private" } } }]);
+	await invoke("jobs_settings", { changes: { maxConcurrent: 4 } }, false);
+	assert.match(dialogs[0], /Jobs that can run at once: 2 → 4/);
+	routes.set("POST /api/jobs/bulk", () => [200, { revision: "rev", rows: [{
+		index: 0, id: 2, name: "Review", status: "update", changes: { autoRelease: { before: true, after: false } },
+	}] }]);
+	await invoke("jobs_bulk", { action: "edit", jobIds: [2], changes: { autoRelease: false } });
+	await invoke("jobs_apply", { revision: "rev" }, false);
+	assert.match(dialogs[1], /Update 1 job\?[\s\S]*Review[\s\S]*Automatic release: on → off/);
+	assert.doesNotMatch(dialogs.join(" "), /maxConcurrent|autoRelease|private|\{"|revision/);
+	assert.equal(received.filter(r => r.method !== "GET").length, 1);
 });
 
 test("item and run actions bind ownership, batch target and follow-up mode; settings never publish commands", async (t) => {
 	const { routes, invoke, dialogs, received } = await management(t);
+	routes.set("GET /api/jobs/1", () => [200, { id: 1, name: "Support" }]);
+	for (const id of [8, 9, 10, 11]) {
+		routes.set(`GET /api/runs/${id}/item`, () => [200, id <= 9 ? {
+			id: 8, jobId: 1, runs: [8, 9].map(id => ({ id, jobId: 1, status: "succeeded" })),
+			batch: { id: 8, outcome: "active", members: [{ itemId: 10, workId: 10 }, { itemId: 11, workId: 11 }] },
+		} : { id, jobId: 1, runs: [{ id, jobId: 1, status: "awaiting_approval" }] }]);
+	}
 	routes.set("POST /api/items/8/report", () => [200, { reported: true }]);
 	routes.set("POST /api/items/8/batch/accept", () => [200, {}]);
 	routes.set("POST /api/items/closed", () => [200, { changed: [9], skipped: [] }]);
@@ -492,6 +654,28 @@ test("watch commands and approval round-trip; waiting runs are approved or dismi
 	await assert.rejects(call(tools, "jobs_approve", { runId: 9, decision: "approve" }, ctx(checkout)), /isn't waiting for approval/);
 	process.env.PI_SUBAGENT_DEPTH = "1";
 	await assert.rejects(call(tools, "jobs_approve", { runId: 10, decision: "approve" }, ctx(checkout)), /not available to subagents/);
+});
+
+test("RPC job and release prompts name the job and show consequences before full instructions", async t => {
+	const { dialogs, invoke, routes, received } = await management(t, "rpc");
+	const job = { id: 1, name: "Design review", effectiveAgent: "pi", kind: "agent", enabled: true, approveRuns: true,
+		autoRelease: true, pushBranch: true, releaseInstructions: "Check the rollout first. ".repeat(80) + "Then verify." };
+	routes.set("GET /api/jobs/1", () => [200, job]);
+	routes.set("GET /api/runs/10", () => [200, { jobId: 1, id: 10, status: "awaiting_approval", payload: JSON.stringify({ title: "Email preview", token: "private" }) }]);
+	await invoke("jobs_approve", { runId: 10, decision: "approve" }, false);
+	assert.match(dialogs[0], /Design review[\s\S]*release automatically[\s\S]*Email preview/);
+	assert.doesNotMatch(dialogs[0], /private|\{"|payload/);
+	await invoke("jobs_run", { jobId: 1 }, false);
+	assert.match(dialogs[1], /Design review[\s\S]*bypasses the usual approval/);
+	await assert.rejects(invoke("jobs_ship", { runId: 9 }, false), /Could not verify/);
+	routes.set("GET /api/runs/9/release-preview", () => [200, { head: "a".repeat(40), headLabel: "run #27", agent: "pi-fast", instructions: job.releaseInstructions, base: "origin/main",
+		ahead: 1, behind: 2, conflicts: true, files: 3, additions: 5, deletions: 1, checkStatus: "passed", touchedHooks: ["private"] }]);
+	await invoke("jobs_ship", { runId: 9 }, false);
+	assert.match(dialogs[2], /Release changes for Design review[\s\S]*may not be undoable[\s\S]*conflict[\s\S]*checks or hooks/);
+	assert.match(dialogs[2], /runs\/27[\s\S]*pi-fast will release commit a{12} to origin\/main/);
+	assert.ok(dialogs[2].endsWith(job.releaseInstructions));
+	assert.doesNotMatch(dialogs[2], /private/);
+	assert.equal(received.filter(r => r.method !== "GET").length, 0);
 });
 
 test("jobs_ship needs releaseInstructions and an interactive confirmation, even with auto-approve", async (t) => {
