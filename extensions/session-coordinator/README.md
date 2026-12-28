@@ -2,7 +2,7 @@
 
 Machine-wide presence, asynchronous messaging, and truthful delivery receipts for concurrent Pi sessions.
 
-The extension lets independent Pi processes sharing the same machine-local coordinator directory discover one another across repositories and workspaces, see advisory activity metadata, and exchange notifications or explicit response requests. Response requests and correlated replies reach running persistent sessions promptly, without requiring a user prompt: a busy session receives them after its current tool step (steering), and an idle session gets an automatic coordination turn. Notifications stay silent until the recipient is idle. The coordinator never aborts ongoing work, modifies another session's transcript, or prevents concurrent edits.
+The extension lets independent Pi processes sharing the same machine-local coordinator directory discover one another across repositories and workspaces, see advisory activity metadata, and exchange notifications or explicit response requests. Response requests and correlated replies reach running persistent sessions promptly, without requiring a user prompt: a busy session receives them after its current tool step (steering), and an idle session gets an automatic coordination turn. Ordinary notifications wait for idle; a priority handoff can enter the next natural turn without waking the recipient. The coordinator never aborts ongoing work, modifies another session's transcript, or prevents concurrent edits.
 
 ## Surfaces
 
@@ -11,7 +11,7 @@ The extension lets independent Pi processes sharing the same machine-local coord
 | Tool | Purpose |
 |---|---|
 | `peer_sessions` | List other live sessions across the machine by default. Includes workspace, activity, branch, worktree, short status, and bounded Git workspace changes when available. Pass `scope: "project"` to limit the result to the current repository/workspace. |
-| `peer_send` | Queue a concise asynchronous message for a discovered live peer. Accepts a runtime ID, unique ID prefix, or unique exact session name. Optional `requestAcknowledgment` requests a receipt; `requestResponse` asks for one answer, delivered after the recipient's current tool step when busy or in an automatic turn when idle. |
+| `peer_send` | Queue a concise asynchronous message for a discovered live peer. Accepts a runtime ID, unique ID prefix, or unique exact session name. `priority: true` marks a time-sensitive one-way handoff; `requestAcknowledgment` requests a receipt; `requestResponse` asks for one answer, delivered after the recipient's current tool step when busy or in an automatic turn when idle. |
 | `peer_message_status` | Inspect recent sender-visible lifecycle receipts for this Pi session, optionally by exact message ID. It never contacts or wakes the peer. |
 | `peer_acknowledge` | Record one acknowledgment for a received message that explicitly requested it. This updates the sender's receipt without sending a message or triggering a turn. |
 
@@ -19,18 +19,25 @@ The extension lets independent Pi processes sharing the same machine-local coord
 
 ### Notifications versus response requests
 
-- **Notification (default):** no reply expected and no agent wake. Asking a question in the body does not change its delivery mode.
+- **Notification (default):** wait for idle, no reply expected and no agent wake. The message text never changes its delivery mode.
+- **Priority notification:** use `priority: true` for a time-sensitive handoff, blocker or release update. This inserts context after the current step without starting another model call. Requires `priorityVersion: 1` in `peer_sessions`; unsupported sends fail explicitly. Do not combine with `inReplyTo`, `requestResponse` or `requestAcknowledgment`.
 - **Acknowledgment:** `requestAcknowledgment: true` asks for a receipt, not an answer; it does not wake the recipient.
 - **Request response:** `requestResponse: true` asks for one reply. A busy recipient receives it after its current tool step and answers before resuming; an idle recipient gets an automatic model turn. Senders should ask one specific question and say briefly what the answer is for. Both sessions must load the updated extension; unsupported targets are rejected rather than silently waiting for user input.
 - **Correlated reply:** reaches the original sender after its current tool step when busy, or in an automatic turn when idle, so authorized work can continue. It cannot request another response or produce a reply-to-reply loop. Replies to legacy peers remain deliverable, with an explicit warning that automatic waking is unavailable.
 
-Example tool arguments:
+For example, a release handoff needs no answer:
+
+```json
+{ "target": "<discovered peer runtime>", "message": "Baseline committed. Shared staging is free.", "priority": true }
+```
+
+For an actual question:
 
 ```json
 { "target": "<discovered peer runtime>", "message": "Which files are you editing?", "requestResponse": true }
 ```
 
-Short-lived/non-persistent sessions remain visible for advisory discovery and notifications, but do not advertise response-request support. This includes sessions without a session-file path and all delegated children (`PI_SUBAGENT_DEPTH > 0`, including interactive children). Listings label them explicitly; requests fail closed rather than silently becoming notifications. Coordinate with their parent session instead. A fresh persistent session is still supported before its first transcript write.
+Short-lived/non-persistent sessions remain visible for advisory discovery and notifications, but do not advertise priority or response-request support. This includes sessions without a session-file path and all delegated children (`PI_SUBAGENT_DEPTH > 0`, including interactive children). Listings label them explicitly; requests fail closed rather than silently becoming notifications. Coordinate with their parent session instead. A fresh persistent session is still supported before its first transcript write.
 
 The TUI-only **Incoming peer responses** widget shows up to five unexpired requests addressed to this exact session. Pending requests distinguish an automatic turn pending from an automatic turn attempted with an answer still pending. An idle recipient receives one notification per newly pending request per runtime (batched when several arrive together). The inbox scheduler, not the widget or toast, starts the model turn. Reload restores the reminder; answered/expired requests disappear, and failed or uncertain reply attempts are labeled separately without automatic retry. Corrupt request state is shown as unavailable, not as an answer. Forks cannot inherit another session's reminders or reply authority.
 
@@ -40,7 +47,19 @@ The request's context asks for one concise coordination answer, sent through `pe
 
 A private, exact-recipient-session ledger claims each requested reply **before** publication. Concurrent runtimes share the guard; up to 100 unexpired guards are retained without eviction. A crash or publication failure after a claim can leave the request `unanswered`: there is no automatic retry. A request stays `pending` until a reply attempt is made or it expires, even if the recipient runs without answering. An answer is not guaranteed. Confirmed `answered` outcomes also persist in sender receipts so expired replay-guard cleanup cannot erase them. Ordinary non-requested replies retain their existing one-hop behavior.
 
+### Hosted Antigravity answers
+
+During a Pi-hosted Antigravity prompt, answer an explicit request with `pi_peers` on the `pi-session` MCP server:
+
+```json
+{ "action": "send", "inReplyTo": "<original request ID>", "message": "My changes are committed." }
+```
+
+The coordinator resolves the original sender, checks the request on the receiving session’s active branch, and publishes the answer with the host Pi identity, sent card, rate limit and single-attempt guard. An explicit target must be the original sender. A standalone MCP client cannot answer. Never substitute a plain “Re:” notification: it cannot update the request or wake its sender.
+
 ### Steering busy sessions
+
+Priority notices use `pi.sendMessage(..., { triggerTurn: false })`. While streaming, Pi appends the notice after the assistant and its tool results, before the next natural model call. If the step ends the run, the notice stays in context without extending the run. Long tool calls and an entire ACP prompt can delay that boundary. The receipt remains `delivered` until the entry appears; it never asserts that anyone read it. Orientation, compaction outside a run and steering opt-out keep busy delivery disabled.
 
 During an active agent run (between `agent_start` and `agent_settled`, including durable-goal autopilot runs), an eligible message is inserted with the supported `pi.sendMessage(..., { triggerTurn: true, deliverAs: "steer" })` API. Pi delivers it after the current assistant turn and its tool calls, before the next model call; nothing is aborted. Its card asks for the reply now and a return to the prior task. Eligible messages are unanswered response requests addressed to this exact session and correlated replies matching this session's outgoing record. Notifications, acknowledgment requests, delegated/non-persistent sessions, a `/self-handoff` child's orientation turn (or an unreadable orientation state), and a compaction outside a run never steer.
 
@@ -96,7 +115,7 @@ Each extension runtime publishes a PID/UUID heartbeat in its workspace room and 
 
 Files and directories use `0600`/`0700` permissions where supported. Presence expires after missed heartbeats and is removed on clean shutdown. A best-effort background scan prunes crashed-session state and expired receipts without delaying startup. Message bodies are never copied into sender lifecycle records.
 
-Senders resolve targets from machine-wide presence and write each envelope to the target's room/runtime inbox. Inbound envelopes are first persisted under the exact recipient Pi session ID, then removed from the runtime inbox. Busy recipients retain that durable receipt until idle, except eligible messages steered into the active run (see [Steering busy sessions](#steering-busy-sessions)). Delivery rechecks idle state before each new context insertion, including between messages in a batch. Idle inbound cards are inserted without waking a turn; after the batch, eligible requests/replies schedule a separate coordination turn:
+Senders resolve targets from machine-wide presence and write each envelope to the target's room/runtime inbox. Inbound envelopes are first persisted under the exact recipient Pi session ID, then removed from the runtime inbox. Busy recipients retain that durable receipt until idle, including for messages already added to their active run (see [Steering busy sessions](#steering-busy-sessions)). Delivery rechecks idle state before each new context insertion, including between messages in a batch. Idle inbound cards are inserted without waking a turn; after the batch, eligible requests/replies schedule a separate coordination turn:
 
 ```ts
 { triggerTurn: false }
@@ -112,7 +131,7 @@ A clean shutdown withdraws presence under the inbox lock, then drains unread run
 
 ## Lifecycle semantics
 
-New runtimes advertise protocol v2 and optional `requestResponseVersion: 1` plus `autoWakeVersion: 1` in presence while retaining presence/envelope schema version 1 and the existing capability list. Short-lived/non-persistent runtimes instead advertise `ephemeral: true` and omit both response/wake capabilities; an ephemeral presence record cannot advertise either. This keeps legacy records readable; older peers can still receive messages but cannot provide later lifecycle checkpoints.
+New runtimes advertise protocol v2 and optional `priorityVersion: 1`, `requestResponseVersion: 1` and `autoWakeVersion: 1` in presence while retaining presence/envelope schema version 1 and the existing capability list. Short-lived/non-persistent runtimes instead advertise `ephemeral: true` and omit all three capabilities. This keeps legacy records readable; older peers can still receive messages but cannot provide later lifecycle checkpoints.
 
 | Status | Truthful meaning |
 |---|---|
@@ -151,10 +170,10 @@ Environment variables are optional:
 | `PI_SESSION_COORDINATOR_HEARTBEAT_MS` | `5000` | Presence heartbeat interval. |
 | `PI_SESSION_COORDINATOR_POLL_MS` | `1000` | Inbox polling interval. |
 | `PI_SESSION_COORDINATOR_LEASE_MS` | `20000` | Presence lease; always at least three heartbeat intervals. |
-| `PI_SESSION_COORDINATOR_STEER` | enabled | Set to `0` to stop steering response requests and correlated replies into busy runs; they then wait for idle. |
+| `PI_SESSION_COORDINATOR_STEER` | enabled | Set to `0` to stop advertising priority support and defer busy delivery until idle. |
 
 The state directory intentionally lives outside `PI_CODING_AGENT_DIR` so normal and alternate Pi profiles on the same host can discover each other when both load `pi-shared`. "Machine-wide" means every live session sharing this directory; profiles that override the directory or do not load the coordinator are not visible.
 
 ## Trust model
 
-This is local, same-user coordination—not an authentication boundary. Steering means busy and goal-autopilot runs, which previously saw peer content only when idle, now receive response requests mid-run with their normal tools; the read-only, no-secrets reply guidance is prompt-level, not enforced. Any process running as the same OS user and able to write the state directory can inspect workspace paths and statuses or impersonate a peer. Peer listings include an inline untrusted-metadata warning; peer presence, names, paths, statuses, workspace changes, messages, and lifecycle records remain advisory. Do not send secrets or sensitive prompt content.
+This is local, same-user coordination—not an authentication boundary. Busy and goal-autopilot runs can receive priority notices, questions and linked replies mid-run with their normal tools; the read-only, no-secrets reply guidance is prompt-level, not enforced. Any process running as the same OS user and able to write the state directory can inspect workspace paths and statuses or impersonate a peer. Peer listings include an inline untrusted-metadata warning; peer presence, names, paths, statuses, workspace changes, messages, and lifecycle records remain advisory. Do not send secrets or sensitive prompt content.

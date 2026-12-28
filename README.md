@@ -393,10 +393,11 @@ call or health-check a provider. [Panel tools](extensions/panel/README.md).
 ### Peer-session coordination
 
 `peer_sessions`, `peer_send`, and receipt tools coordinate live sessions on the
-same machine. Notifications stay silent; explicit response requests and correlated
-replies can reach compatible persistent sessions after their current tool step when busy,
-or in an automatic turn when idle. They never abort work, restart closed sessions,
-guarantee answers, or lock shared files.
+same machine. Ordinary notifications wait for idle. Use `priority: true` for a
+time-sensitive handoff at the next turn boundary without waking the peer. Use
+`requestResponse: true` for one answer. Requests and linked replies reach compatible
+sessions after the current tool step or in an automatic turn when idle. They never
+abort work, restart closed sessions, guarantee answers, or lock shared files.
 [Messaging and wake semantics](extensions/session-coordinator/README.md).
 
 ### Project memory

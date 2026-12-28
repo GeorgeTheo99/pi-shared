@@ -687,6 +687,26 @@ test("response requests preserve protocol-v2 fields and reject invalid combinati
 	}
 });
 
+test("priority notices require an exact, capable recipient and cannot request or deliver replies", async () => {
+	const { target, envelope } = responseFixture();
+	const input = { ...envelope, requestResponse: false, priority: true };
+	const notice = coordinator.createEnvelope(input);
+	assert.equal(coordinator.normalizeEnvelope(notice)?.priority, true);
+	assert.equal(coordinator.createEnvelope({ ...input, priority: false }).priority, undefined);
+	for (const overrides of [{ targetSessionId: undefined }, { requestResponse: true }, { requestAcknowledgment: true },
+		{ hops: 1 }, { inReplyTo: crypto.randomUUID() }, { priority: "true" }]) {
+		assert.equal(coordinator.normalizeEnvelope({ ...notice, ...overrides }), undefined);
+		assert.throws(() => coordinator.createEnvelope({ ...input, ...overrides } as any));
+	}
+	assert.equal(coordinator.normalizePresence({ ...target, priorityVersion: 2 }), undefined);
+	assert.equal(coordinator.normalizePresence({ ...target, requestResponseVersion: undefined, ephemeral: true, priorityVersion: 1 }), undefined);
+	await coordinator.writePresence(target);
+	await assert.rejects(coordinator.enqueueMessage(notice), /does not support priority/);
+	await coordinator.writePresence({ ...target, priorityVersion: 1 });
+	await coordinator.enqueueMessage(notice);
+	assert.equal(coordinator.readInbox(target.roomId, target.runtimeId)[0]?.envelope.priority, true);
+});
+
 test("ephemeral presence preserves its label and rejects contradictory reply support", async () => {
 	const { target, envelope } = responseFixture();
 	const ephemeral = { ...target, ephemeral: true as const, requestResponseVersion: undefined };
@@ -733,6 +753,14 @@ test("response enqueue rechecks support and exact target under the inbox lock", 
 	});
 	assert.match(String(await enqueue!), /does not support response requests/);
 	assert.equal(coordinator.readInbox(target.roomId, target.runtimeId).length, 2);
+});
+
+test("revocation just before the atomic reply claim leaves the request pending", async () => {
+	const { binding, ledgerPath } = responseFixture();
+	await assert.rejects(coordinator.claimRequestReply(binding, () => { throw new Error("revoked"); }), /revoked/);
+	assert.equal(fs.existsSync(ledgerPath), false);
+	assert.equal(coordinator.readResponseRequestStatus(binding), "pending");
+	assert.equal(await coordinator.claimRequestReply(binding), true);
 });
 
 test("reply claims are private, body-free, exact-bound, and consumed across reload", async () => {

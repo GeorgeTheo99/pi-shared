@@ -37,6 +37,10 @@ try {
 	process.exit(2);
 }
 
+// Consume the host channel before any tool can spawn an inheriting child.
+const peerReplyChannel = profile === "session" ? process.env.PI_SHARED_MCP_PEER_REPLY : undefined;
+delete process.env.PI_SHARED_MCP_PEER_REPLY;
+
 const inflight = new Map();
 const pending = new Set();
 
@@ -80,7 +84,7 @@ async function handleRequest(message) {
 		const controller = new AbortController();
 		inflight.set(id, controller);
 		try {
-			const result = await callTool(params?.name, params?.arguments, { profile, signal: controller.signal });
+			const result = await callTool(params?.name, params?.arguments, { profile, signal: controller.signal, peerReplyChannel });
 			send({ id, result });
 		} finally {
 			inflight.delete(id);

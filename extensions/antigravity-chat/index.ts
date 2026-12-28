@@ -24,6 +24,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import {
+	BIND_PEER_REPLY,
+	openPeerReplyBridge,
+	type PeerReplyBinding,
+	type PeerReplyBridge,
+} from "../_shared/peer-reply-bridge.ts";
+import {
 	ANTIGRAVITY_PROVIDER,
 	antigravityBaseSlug,
 	antigravityBinary,
@@ -75,7 +81,7 @@ export const ANTIGRAVITY_SYSTEM_PROMPT_APPEND = [
 	"This session is hosted inside Pi with a `pi-session` MCP server.",
 	"- `memory_read` / `memory_write`: the user's curated machine-local Pi project memory for this repository (durable, non-derivable facts only; never secrets).",
 	"- `ask_pi_model`: consult another model (`openai`, `astra`, `fable`, `fable52`, `claude-bridge/claude-opus-5-5`, or Antigravity Gemini like `antigravity/gemini-4-carbon` / `carbon`); Gemini models in `agy` default to Antigravity—only set `viaApi: true` if the user explicitly asks for the API.",
-	"- `pi_peers` (when listed): other live Pi sessions on this machine.",
+	"- `pi_peers` (when listed): answer requests with action=send and inReplyTo, never a plain notification. priority=true for urgent handoffs.",
 	"- pi-shared tools and the user's shared preferences come from the `pi-shared` Antigravity customizations when installed.",
 ].join("\n");
 
@@ -927,6 +933,8 @@ export interface PiSessionMcpOptions {
 	sessionFile?: string;
 	/** Host Pi session name; `pi_peers` uses it as the sender name. */
 	sessionName?: string;
+	/** Private, per-ACP host channel. Not inherited from the environment. */
+	peerReplyChannel?: string;
 	env?: NodeJS.ProcessEnv;
 	/** Override for tests; defaults to `tools/pi-shared-mcp/server.mjs`. */
 	sharedServerPath?: string;
@@ -949,6 +957,9 @@ export function buildPiSessionMcpServer(options: PiSessionMcpOptions): AcpMcpSer
 	if (options.sessionId) env.push({ name: "PI_SESSION_ID", value: options.sessionId });
 	if (options.sessionFile) env.push({ name: "PI_SESSION_FILE", value: options.sessionFile });
 	if (options.sessionName) env.push({ name: "PI_SHARED_MCP_SESSION_NAME", value: options.sessionName });
+	if (options.peerReplyChannel && existsSync(sharedServerPath)) {
+		env.push({ name: "PI_SHARED_MCP_PEER_REPLY", value: options.peerReplyChannel });
+	}
 	for (const name of PI_SESSION_PASSTHROUGH_ENV) {
 		const value = sourceEnv[name];
 		if (value) env.push({ name, value });
@@ -1045,6 +1056,8 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	let savedPiTools: string[] | undefined;
 	let currentMode: AntigravityMode = DEFAULT_ANTIGRAVITY_MODE;
 	let client: AcpClient | undefined;
+	let replyBridge: PeerReplyBridge | undefined;
+	let activePrompt: { client: AcpClient; signal?: AbortSignal } | undefined;
 	let clientSkipPermissions: boolean | undefined;
 	let activeSessionId: string | undefined;
 	let activeSessionCwd: string | undefined;
@@ -1104,7 +1117,13 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		}
 	};
 
+	const closeReplyBridge = () => {
+		replyBridge?.close();
+		replyBridge = undefined;
+	};
+
 	const resetActiveSession = () => {
+		closeReplyBridge();
 		activeSessionId = undefined;
 		activeSessionCwd = undefined;
 		activeSyncedFingerprints = undefined;
@@ -1116,6 +1135,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 	};
 
 	const closeClient = async () => {
+		closeReplyBridge();
 		const existing = client;
 		client = undefined;
 		clientSkipPermissions = undefined;
@@ -1202,6 +1222,36 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		);
 	};
 
+	const bindPeerReplies = async (owner: AcpClient, hostSessionId?: string) => {
+		closeReplyBridge();
+		if (!hostSessionId || !existsSync(SHARED_MCP_SERVER_PATH)) return undefined;
+		const binding: PeerReplyBinding = { sessionId: hostSessionId };
+		pi.events?.emit(BIND_PEER_REPLY, binding);
+		const respond = binding.reply;
+		if (respond) {
+			const bridge = await openPeerReplyBridge((args, connection) => {
+				const prompt = activePrompt;
+				return respond(args, () => {
+					connection.throwIfAborted();
+					if (shutDown || !prompt || activePrompt !== prompt || prompt.signal?.aborted ||
+						prompt.client !== owner || client !== owner || !owner.isAlive() ||
+						currentCtx?.sessionManager.getSessionId() !== hostSessionId) {
+						throw new Error("The host Antigravity prompt is no longer active.");
+					}
+				});
+			}).catch(() => {
+				if (currentCtx?.hasUI) currentCtx.ui.notify("Antigravity peer replies unavailable for this session.", "warning");
+				return undefined;
+			});
+			if (shutDown || client !== owner || !owner.isAlive()) {
+				bridge?.close();
+				throw new Error("Antigravity session closed during setup.");
+			}
+			replyBridge = bridge;
+		}
+		return replyBridge?.channel;
+	};
+
 	const ensureSession = async (cwd: string): Promise<{ client: AcpClient; sessionId: string; freshSession: boolean }> => {
 		const wantSkipPermissions = currentMode === "bypass";
 		if (client && client.isAlive() && clientSkipPermissions !== wantSkipPermissions) {
@@ -1226,6 +1276,7 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 			const nextClient = new AcpClient({
 				cwd,
 				args: acpArgsForMode(currentMode),
+				onExit: () => { if (client === nextClient) closeReplyBridge(); },
 				onUpdate: (_sid, update) => {
 					if (update.sessionUpdate === "current_mode_update") {
 						handleModeUpdate(update.currentModeId ?? update.modeId);
@@ -1242,11 +1293,16 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 		}
 
 		const sessionManager = currentCtx?.sessionManager;
-		const { servers: mcpServers, skipped } = buildAntigravityMcpServers({
+		const hostSessionId = sessionManager?.getSessionId?.();
+		const sessionOptions = {
 			cwd,
-			sessionId: sessionManager?.getSessionId?.(),
+			sessionId: hostSessionId,
 			sessionFile: sessionManager?.getSessionFile?.(),
 			sessionName: sessionManager?.getSessionName?.(),
+		};
+		const { servers: mcpServers, skipped } = buildAntigravityMcpServers({
+			...sessionOptions,
+			peerReplyChannel: await bindPeerReplies(client, hostSessionId),
 			project: { projectTrusted: isCtxProjectTrusted(currentCtx) },
 		});
 		if (skipped.length > 0 && currentCtx?.hasUI) {
@@ -1270,7 +1326,11 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 				appliedMode = undefined;
 				return { client, sessionId: activeSessionId, freshSession: false };
 			} catch {
-				// Fall through to creating a fresh ACP session if the persisted one can no longer be resumed.
+				// A failed resume may already have started its MCP process.
+				// Never give that process authority over a fresh ACP session.
+				mcpServers[0] = buildPiSessionMcpServer({
+					...sessionOptions, peerReplyChannel: await bindPeerReplies(client, hostSessionId),
+				});
 			}
 		}
 
@@ -1389,7 +1449,10 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 					resetActiveSession();
 				}
 
-				const { client: acp, sessionId, freshSession } = await ensureSession(cwd);
+				const { client: acp, sessionId, freshSession } = await ensureSession(cwd).catch((error) => {
+					closeReplyBridge();
+					throw error;
+				});
 
 				// Sync model, thought_level, and mode before sending the prompt.
 				if (appliedModelId !== model.id) {
@@ -1424,6 +1487,8 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 				stream.push({ type: "start", partial: output });
 				started = true;
 
+				const prompt = { client: acp, signal: options?.signal };
+				activePrompt = prompt;
 				const promptResult = await acp.prompt(sessionId, contentBlocks, {
 					signal: options?.signal,
 					onRawEvent: (rawEvent) => {
@@ -1520,6 +1585,8 @@ export default async function antigravityChatExtension(pi: ExtensionAPI): Promis
 						const optionId = optionMap.get(chosen);
 						return optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
 					},
+				}).finally(() => {
+					if (activePrompt === prompt) activePrompt = undefined;
 				});
 
 				clearLiveUi();

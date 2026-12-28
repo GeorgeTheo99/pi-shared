@@ -55,6 +55,7 @@ export interface PeerPresence {
 	protocolVersion?: 2;
 	requestResponseVersion?: 1;
 	autoWakeVersion?: 1;
+	priorityVersion?: 1;
 	ephemeral?: true;
 	workspaceChanges?: string[];
 	workspaceChangesOmitted?: number;
@@ -78,6 +79,7 @@ export interface PeerMessageEnvelope {
 	inReplyTo?: string;
 	requestAcknowledgment?: boolean;
 	requestResponse?: boolean;
+	priority?: boolean;
 	hops: 0 | 1;
 	createdAt: number;
 	expiresAt: number;
@@ -103,6 +105,7 @@ export interface PeerMessageStatusRecord {
 	trackingSupported: boolean;
 	acknowledgmentRequested: boolean;
 	responseRequested?: boolean;
+	priority?: boolean;
 	responseAnsweredAt?: number;
 	status: PersistedMessageStatus;
 	createdAt: number;
@@ -423,6 +426,7 @@ export function normalizePresence(value: unknown): PeerPresence | undefined {
 		(value.protocolVersion !== undefined && value.protocolVersion !== 2) ||
 		(value.requestResponseVersion !== undefined && value.requestResponseVersion !== 1) ||
 		(value.autoWakeVersion !== undefined && (value.autoWakeVersion !== 1 || value.requestResponseVersion !== 1 || value.ephemeral === true)) ||
+		(value.priorityVersion !== undefined && (value.priorityVersion !== 1 || value.ephemeral === true)) ||
 		(value.ephemeral !== undefined && value.ephemeral !== true) ||
 		(value.ephemeral === true && value.requestResponseVersion !== undefined) ||
 		(value.workspaceChangesOmitted !== undefined &&
@@ -449,6 +453,7 @@ export function normalizePresence(value: unknown): PeerPresence | undefined {
 		protocolVersion: value.protocolVersion === 2 ? 2 : undefined,
 		requestResponseVersion: value.requestResponseVersion === 1 ? 1 : undefined,
 		autoWakeVersion: value.autoWakeVersion === 1 ? 1 : undefined,
+		priorityVersion: value.priorityVersion === 1 ? 1 : undefined,
 		ephemeral: value.ephemeral === true ? true : undefined,
 		workspaceChanges: normalizeWorkspaceChanges(value.workspaceChanges),
 		workspaceChangesOmitted:
@@ -600,7 +605,11 @@ function addResponseRequest(ledger: ResponseRequestLedger, binding: ResponseRequ
 	return record;
 }
 
-async function withResponseLedger<T>(binding: ResponseRequestBinding, mutate: (ledger: ResponseRequestLedger) => T): Promise<T> {
+async function withResponseLedger<T>(
+	binding: ResponseRequestBinding,
+	mutate: (ledger: ResponseRequestLedger) => T,
+	beforeCommit?: () => void,
+): Promise<T> {
 	if (!validResponseBinding(binding)) throw new Error("Invalid response request binding");
 	const filePath = responseLedgerPath(binding.recipientSessionId);
 	ensurePrivateDir(coordinatorConfig().stateDir);
@@ -608,20 +617,20 @@ async function withResponseLedger<T>(binding: ResponseRequestBinding, mutate: (l
 	return withInterprocessLock(`${filePath}.lock`, async () => {
 		const ledger = readResponseLedger(binding.recipientSessionId);
 		const result = mutate(ledger);
-		await atomicWriteJson(filePath, ledger);
+		await atomicWriteJson(filePath, ledger, beforeCommit);
 		return result;
 	}, { timeoutMs: 10_000, staleMs: 30_000, retryMs: 25 });
 }
 
 /** Claim before publication; uncertain enqueue failures deliberately consume it. */
-export async function claimRequestReply(binding: ResponseRequestBinding): Promise<boolean> {
+export async function claimRequestReply(binding: ResponseRequestBinding, beforeCommit?: () => void): Promise<boolean> {
 	return withResponseLedger(binding, (ledger) => {
 		let record = boundResponseRequest(ledger, binding);
 		if (record?.replyAttempted || binding.expiresAt <= Date.now()) return false;
 		record ??= addResponseRequest(ledger, binding);
 		record.replyAttempted = true;
 		return true;
-	});
+	}, beforeCommit);
 }
 
 /** Only call after reply enqueue has resolved successfully. Delivery rank is not proof. */
@@ -764,6 +773,8 @@ export function normalizeMessageStatusRecord(value: unknown): PeerMessageStatusR
 		typeof value.acknowledgmentRequested !== "boolean" ||
 		(value.responseRequested !== undefined && typeof value.responseRequested !== "boolean") ||
 		(value.responseRequested === true && !targetSessionId) ||
+		(value.priority !== undefined && typeof value.priority !== "boolean") ||
+		(value.priority === true && (!targetSessionId || value.responseRequested || value.acknowledgmentRequested)) ||
 		!validStatus ||
 		![value.createdAt, value.updatedAt, value.expiresAt].every(
 			(item) => typeof item === "number" && Number.isFinite(item),
@@ -786,6 +797,7 @@ export function normalizeMessageStatusRecord(value: unknown): PeerMessageStatusR
 		trackingSupported: value.trackingSupported,
 		acknowledgmentRequested: value.acknowledgmentRequested,
 		responseRequested: value.responseRequested as boolean | undefined,
+		priority: value.priority === true ? true : undefined,
 		status: validStatus,
 		createdAt: value.createdAt as number,
 		updatedAt: value.updatedAt as number,
@@ -865,6 +877,7 @@ export async function persistOutgoingMessageStatus(input: {
 		trackingSupported: input.trackingSupported,
 		acknowledgmentRequested: envelope.requestAcknowledgment === true,
 		responseRequested: envelope.requestResponse === true ? true : undefined,
+		priority: envelope.priority,
 		status: "pending",
 		createdAt: envelope.createdAt,
 		updatedAt: envelope.createdAt,
@@ -958,6 +971,9 @@ export function normalizeEnvelope(value: unknown): PeerMessageEnvelope | undefin
 		(value.requestAcknowledgment !== undefined && typeof value.requestAcknowledgment !== "boolean") ||
 		(value.requestResponse !== undefined && typeof value.requestResponse !== "boolean") ||
 		(value.requestResponse === true && (!targetSessionId || value.hops !== 0 || value.inReplyTo !== undefined)) ||
+		(value.priority !== undefined && typeof value.priority !== "boolean") ||
+		(value.priority === true && (!targetSessionId || value.hops !== 0 || value.inReplyTo !== undefined ||
+			value.requestResponse || value.requestAcknowledgment)) ||
 		value.untrusted !== true
 	) {
 		return undefined;
@@ -978,6 +994,7 @@ export function normalizeEnvelope(value: unknown): PeerMessageEnvelope | undefin
 		inReplyTo: boundedString(value.inReplyTo, 64),
 		requestAcknowledgment: value.requestAcknowledgment === true ? true : undefined,
 		requestResponse: value.requestResponse === true ? true : undefined,
+		priority: value.priority === true ? true : undefined,
 		hops: value.hops,
 		createdAt: value.createdAt,
 		expiresAt: value.expiresAt,
@@ -994,12 +1011,17 @@ export function createEnvelope(input: {
 	inReplyTo?: string;
 	requestAcknowledgment?: boolean;
 	requestResponse?: boolean;
+	priority?: boolean;
 	hops?: 0 | 1;
 	now?: number;
 }): PeerMessageEnvelope {
 	if (input.requestResponse === true && (!boundedString(input.targetSessionId, 1_024)
 		|| (input.hops ?? 0) !== 0 || input.inReplyTo !== undefined)) {
 		throw new Error("Response requests require an exact target session, hops 0, and no inReplyTo.");
+	}
+	if (input.priority && (!boundedString(input.targetSessionId, 1_024) || (input.hops ?? 0) !== 0 ||
+		input.inReplyTo !== undefined || input.requestResponse || input.requestAcknowledgment)) {
+		throw new Error("Priority is only for one-way notifications to an exact session, without a reply or acknowledgment request.");
 	}
 	const now = input.now ?? Date.now();
 	const envelope: PeerMessageEnvelope = {
@@ -1013,6 +1035,7 @@ export function createEnvelope(input: {
 		inReplyTo: input.inReplyTo,
 		requestAcknowledgment: input.requestAcknowledgment === true ? true : undefined,
 		requestResponse: input.requestResponse,
+		priority: input.priority,
 		hops: input.hops ?? 0,
 		createdAt: now,
 		expiresAt: now + DEFAULT_MESSAGE_TTL_MS,
@@ -1023,7 +1046,7 @@ export function createEnvelope(input: {
 	return normalized;
 }
 
-export async function enqueueMessage(envelope: PeerMessageEnvelope): Promise<void> {
+export async function enqueueMessage(envelope: PeerMessageEnvelope, beforeCommit?: () => void): Promise<void> {
 	const normalized = normalizeEnvelope(envelope);
 	if (!normalized) throw new Error("Invalid peer message envelope");
 	ensureRoomDirs(envelope.roomId);
@@ -1042,11 +1065,14 @@ export async function enqueueMessage(envelope: PeerMessageEnvelope): Promise<voi
 			if (normalized.requestResponse && target.requestResponseVersion !== 1) {
 				throw new Error("Peer session does not support response requests; refresh peer_sessions before retrying.");
 			}
+			if (normalized.priority && target.priorityVersion !== 1) {
+				throw new Error("Peer does not support priority notifications. Update the peer or send an ordinary notification instead.");
+			}
 			const dir = inboxDir(envelope.roomId, envelope.targetRuntimeId);
 			ensurePrivateDir(dir);
 			const queued = fs.readdirSync(dir).filter((name) => name.endsWith(".json")).length;
 			if (queued >= MAX_INBOX_MESSAGES) throw new Error(`Peer inbox is full (${MAX_INBOX_MESSAGES} messages).`);
-			await atomicWriteJson(path.join(dir, `${envelope.createdAt}-${envelope.id}.json`), normalized);
+			await atomicWriteJson(path.join(dir, `${envelope.createdAt}-${envelope.id}.json`), normalized, beforeCommit);
 		},
 		{ timeoutMs: 10_000, staleMs: 30_000, retryMs: 25 },
 	);

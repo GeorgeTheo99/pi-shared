@@ -150,6 +150,7 @@ export interface AcpClientOptions {
 	args?: string[];
 	env?: NodeJS.ProcessEnv;
 	onUpdate?: (sessionId: string, update: AcpSessionUpdate, rawNotification: Record<string, unknown>) => void;
+	onExit?: () => void;
 	cancelGraceMs?: number;
 }
 
@@ -188,6 +189,7 @@ export class AcpClient {
 	#nextId = 1;
 	#stdoutBuffer = "";
 	#stderrBuffer = "";
+	readonly #privateChannelValues = new Set<string>();
 	#closed = false;
 	#exited = false;
 	#exitPromise: Promise<void>;
@@ -212,6 +214,7 @@ export class AcpClient {
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 
+		if (options.onExit) this.#child.once("close", options.onExit);
 		this.#child.stdout.setEncoding("utf8");
 		this.#child.stderr.setEncoding("utf8");
 
@@ -245,8 +248,32 @@ export class AcpClient {
 		return !this.#closed && !this.#exited && this.#child.exitCode === null && this.#child.signalCode === null;
 	}
 
+	// A failed ACP server may echo its session configuration, even on stderr.
+	// Remember the channel parts for the client's lifetime, including failed resumes.
+	#protectReplyChannel(servers: AcpMcpServer[] | undefined): void {
+		const server = servers?.find((item) => item.name === "pi-session");
+		if (!server || !("env" in server)) return;
+		const value = server.env.find((entry) => entry.name === "PI_SHARED_MCP_PEER_REPLY")?.value;
+		if (!value) return;
+		try {
+			const { path, nonce } = JSON.parse(value);
+			if (typeof path !== "string" || !path || typeof nonce !== "string" || !nonce) throw new Error();
+			this.#privateChannelValues.add(path);
+			this.#privateChannelValues.add(nonce);
+		} catch {
+			throw new Error("Invalid private peer reply channel.");
+		}
+	}
+
+	#diagnostic(text: string): string {
+		for (const value of this.#privateChannelValues) {
+			if (text.includes(value)) return "Private MCP channel details withheld.";
+		}
+		return text;
+	}
+
 	stderr(): string {
-		return this.#stderrBuffer;
+		return this.#diagnostic(this.#stderrBuffer);
 	}
 
 	async initialize(): Promise<AcpInitializeResult> {
@@ -259,6 +286,7 @@ export class AcpClient {
 	}
 
 	async newSession(params: AcpNewSessionParams): Promise<AcpNewSessionResult> {
+		this.#protectReplyChannel(params.mcpServers);
 		const payload: Record<string, unknown> = {
 			cwd: antigravityCwd(params.cwd),
 			mcpServers: params.mcpServers ?? [],
@@ -277,6 +305,7 @@ export class AcpClient {
 	}
 
 	async resumeSession(params: AcpResumeSessionParams): Promise<AcpResumeSessionResult> {
+		this.#protectReplyChannel(params.mcpServers);
 		const result = asRecord(await this.#request("session/resume", {
 			sessionId: params.sessionId,
 			cwd: antigravityCwd(params.cwd),
@@ -439,7 +468,7 @@ export class AcpClient {
 			if (errObj) {
 				const errMsg = typeof errObj.message === "string" ? errObj.message : JSON.stringify(errObj);
 				const code = typeof errObj.code === "number" ? ` (${errObj.code})` : "";
-				pending.reject(new Error(`ACP ${pending.method} failed${code}: ${errMsg}`));
+				pending.reject(new Error(`ACP ${pending.method} failed${code}: ${this.#diagnostic(errMsg)}`));
 			} else {
 				pending.resolve(message.result);
 			}
@@ -537,7 +566,7 @@ export class AcpClient {
 	}
 
 	#stderrSnippet(): string {
-		const trimmed = this.#stderrBuffer.trim();
+		const trimmed = this.stderr().trim();
 		if (!trimmed) return "";
 		const lines = trimmed.split(/\r?\n/).slice(-6);
 		return lines.join(" | ").slice(0, 400);
