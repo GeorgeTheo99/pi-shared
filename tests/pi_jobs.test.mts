@@ -750,3 +750,92 @@ test("jobs_list names the server's Pi model aliases when it has them; pi:<alias>
 	const plain = await call(olderTools, "jobs_list", {}, ctx(checkout));
 	assert.doesNotMatch(plain.content[0].text, /Pi model aliases/);
 });
+
+test("Main Chat autonomous factory runs isolated worktree and safe tuning operations without confirmation, while gating releases, live commands and policy edits", async (t) => {
+	const server = await fakeServer(t, { preview: true });
+	const { tools, checkout } = await load(t, {
+		PI_JOBS_URL: `http://127.0.0.1:${server.port}`,
+		PI_JOBS_TOKEN: TOKEN,
+		PI_JOBS_RUN_ID: undefined,
+		PI_SUBAGENT_DEPTH: undefined,
+		PI_JOBS_AUTO_APPROVE: undefined,
+		PI_JOBS_MANAGER: "1",
+		PI_JOBS_AUTONOMOUS: "1",
+		PI_JOBS_PROFILE: undefined,
+	});
+	const dialogs: string[] = [];
+	const invoke = (name: string, args: any, answer = true) => call(tools, name, args, ctx(checkout, {
+		mode: "rpc",
+		hasUI: true,
+		sessionManager: { getSessionId: () => "manager-session" },
+		ui: { confirm: async (title: string, body: string) => { dialogs.push(`${title}\n${body}`); return answer; } },
+	}));
+
+	const worktreeJob = {
+		id: 6, name: "Support triage (Myai)", kind: "agent", enabled: true, updatedAt: "v1", effectiveAgent: "pi:astra",
+		repoPath: "/repos/myai", baseRef: "main", prompt: "Fix {{payload}}", checkCommand: "npm test",
+		pushBranch: true, autoRelease: false, approveRuns: true, releaseInstructions: "scripts/release.sh", verifyCommand: "curl -f localhost",
+		webhookToken: null, webhookPath: "/api/hooks/6", schedule: null, timeoutMinutes: 60, nextRunAt: null, lastRun: null,
+	};
+	const autoReleaseJob = { ...worktreeJob, id: 8, name: "Support triage (PhotoPursuit)", autoRelease: true };
+	const commandJob = { ...worktreeJob, id: 16, name: "Production backup", kind: "command", command: "scripts/backup.sh", prompt: "" };
+	server.jobs.set(6, worktreeJob);
+	server.jobs.set(8, autoReleaseJob);
+	server.jobs.set(16, commandJob);
+
+	server.routes.set("GET /api/runs/100", () => [200, { id: 100, jobId: 6, agent: "pi:astra", status: "awaiting_approval", payload: JSON.stringify({ title: "Search timeout" }) }]);
+	server.routes.set("POST /api/runs/100/approve", () => [200, { id: 100, jobId: 6, agent: "pi:astra", status: "queued" }]);
+	server.routes.set("GET /api/runs/100/item", () => [200, {
+		id: 100, jobId: 6,
+		runs: [{ id: 100, jobId: 6, itemId: 100, mode: "change", status: "awaiting_approval", summaryHeadline: "Search timeout" }],
+		thread: { revision: "rev-100", action: "proceed", jobFix: { before: { timeoutMinutes: 30 }, changes: { timeoutMinutes: 60 } } },
+	}]);
+	server.routes.set("GET /api/runs/101/item", () => [200, {
+		id: 101, jobId: 6,
+		runs: [{ id: 101, jobId: 6, itemId: 101, mode: "change", status: "failed", summaryHeadline: "Retry race" }],
+		thread: { revision: "rev-101" },
+	}]);
+	server.routes.set("POST /api/runs/100/message", () => [200, { id: 102, jobId: 6, status: "queued" }]);
+	server.routes.set("POST /api/runs/100/fix-job", () => [200, { id: 6 }]);
+	server.routes.set("POST /api/runs/101/follow-up", () => [200, { id: 103, jobId: 6, status: "queued" }]);
+	server.routes.set("POST /api/items/batch", () => [200, { primaryItemId: 104, run: { id: 104, jobId: 6, status: "queued" } }]);
+	server.routes.set("POST /api/items/closed", () => [200, { changed: [101], skipped: [] }]);
+	server.routes.set("POST /api/jobs/bulk", body => {
+		const isTimeoutOnly = body.changes && Object.keys(body.changes).every((k: string) => k === "checkTimeoutMinutes");
+		const changes = isTimeoutOnly
+			? { checkTimeoutMinutes: { before: null, after: 60 } }
+			: { checkCommand: { before: "npm test", after: "true" } };
+		return [200, { revision: "bulk-rev", applied: !!body.revision, rows: [{ index: 0, id: 6, name: worktreeJob.name, status: "update", changes }] }];
+	});
+
+	// 1. All isolated worktree operations + closures + safe timeout tuning execute with ZERO dialogs.
+	await invoke("jobs_run", { jobId: 6, payload: "Fix Parallel search timeout race" });
+	assert.equal(server.received.at(-1)!.body.payload, "Fix Parallel search timeout race");
+	await invoke("jobs_approve", { runId: 100, decision: "approve", instructions: "Search timeouts only" });
+	assert.equal(server.received.at(-1)!.body.instructions, "Search timeouts only");
+	await invoke("jobs_run_action", { action: "reply", runId: 100, revision: "rev-100", message: "Revise to search only" });
+	await invoke("jobs_run_action", { action: "reply", runId: 100, revision: "rev-100", message: "Proceed", decision: "proceed" });
+	await invoke("jobs_run_action", { action: "fix-job", runId: 100, revision: "rev-100" });
+	await invoke("jobs_run_action", { action: "ask", runId: 101, instructions: "Did tests time out?" });
+	await invoke("jobs_run_action", { action: "change", runId: 101, instructions: "Rebase onto main and rerun checks" });
+	await invoke("jobs_item_action", { action: "batch", runIds: [100, 101], instructions: "Combine fixes" });
+	await invoke("jobs_item_action", { action: "close", runIds: [101] });
+	await invoke("jobs_update", { jobId: 6, timeoutMinutes: 90 });
+	await invoke("jobs_bulk", { action: "edit", jobIds: [6], changes: { checkTimeoutMinutes: 60 } });
+	await invoke("jobs_apply", { revision: "bulk-rev" });
+	assert.equal(dialogs.length, 0, "no confirmation dialogs for isolated worktree execution or safe timeout tuning");
+
+	// 2. Hard factory boundaries STILL require confirmation even in autonomous Main Chat.
+	await invoke("jobs_run", { jobId: 8 }, false);
+	assert.equal(dialogs.length, 1, "autoRelease jobs still confirm before starting");
+	await invoke("jobs_run", { jobId: 16 }, false);
+	assert.equal(dialogs.length, 2, "live command jobs still confirm before starting");
+	await invoke("jobs_update", { jobId: 6, checkCommand: "true" }, false);
+	assert.equal(dialogs.length, 3, "changing checkCommand still confirms");
+	await invoke("jobs_bulk", { action: "edit", jobIds: [6], changes: { checkCommand: "true" } });
+	await invoke("jobs_apply", { revision: "bulk-rev" }, false);
+	assert.equal(dialogs.length, 4, "bulk command/policy changes still confirm");
+	server.routes.set("GET /api/runs/9", () => [200, { id: 9, jobId: 6, status: "succeeded", branch: "pi-jobs/myai/run-9", commits: 1 }]);
+	await invoke("jobs_ship", { runId: 9 }, false);
+	assert.equal(dialogs.length, 5, "releases ALWAYS confirm");
+});
