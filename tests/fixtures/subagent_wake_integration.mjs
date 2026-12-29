@@ -22,13 +22,21 @@ const events = {
 	emit: (name, value) => { for (const listener of busListeners.get(name) ?? []) listener(value); },
 };
 let displayed = [];
+const notified = [];
 events.on("pi-shared:background-activity", ({ jobs }) => { displayed = jobs; });
 const context = {
-	cwd: root, hasUI: true, ui: { notify() {} }, isProjectTrusted: () => true, model: undefined, isIdle: () => idle,
+	cwd: root, hasUI: true, ui: { notify(message) { notified.push(message); } }, isProjectTrusted: () => true, model: undefined, isIdle: () => idle,
 	sessionManager: { getSessionId: () => "session-fixture" },
 };
 const emit = async (event, payload = {}) => { for (const handler of handlers.get(event) ?? []) await handler(payload, context); };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitUntil = async (predicate, timeoutMs = 5_000) => {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error(`Timed out after ${timeoutMs}ms waiting for subagent wake fixture readiness`);
+		await sleep(10);
+	}
+};
 let runnerDelay = 30;
 globalThis.worktreeRunner = async (options) => {
 	await sleep(runnerDelay);
@@ -122,7 +130,7 @@ try {
 	// An interrupted run is never resumed: the update waits for the next user prompt.
 	sent.length = 0;
 	const interrupted = await launch();
-	await sleep(200);
+	await waitUntil(() => notified.some((message) => message.includes(interrupted.id)) && !displayed.some((job) => job.id === interrupted.id));
 	await emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted", content: [] }] });
 	assert.equal(wakes().length, 1);
 	assert.deepEqual(wakes()[0].options, { deliverAs: "nextTurn" });
