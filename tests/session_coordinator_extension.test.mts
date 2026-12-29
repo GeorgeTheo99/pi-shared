@@ -474,8 +474,13 @@ test("a consumed wake attempt survives reload without repeating or claiming an a
 test("multiple pending requests surface as cards with one automatic waking batch", async () => {
 	const pair = await responsePair({ steer: false });
 	try {
-		await pair.request("First question");
-		await pair.request("Second question");
+		const first = await pair.request("First question");
+		const second = await pair.request("Second question");
+		await waitUntil(() =>
+			[first, second].every((req) =>
+				state.readOutgoingMessageStatuses(pair.senderPeer.sessionId, req.details.message.id)[0]?.effectiveStatus === "delivered",
+			),
+		);
 		pair.recipient.setIdle(true);
 		await emit(pair.recipient, "agent_settled");
 		await waitUntil(() => pair.recipient.sentMessages.filter((item) => item.message.customType === "pi-peer-message").length === 2);
