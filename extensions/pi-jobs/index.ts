@@ -295,6 +295,10 @@ function managerAutonomous(): boolean {
 	return inManagerSession() && process.env.PI_JOBS_AUTONOMOUS === "1";
 }
 
+function managerFullAuto(): boolean {
+	return managerAutonomous() && process.env.PI_JOBS_FULL_AUTO === "1";
+}
+
 /** Isolated git worktree agent jobs that cannot merge, deploy or release on their own. */
 function isWorktreeOnlyJob(job: Job): boolean {
 	return job.kind !== "command" && job.enabled !== false && !job.autoRelease;
@@ -1222,18 +1226,32 @@ export default function piJobs(pi: ExtensionAPI) {
 			const warning = "It may merge, push, deploy or publish with the owner’s credentials, and may not be undoable.";
 			const facts = preview ? previewLines(preview) : [];
 			if (ctx.mode === "rpc" && !preview) throw new PiJobsError("Could not verify the release candidate. Review the item in pi-jobs before releasing.");
-			const approved = ctx.mode === "rpc" && preview
-				? await confirmChange(ctx, title, [warning, client.link(`/runs/${/^run #(\d+)$/.exec(preview.headLabel)?.[1] ?? run.id}`),
-					`${agent} will release commit ${preview.head.slice(0, 12)} to ${labelText(client, preview.base)} (${preview.files} changed file${preview.files === 1 ? "" : "s"}). ${preview.checkStatus === "passed" ? "Checks passed." : "Checks did not pass or were not run."}`,
-					`${preview.behind ? `The base branch has ${preview.behind} newer commits. ` : ""}${preview.verifyCommand ? "Verification runs afterwards." : "No verification is configured."}`,
-					...(preview.conflicts ? ["Warning: these changes conflict with the base branch."] : []),
-					...(preview.touchedHooks?.length ? ["Warning: changes include checks or hooks."] : []),
-					"", "Release instructions:", safeReview(client, instructions)], signal)
-				: await ctx.ui.confirm(title, boundDialog(client.redact([warning, runLine(client, run), ...facts, "", how].join("\n"))), { signal });
+			const skipReleaseConfirm = Boolean(
+				managerFullAuto() &&
+				job.enabled !== false &&
+				job.checkCommand &&
+				job.verifyCommand &&
+				job.releaseInstructions &&
+				preview &&
+				preview.files > 0 &&
+				preview.checkStatus === "passed" &&
+				!preview.conflicts &&
+				!preview.touchedHooks?.length,
+			);
+			const approved = skipReleaseConfirm
+				? true
+				: ctx.mode === "rpc" && preview
+					? await confirmChange(ctx, title, [warning, client.link(`/runs/${/^run #(\d+)$/.exec(preview.headLabel)?.[1] ?? run.id}`),
+						`${agent} will release commit ${preview.head.slice(0, 12)} to ${labelText(client, preview.base)} (${preview.files} changed file${preview.files === 1 ? "" : "s"}). ${preview.checkStatus === "passed" ? "Checks passed." : "Checks did not pass or were not run."}`,
+						`${preview.behind ? `The base branch has ${preview.behind} newer commits. ` : ""}${preview.verifyCommand ? "Verification runs afterwards." : "No verification is configured."}`,
+						...(preview.conflicts ? ["Warning: these changes conflict with the base branch."] : []),
+						...(preview.touchedHooks?.length ? ["Warning: changes include checks or hooks."] : []),
+						"", "Release instructions:", safeReview(client, instructions)], signal)
+					: await ctx.ui.confirm(title, boundDialog(client.redact([warning, runLine(client, run), ...facts, "", how].join("\n"))), { signal });
 			if (!approved) {
 				return { content: text("The user declined; nothing was released."), details: {} };
 			}
-			const limits = await reviewedJob(client, job, signal);
+			const limits = skipReleaseConfirm ? snapshotLimits(job) : await reviewedJob(client, job, signal);
 			const shipped: Run = preview
 				? await client.request("POST", `/api/runs/${run.id}/release`, { ...limits, expectedHead: preview.head, expectedReleaseAgent: preview.agent }, signal)
 				: await client.request("POST", `/api/runs/${run.id}/ship`, limits, signal);

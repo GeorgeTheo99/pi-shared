@@ -839,3 +839,67 @@ test("Main Chat autonomous factory runs isolated worktree and safe tuning operat
 	await invoke("jobs_ship", { runId: 9 }, false);
 	assert.equal(dialogs.length, 5, "releases ALWAYS confirm");
 });
+
+test("Main Chat fullAuto mode ships clean verified candidates without confirmation, while confirming missing-verify or hook-touching releases", async (t) => {
+	const server = await fakeServer(t, { preview: true });
+	const { tools, checkout } = await load(t, {
+		PI_JOBS_URL: `http://127.0.0.1:${server.port}`,
+		PI_JOBS_TOKEN: TOKEN,
+		PI_JOBS_RUN_ID: undefined,
+		PI_SUBAGENT_DEPTH: undefined,
+		PI_JOBS_AUTO_APPROVE: undefined,
+		PI_JOBS_MANAGER: "1",
+		PI_JOBS_AUTONOMOUS: "1",
+		PI_JOBS_FULL_AUTO: "1",
+		PI_JOBS_PROFILE: undefined,
+	});
+	const dialogs: string[] = [];
+	const invoke = (name: string, args: any, answer = false) => call(tools, name, args, ctx(checkout, {
+		mode: "rpc",
+		hasUI: true,
+		sessionManager: { getSessionId: () => "manager-full-auto" },
+		ui: { confirm: async (title: string, body: string) => { dialogs.push(`${title}\n${body}`); return answer; } },
+	}));
+
+	const verifiedJob = {
+		id: 6, name: "Support triage (Myai)", kind: "agent", enabled: true, updatedAt: "v1", effectiveAgent: "pi:astra",
+		repoPath: "/repos/myai", baseRef: "main", prompt: "Fix {{payload}}", checkCommand: "npm test",
+		pushBranch: true, autoRelease: false, approveRuns: true, releaseInstructions: "scripts/release.sh", verifyCommand: "curl -f localhost",
+		webhookToken: null, webhookPath: "/api/hooks/6", schedule: null, timeoutMinutes: 60, nextRunAt: null, lastRun: null,
+	};
+	const unverifiedJob = { ...verifiedJob, id: 46, name: "Coder (Model Gateway)", verifyCommand: null };
+	server.jobs.set(6, verifiedJob);
+	server.jobs.set(46, unverifiedJob);
+
+	server.routes.set("GET /api/runs/9", () => [200, { id: 9, jobId: 6, status: "succeeded", branch: "pi-jobs/myai/run-9", commits: 1 }]);
+	server.routes.set("GET /api/runs/9/release-preview", () => [200, {
+		head: "abcdef1234567890", headLabel: "run #9", base: "origin/main", ahead: 1, behind: 0, conflicts: false,
+		files: 2, additions: 10, deletions: 3, checkCommand: "npm test", checkStatus: "passed", verifyCommand: "curl -f localhost",
+		agent: "pi:astra", instructions: "scripts/release.sh",
+	}]);
+	server.routes.set("POST /api/runs/9/release", () => [200, { id: 10, jobId: 6, mode: "release", status: "queued", agent: "pi:astra" }]);
+
+	// 1. Clean verified candidate ships with ZERO confirmation dialogs.
+	await invoke("jobs_ship", { runId: 9 });
+	assert.equal(dialogs.length, 0, "clean verified release skips confirmation in fullAuto mode");
+	assert.equal(server.received.at(-1)!.path, "/api/runs/9/release");
+
+	// 2. Touched hooks/checks STILL require interactive confirmation.
+	server.routes.set("GET /api/runs/9/release-preview", () => [200, {
+		head: "abcdef1234567890", headLabel: "run #9", base: "origin/main", ahead: 1, behind: 0, conflicts: false,
+		files: 1, additions: 2, deletions: 0, checkCommand: "npm test", checkStatus: "passed", verifyCommand: "curl -f localhost",
+		agent: "pi:astra", instructions: "scripts/release.sh", touchedHooks: [".githooks/pre-push"],
+	}]);
+	await invoke("jobs_ship", { runId: 9 }, false);
+	assert.equal(dialogs.length, 1, "touched hooks still confirm");
+
+	// 3. Job missing verifyCommand STILL requires interactive confirmation.
+	server.routes.set("GET /api/runs/11", () => [200, { id: 11, jobId: 46, status: "succeeded", branch: "pi-jobs/mg/run-11", commits: 1 }]);
+	server.routes.set("GET /api/runs/11/release-preview", () => [200, {
+		head: "1111112222223333", headLabel: "run #11", base: "origin/main", ahead: 1, behind: 0, conflicts: false,
+		files: 1, additions: 4, deletions: 1, checkCommand: "npm test", checkStatus: "passed", verifyCommand: null,
+		agent: "pi:astra", instructions: "scripts/release.sh",
+	}]);
+	await invoke("jobs_ship", { runId: 11 }, false);
+	assert.equal(dialogs.length, 2, "missing verifyCommand still confirms");
+});
