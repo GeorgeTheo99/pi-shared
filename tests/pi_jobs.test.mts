@@ -670,12 +670,17 @@ test("RPC job and release prompts name the job and show consequences before full
 	await assert.rejects(invoke("jobs_ship", { runId: 9 }, false), /Could not verify/);
 	routes.set("GET /api/runs/9/release-preview", () => [200, { head: "a".repeat(40), headLabel: "run #27", agent: "pi-fast", instructions: job.releaseInstructions, base: "origin/main",
 		ahead: 1, behind: 2, conflicts: true, files: 3, additions: 5, deletions: 1, checkStatus: "passed", touchedHooks: ["private"] }]);
+	routes.set("GET /api/runs/9/item", () => [200, { id: 9, jobId: 1, runs: [{ id: 9, jobId: 1, status: "succeeded", summaryHeadline: "Fix checkout button spacing" }] }]);
 	await invoke("jobs_ship", { runId: 9 }, false);
-	assert.match(dialogs[2], /Release changes for Design review[\s\S]*may not be undoable[\s\S]*conflict[\s\S]*checks or hooks/);
-	assert.match(dialogs[2], /runs\/27[\s\S]*pi-fast will release commit a{12} to origin\/main/);
+	assert.match(dialogs[2], /Release changes for Design review[\s\S]*Item: Fix checkout button spacing[\s\S]*may not be undoable[\s\S]*conflict[\s\S]*checks or hooks/);
+	assert.match(dialogs[2], /runs\/27[\s\S]*pi-fast will release commit a{12} to origin\/main \(3 changed files, \+5 -1\)/);
 	assert.ok(dialogs[2].endsWith(job.releaseInstructions));
 	assert.doesNotMatch(dialogs[2], /private/);
 	assert.equal(received.filter(r => r.method !== "GET").length, 0);
+
+	// RPC jobs_update explains the effect and includes before/after text when modifying existing instructions.
+	await invoke("jobs_update", { jobId: 1, releaseInstructions: "Run scripts/ship.sh and check health." }, false);
+	assert.match(dialogs[3], /Automatic release is on[\s\S]*\/jobs\/1[\s\S]*Release instructions: changed[\s\S]*Previous release instructions:\n[\s\S]*\n\nRelease instructions:\nRun scripts\/ship\.sh and check health\./);
 });
 
 test("jobs_ship needs releaseInstructions and an interactive confirmation, even with auto-approve", async (t) => {

@@ -418,16 +418,51 @@ function draftValue(key: keyof Draft, value: Draft[keyof Draft]): string {
 	return excerpt(String(value));
 }
 
-/** What a jobs_update changes: only the fields that differ, long text as a preview. */
-function describeChanges(before: Draft, after: Draft, full = false): string {
+function describeUpdateEffect(before: Draft, after: Draft, changed: (keyof Draft)[]): string {
+	if (before.enabled && !after.enabled) {
+		return "Pauses scheduled, watch, and webhook runs until you resume this job. Nothing runs right now.";
+	}
+	if (!before.enabled && after.enabled) {
+		return after.autoRelease
+			? "Resumes this job. Future passing runs can release automatically without asking."
+			: "Resumes scheduled, watch, and webhook runs. Releases still need your separate approval.";
+	}
+	if (!before.autoRelease && after.autoRelease) {
+		return "Saves settings now. Future runs that pass checks and verification will release automatically without asking first.";
+	}
+	if (changed.includes("releaseInstructions")) {
+		if (!after.releaseInstructions) {
+			return "Removes release instructions so this job can no longer ship releases. Nothing runs right now.";
+		}
+		return after.autoRelease
+			? "Saves how this job ships changes. Automatic release is on, so passing runs can ship without asking."
+			: "Saves how future releases ship for this job. Nothing runs or deploys right now, and each release still needs your separate approval.";
+	}
+	return "Saves these settings for future runs. Nothing runs or deploys right now.";
+}
+
+/** What a jobs_update changes: only the fields that differ, long text as a preview (or before/after in RPC). */
+function describeChanges(before: Draft, after: Draft, full = false, jobLink?: string): string {
 	const changed = (Object.keys(DRAFT_LABELS) as (keyof Draft)[]).filter((key) => before[key] !== after[key]);
 	if (!changed.length) return "No changes.";
 	const details: string[] = [];
 	const lines = changed.map((key) => {
 		const long = key === "prompt" || key === "releaseInstructions";
-		if (full && long && after[key]) {
-			details.push(`${DRAFT_LABELS[key]}:\n${after[key]}`);
-			return `${DRAFT_LABELS[key]}: updated`;
+		if (full && long) {
+			const prev = String(before[key] ?? "");
+			const next = String(after[key] ?? "");
+			const includePrev = prev.length > 0 && prev.length + next.length <= 60_000;
+			if (!prev && next) {
+				details.push(`${DRAFT_LABELS[key]}:\n${next}`);
+				return `${DRAFT_LABELS[key]}: added`;
+			}
+			if (prev && !next) {
+				if (includePrev) details.push(`Previous ${DRAFT_LABELS[key].toLowerCase()}:\n${prev}`);
+				return `${DRAFT_LABELS[key]}: removed`;
+			}
+			if (includePrev) details.push(`Previous ${DRAFT_LABELS[key].toLowerCase()}:\n${prev}`);
+			details.push(`${DRAFT_LABELS[key]}:\n${next}`);
+			return `${DRAFT_LABELS[key]}: changed`;
 		}
 		if (full && !long && typeof after[key] === "string") {
 			return `${DRAFT_LABELS[key]}: ${reviewValue(before[key])} → ${reviewValue(after[key])}`;
@@ -436,7 +471,10 @@ function describeChanges(before: Draft, after: Draft, full = false): string {
 			? `${DRAFT_LABELS[key]}: ${after[key] ? `changed to ${draftValue(key, after[key])}` : "removed"}`
 			: `${DRAFT_LABELS[key]}: ${draftValue(key, before[key])} → ${draftValue(key, after[key])}`;
 	});
-	return [lines.join("\n"), ...details].join("\n\n");
+	const header = full
+		? [describeUpdateEffect(before, after, changed), ...(jobLink ? [jobLink] : []), lines.join("\n")].join("\n")
+		: lines.join("\n");
+	return [header, ...details].join("\n\n");
 }
 
 function describeDraft(draft: Draft, full = false): string {
@@ -1043,10 +1081,12 @@ function managementTools(pi: ExtensionAPI, client: PiJobsClient) {
 			const { action } = plan.request;
 			const count = plan.rows.filter(row => row.status !== "skip").length;
 			const verb = { delete: "Delete", archive: "Archive", run: "Run", edit: "Update", import: "Import" }[action];
+			const enablesAutoRelease = plan.rows.some(row => row.changes.autoRelease?.after === true);
 			const lines = [action === "delete" ? "Permanent deletion, including job history. Cannot be undone."
 				: action === "archive" ? "Archived jobs stop running. Their history is kept."
-				: action === "run" ? "Starts these jobs now, bypassing start approvals. Jobs may run commands, push branches or release changes."
-				: "Saves the changes below. Enabled jobs may run commands, push branches or release changes automatically."];
+				: action === "run" ? "Starts these jobs right now, bypassing start approvals. Live commands and jobs with automatic release on can change services or ship changes."
+				: enablesAutoRelease ? "Saves the job settings below (nothing runs right now). Jobs with automatic release turned on can ship passing runs without asking."
+				: "Saves the job settings below for future runs. Nothing runs or deploys right now."];
 			for (const row of plan.rows) {
 				const target = row.id ? `#${row.id}` : `new job ${row.index + 1}`;
 				const effect = row.status === "skip" ? "No change" : row.status === "create" ? "Create" : row.status === "update" ? "Update" : verb;
@@ -1133,7 +1173,7 @@ export default function piJobs(pi: ExtensionAPI) {
 			const changedKeys = (Object.keys(DRAFT_LABELS) as (keyof Draft)[]).filter(key => before[key] !== draft[key]);
 			const safeUpdate = managerAutonomous() && changedKeys.length > 0 && changedKeys.every(key => SAFE_TUNING_FIELDS.has(key));
 			if (safeUpdate) refuseSubagents();
-			else if (!(await approve(ctx, `Update ${jobLabel(client, existing)}?`, safeReview(client, describeChanges(before, draft, ctx.mode === "rpc")), signal))) return declined("change");
+			else if (!(await approve(ctx, `Update ${jobLabel(client, existing)}?`, safeReview(client, describeChanges(before, draft, ctx.mode === "rpc", ctx.mode === "rpc" ? client.link(`/jobs/${existing.id}`) : undefined)), signal))) return declined("change");
 			const job: Job = await client.request("PUT", `/api/jobs/${jobId}`, { ...draft, expectedUpdatedAt: existing.updatedAt }, signal);
 			return { content: text(`Updated job #${job.id}.\n${fence(jobDetail(client, job))}`), details: { saved: true, job: jobData(client, job) } };
 		},
@@ -1150,11 +1190,14 @@ export default function piJobs(pi: ExtensionAPI) {
 			const job: Job = await client.request("GET", `/api/jobs/${args.jobId}`, undefined, signal);
 			const skipConfirm = managerAutonomous() && isWorktreeOnlyJob(job);
 			if (!skipConfirm) {
-				const effect = job.kind === "command" ? automation(job, false)
-					: `An unattended agent runs now and ${job.pushBranch ? "pushes its branch to origin if it succeeds with changes" : "keeps changes on a local branch"}. ${job.autoRelease && job.enabled ? "Eligible changes can release automatically." : "No automatic release."}`;
-				const summary = [effect, job.approveRuns && "Starting now bypasses the usual approval step.",
+				const effect = job.kind === "command"
+					? "Runs the configured command live on the server right now. It may change files, data, or services."
+					: `Starts an agent run right now in an isolated branch and ${job.pushBranch ? "pushes its branch to origin if it succeeds with changes" : "keeps changes on a local branch"}. ${job.autoRelease && job.enabled ? "Eligible changes can release automatically." : "Nothing merges or deploys without your separate approval."}`;
+				const summary = [effect,
+					ctx.mode === "rpc" && job.kind === "command" && job.repoPath && `Directory: ${job.repoPath}`,
+					job.approveRuns && "Starting now bypasses the usual approval step.",
 					!job.enabled && "Runs once while the schedule stays paused.", client.link(`/jobs/${job.id}`),
-					...(args.payload ? ["", "Task:", args.payload] : [])].filter(v => v !== false && v !== null && v !== undefined).join("\n");
+					...(args.payload ? ["", "Task:", args.payload] : [])].filter(v => v !== false && v !== null && v !== undefined && v !== "").join("\n");
 				if (!(await approve(ctx, `Run ${jobLabel(client, job)} now?`, client.redact(summary), signal))) {
 					return { content: text("The user declined; the job was not started."), details: {} };
 				}
@@ -1238,11 +1281,21 @@ export default function piJobs(pi: ExtensionAPI) {
 				!preview.conflicts &&
 				!preview.touchedHooks?.length,
 			);
+			const targetItem: ReviewItem | null = !skipReleaseConfirm && ctx.mode === "rpc"
+				? await client.request("GET", `/api/runs/${run.id}/item`, undefined, signal).catch(() => null)
+				: null;
+			const itemSubject = targetItem?.runs?.length
+				? subject(targetItem.runs.find(r => r.id === run.id) ?? targetItem.runs.at(-1)!, targetItem.runs)
+				: undefined;
+			const diffCounts = preview && (preview.additions || preview.deletions) ? `, +${preview.additions} -${preview.deletions}` : "";
 			const approved = skipReleaseConfirm
 				? true
 				: ctx.mode === "rpc" && preview
-					? await confirmChange(ctx, title, [warning, client.link(`/runs/${/^run #(\d+)$/.exec(preview.headLabel)?.[1] ?? run.id}`),
-						`${agent} will release commit ${preview.head.slice(0, 12)} to ${labelText(client, preview.base)} (${preview.files} changed file${preview.files === 1 ? "" : "s"}). ${preview.checkStatus === "passed" ? "Checks passed." : "Checks did not pass or were not run."}`,
+					? await confirmChange(ctx, title, [
+						...(itemSubject ? [`Item: ${labelText(client, itemSubject)}`] : []),
+						warning,
+						client.link(`/runs/${/^run #(\d+)$/.exec(preview.headLabel)?.[1] ?? run.id}`),
+						`${agent} will release commit ${preview.head.slice(0, 12)} to ${labelText(client, preview.base)} (${preview.files} changed file${preview.files === 1 ? "" : "s"}${diffCounts}). ${preview.checkStatus === "passed" ? "Checks passed." : "Checks did not pass or were not run."}`,
 						`${preview.behind ? `The base branch has ${preview.behind} newer commits. ` : ""}${preview.verifyCommand ? "Verification runs afterwards." : "No verification is configured."}`,
 						...(preview.conflicts ? ["Warning: these changes conflict with the base branch."] : []),
 						...(preview.touchedHooks?.length ? ["Warning: changes include checks or hooks."] : []),
